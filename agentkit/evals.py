@@ -1,6 +1,7 @@
 """Harness regression suite: real incidents replayed with scripted agents, plus pass^k with real agents.
 
   ageha eval                       replay every case in evals/cases (deterministic, no network, ~seconds)
+  ageha eval --history             the pass^k runs recorded by `ageha eval --real`, newest last, one line each
   ageha eval --real [SPEC -C REPO] [-k 3]   run a real spec k times on scratch clones; pass^k = all k merged.
                                    Without SPEC: the probe (evals/probe/spec.md on a fresh calc repo). Every run is
                                    appended to ~/.local/state/ageha/pass-k.jsonl with the team fit cast.
@@ -125,6 +126,25 @@ def record(spec: Path, k: int, statuses: list[str]) -> None:
                             "team": {r: getattr(cast, r).name for r in ("implementer", "contract", "reviewer")}}) + "\n")
 
 
+def history() -> None:
+    """The pass^k runs recorded by record(): one line per run, newest last, result from the row's `pass`."""
+    rows = []
+    if HISTORY.is_file():
+        for line in HISTORY.read_text().splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    if not rows:
+        print("記録はまだありません。")
+        return
+    for row in rows:
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["ts"]))
+        team = row["team"]
+        print(f"{stamp}  pass^{row['k']}: {'成功' if row['pass'] else '失敗'}"
+              f"（{row['statuses'].count('merged')}/{row['k']}）  実装 {team['implementer']}、レビュー {team['reviewer']}")
+
+
 def real_pass_k(repo: Path, spec: Path, k: int) -> tuple[int, list[str]]:
     """Run a real spec k times on scratch clones (never the real repo): how many merged, and their statuses."""
     statuses = []
@@ -142,6 +162,9 @@ def real_pass_k(repo: Path, spec: Path, k: int) -> tuple[int, list[str]]:
 
 
 def main(argv: list[str]) -> int:
+    if argv[:1] == ["--history"]:
+        history()
+        return 0
     if argv[:1] == ["--real"]:
         k = int(argv[argv.index("-k") + 1]) if "-k" in argv else 3
         spec_given = len(argv) > 1 and not argv[1].startswith("-")
