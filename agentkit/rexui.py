@@ -17,8 +17,9 @@ when whoever started it (an agent's session) ends. In the tab the pipeline lays 
   └──────────────────────────────────────────────────────┘
 
 The tab's name carries the state (● running, ✓ merged, ⏸ waiting for a person, ✗ stopped). A merged or discarded
-task's tab closes; the others stay for reading. The `ageha` tab (the dashboard of every task) opens with the first
-task tab. Everything here is best effort: Rex being absent or failing never affects a task. AGEHA_REX=0 turns it off.
+task's tab closes; the others stay for reading. Tabs are units of work to switch to; what is looked at together is
+panes. So the dashboard of every task is not a tab but a slim pane right of the pane that started the work (the
+orchestrator's), always in view while talking to it. Everything here is best effort: Rex being absent or failing never affects a task. AGEHA_REX=0 turns it off.
 """
 
 from __future__ import annotations
@@ -67,14 +68,17 @@ def label(t: Task) -> str:
     return f"{GLYPH.get(t.status, '✗')} {title}"
 
 
-def _window_labels() -> dict[str, str]:
-    d = _rex("window", "ls", "--json") or {}
-    return {w.get("label", ""): w.get("window_id", "") for w in d.get("windows", [])}
-
-
 def ensure_dashboard() -> None:
-    if DASHBOARD not in _window_labels():
-        _rex("window", "new", DASHBOARD, "--focus=false", "--json", "--", AGEHA, "watch")
+    """The dashboard as a slim pane right of the pane that starts the work (the orchestrator's), so it is in view
+    while talking to it; once per tab."""
+    me = os.environ.get("REX_BLOCK", "")
+    window = ((_rex("block", "inspect", me, "--json") or {}).get("block") or {}).get("window_id")
+    for w in (_rex("window", "ls", "--json") or {}).get("windows", []):
+        if w.get("window_id") == window and any(b.get("label") == DASHBOARD for layer in w.get("layers", [])
+                                                for b in layer.get("blocks", [])):
+            return
+    _rex("split", "-b", me, "--split=right", "--ratio", "28", "--focus=false", "--label", DASHBOARD, "--json",
+         "--", AGEHA, "watch")
 
 
 def run_in_tab(argv: list[str], cwd: Path) -> int | None:

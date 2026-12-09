@@ -152,6 +152,52 @@ def dashboard(tasks: list[Task], now: float | None = None) -> Group:
     return Group(*parts)
 
 
+SIDE_WIDTH = 70  # narrower than this, the dashboard is the slim side view (a pane beside the orchestrator)
+
+
+def _line(text: str, style: str = "", indent: int = 0) -> Text:
+    return Text(" " * indent + text, style=style, no_wrap=True, overflow="ellipsis")
+
+
+def side(tasks: list[Task], now: float | None = None) -> Group:
+    """The dashboard for a slim pane: what runs, what waits for a person, what just finished, one line each."""
+    now = now or time.time()
+    running = [t for t in tasks if t.status.value == "running" and store.pid_alive(t.pid)]
+    waiting = [t for t in tasks if t.status.value == "needs_human"]
+    head = Text(no_wrap=True)
+    head.append(" ageha ", style="bold black on cyan")
+    head.append(f" {time.strftime('%H:%M', time.localtime(now))}  ")
+    head.append(f"● {len(running)}", style="cyan")
+    head.append("  ")
+    head.append(f"⏸ {len(waiting)}", style="yellow" if waiting else "grey50")
+    parts: list = [head, Text()]
+    for t in running:
+        steps, ahead = _steps(t)
+        parts.append(_line(f"● {t.title}", "bold cyan"))
+        cur = steps[-1] if steps else None
+        if cur and cur.state == ACTIVE:
+            acts = activity(t, since=cur.start)
+            doing = f"{cur.name} {dur(now - cur.start)}" + (f"  {acts[-1].who}: {acts[-1].text}" if acts else "")
+            parts.append(_line(doing, "grey70", 2))
+        parts.append(Text("  ", no_wrap=True, overflow="ellipsis").append_text(stepper(steps, ahead)))
+    if not running:
+        parts.append(_line("実行中のタスクはありません", "grey50"))
+    if waiting:
+        parts += [Text(), _line("判断待ち", "bold yellow")]
+        parts += [_line(f"⏸ {t.title}", "yellow") for t in waiting]
+    recent = sorted((t for t in tasks if t.status.value not in ("running", "needs_human")), key=lambda t: t.updated)[-10:]
+    if recent:
+        parts += [Text(), _line("最近", "bold")]
+        for t in reversed(recent):
+            icon, color = {"merged": ("✓", "green"), "discarded": ("·", "grey50")}.get(t.status.value, ("✗", "red"))
+            line = Text(no_wrap=True, overflow="ellipsis")
+            line.append(f"{icon} ", style=color)
+            line.append(f"{clock(t.updated)} ", style="grey50")
+            line.append(t.title, style="grey50" if t.status.value == "discarded" else "")
+            parts.append(line)
+    return Group(*parts)
+
+
 # ---------------------------------------------------------------- one task
 
 def task_view(t: Task, now: float | None = None) -> Group:
@@ -215,9 +261,9 @@ def _tasks() -> list[Task]:
     return sorted(store.all_tasks(), key=lambda t: t.created)
 
 
-def frame(task_id: str | None, feed: bool) -> Group:
+def frame(task_id: str | None, feed: bool, width: int = 120) -> Group:
     if not task_id:
-        return dashboard(_tasks())
+        return side(_tasks()) if width < SIDE_WIDTH else dashboard(_tasks())
     t = store.load(task_id)
     return feed_view(t) if feed else task_view(t)
 
@@ -225,12 +271,12 @@ def frame(task_id: str | None, feed: bool) -> Group:
 def watch(task_id: str | None = None, feed: bool = False, once: bool = False) -> int:
     console = Console()
     if once or not console.is_terminal:
-        console.print(frame(task_id, feed))
+        console.print(frame(task_id, feed, console.width))
         return 0
     try:
-        with Live(frame(task_id, feed), console=console, screen=True, refresh_per_second=4) as live:
+        with Live(frame(task_id, feed, console.width), console=console, screen=True, refresh_per_second=4) as live:
             while True:
                 time.sleep(1)
-                live.update(frame(task_id, feed))
+                live.update(frame(task_id, feed, console.width))
     except KeyboardInterrupt:
         return 0

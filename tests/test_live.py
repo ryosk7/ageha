@@ -116,10 +116,13 @@ class RexTabTest(unittest.TestCase):
         self.assertEqual(t.rex_window, "window:w1")
         calls = self.calls()
         news = [c for c in calls if c[:2] == ["window", "new"]]
-        self.assertEqual([c[2] for c in news], ["ageha", "● Add div"])  # dashboard first, then the task
+        self.assertEqual([c[2] for c in news], ["● Add div"])
+        dash = [c for c in calls if "ageha" in c and c[0] == "split"]  # the dashboard: a pane beside the caller
+        self.assertEqual(dash[0][:4], ["split", "-b", "block:me", "--split=right"])
+        self.assertEqual(dash[0][-1], "watch")
         self.assertTrue(all("--focus=false" in c for c in calls if c[0] in ("window", "split") and c[1:2] != ["ls"]))
-        self.assertEqual(news[1][-2:], ["watch", "t"])
-        splits = [c for c in calls if c[0] == "split"]
+        self.assertEqual(news[0][-2:], ["watch", "t"])
+        splits = [c for c in calls if c[0] == "split" and "ageha" not in c]
         self.assertEqual(splits[0][-3:], ["watch", "t", "--feed"])
         self.assertIn("/w", splits[1])
 
@@ -164,6 +167,20 @@ if "--json" in args:
     print(json.dumps({"window_id": "window:tab", "block_ids": ["block:tab"], "windows": [],
                       "block": {"window_id": "window:tab"}}))
 """
+
+
+class SideViewTest(unittest.TestCase):
+    def test_a_slim_pane_gets_one_line_per_task(self):
+        from rich.console import Console
+        from ageha import tui
+        done = task(status=Status.MERGED, pr_url="https://github.com/o/r/pull/4", created=0.0, updated=60.0)
+        waiting = task(status=Status.NEEDS_HUMAN, title="Needs a person", created=0.0, updated=60.0)
+        console = Console(width=40, record=True)
+        console.print(tui.side([done, waiting], now=120.0))
+        out = console.export_text()
+        self.assertIn("⏸ Needs a person", out)
+        self.assertIn("Add div", out)
+        self.assertTrue(all(len(line) <= 40 for line in out.splitlines()))
 
 
 class RunInTabTest(unittest.TestCase):
