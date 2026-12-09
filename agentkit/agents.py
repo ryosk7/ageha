@@ -61,7 +61,12 @@ other context could build it and a reviewer could objectively verify it:
 - error cases / boundaries are specified where relevant
 - allowed_paths cover the files that must change (including tests) and nothing unnecessary
 - it does not require changing verification/lint/CI config unless that is the explicit goal
-Read the repository as needed to check paths and feasibility. Return issues that must be fixed before work starts.
+Read the repository as needed to check paths and feasibility.
+Use a blocking kind only when a named acceptance criterion or required behaviour cannot be verified as written
+("untestable"), contradicts another ("contradictory"), a requirement needed for the stated Goal is missing
+("missing_for_goal"), or the spec asks for something unsafe ("unsafe"); "criterion" quotes or names it.
+Everything else, including extra edge cases and wording, is "advice" (non-blocking; it is passed to the
+implementer, which may ignore it).
 
 SPEC:
 {spec}"""
@@ -93,7 +98,14 @@ FINDING = {"type": "object", "additionalProperties": False,
                           "category": {"type": "string"},
                           "summary": {"type": "string"}, "evidence": {"type": "string"}}}
 CONTRACT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["agree", "issues"],
-                   "properties": {"agree": {"type": "boolean"}, "issues": {"type": "array", "items": {"type": "string"}}}}
+                   "properties": {"agree": {"type": "boolean"},
+                                  "issues": {"type": "array", "items": {
+                                      "type": "object", "additionalProperties": False,
+                                      "required": ["kind", "criterion", "detail"],
+                                      "properties": {"kind": {"enum": ["untestable", "contradictory", "missing_for_goal",
+                                                                        "unsafe", "advice"]},
+                                                      "criterion": {"type": "string"},
+                                                      "detail": {"type": "string"}}}}}}
 REVIEW_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["verdict", "findings"],
                  "properties": {"verdict": {"enum": ["approve", "request_changes"]},
                                 "findings": {"type": "array", "items": FINDING}}}
@@ -163,7 +175,7 @@ def _review(worktree: Path, prompt: str, schema: dict, log_path: Path, scratch: 
 
 
 def review_contract(worktree: Path, spec_text: str, log_path: Path, scratch: Path) -> dict:
-    return _review(worktree, CONTRACT_PROMPT.format(spec=spec_text), CONTRACT_SCHEMA, log_path, scratch)
+    return normalize_contract(_review(worktree, CONTRACT_PROMPT.format(spec=spec_text), CONTRACT_SCHEMA, log_path, scratch))
 
 
 def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Path) -> str:
@@ -173,6 +185,26 @@ def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Pa
 def review_code(worktree: Path, spec_text: str, base: str, verify_label: str, log_path: Path, scratch: Path) -> dict:
     prompt = code_review_prompt(spec_text, base, verify_label, scratch)
     return normalize_review(_review(worktree, prompt, REVIEW_SCHEMA, log_path, scratch))
+
+
+def _issue_field(item: dict, key: str) -> str:
+    # per spec: str(x).strip() when the key is present (so null renders as "None"), "" when absent
+    return str(item[key]).strip() if key in item else ""
+
+
+def normalize_contract(result: dict) -> dict:
+    """Enforce what the schema cannot express: only a named defect in an acceptance criterion blocks.
+    A blocking kind without a named criterion, or an advice kind, becomes non-blocking advice; a bare
+    string (legacy shape) still blocks. The model's own `agree` is ignored."""
+    blocking, advice = [], []
+    issues = result.get("issues")
+    for item in issues if isinstance(issues, list) else []:
+        if isinstance(item, str):
+            blocking.append(item)
+        elif isinstance(item, dict):
+            rendered = f"{_issue_field(item, 'kind')}: {_issue_field(item, 'criterion')}: {_issue_field(item, 'detail')}"
+            (blocking if _issue_field(item, "kind") != "advice" and _issue_field(item, "criterion") else advice).append(rendered)
+    return {"agree": not blocking, "issues": blocking, "advice": advice}
 
 
 def normalize_review(result: dict) -> dict:
