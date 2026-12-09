@@ -75,5 +75,10 @@ class DepsTest(unittest.TestCase):
                 mock.patch.object(deps, "installed_tool", side_effect=lambda n: deps.setup.deps()["tools"][n]):
             rows = {n: (p, h) for n, p, h in deps.status()}
             self.assertNotEqual(*rows["langgraph"])
-            self.assertEqual(deps.main([]), 1)
-        self.assertEqual(deps.try_upgrade("requests==1.0", apply=False), 2)
+            import contextlib
+            import io
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(deps.main([]), 1)
+            self.assertIn("NG  langgraph", out.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(deps.try_upgrade("requests==1.0", apply=False), 2)
