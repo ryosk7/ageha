@@ -65,5 +65,9 @@ elif kind == "judge":
 elif kind == "review":
     f = d / f"review-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {"verdict": "approve", "findings": []}
+override = d / f"{kind}-{n}.result.json"  # a whole CLI result, e.g. an API error such as the output-token cap
+if override.exists():
+    print(override.read_text())
+    sys.exit(0)
 print(json.dumps({"type": "result", "is_error": False, "session_id": f"{kind}-session",
                   "result": f"fake {kind} {n}", "structured_output": structured}))

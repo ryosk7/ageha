@@ -1,0 +1,45 @@
+{
+ "incident": "2026-12-09: round 2 fixed round 1's finding but surfaced a new one; the count rule (1 -> 1) stopped it.",
+ "files": {
+  "qwen-1.sh": "echo '# try 1' >> calc.py\n",
+  "qwen-2.sh": "echo '# try 2' >> calc.py\n",
+  "qwen-3.sh": "echo '# try 3' >> calc.py\n",
+  "review-1.json": {
+   "verdict": "request_changes",
+   "findings": [
+    {
+     "severity": "blocking",
+     "basis": "spec",
+     "category": "missing-edge-case",
+     "summary": "div(1, 0) crashes",
+     "evidence": "run",
+     "reproduction": "python3 -c 'import calc; calc.div(1, 0)' -> ZeroDivisionError"
+    }
+   ]
+  },
+  "review-2.json": {
+   "verdict": "request_changes",
+   "findings": [
+    {
+     "severity": "blocking",
+     "basis": "spec",
+     "category": "missing-edge-case",
+     "summary": "new regression from the fix",
+     "evidence": "run",
+     "reproduction": "python3 -c 'import calc; calc.div(1, 0)' -> ZeroDivisionError"
+    }
+   ],
+   "previous": [
+    {
+     "number": 1,
+     "status": "fixed",
+     "evidence": "ok"
+    }
+   ]
+  }
+ },
+ "expect": {
+  "status": "merged",
+  "rounds": 3
+ }
+}

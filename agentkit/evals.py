@@ -1,0 +1,132 @@
+"""Harness regression suite: real incidents replayed with scripted agents, plus pass^k with real agents.
+
+  ageha eval                       replay every case in evals/cases (deterministic, no network, ~seconds)
+  ageha eval --real SPEC -k 3      run a real spec k times on a scratch clone; pass^k = all k merged
+
+A case (evals/cases/<name>.json) records an incident and what the harness must do now:
+  {"incident": "...", "spec": optional text, "runs": 1, "env": {...},
+   "files": {"qwen-1.sh": "...", "review-1.json": {...}, ...},   # scripted agent behaviour (tests/fake_agent.py)
+   "expect": {"status": "merged", "stop_reason": null, "rounds": 1, "contract_calls": 1}}
+evals/** is a judge path in the merge policy: changes to it always need a human, so whatever optimizes the
+harness cannot rewrite its own grading (docs/ARCHITECTURE.md).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CASES = Path(os.environ.get("AGEHA_EVALS_DIR") or ROOT / "evals" / "cases")
+FAKES = ROOT / "tests"
+DEFAULT_SPEC = "---\ntitle: Add div\nallowed_paths:\n  - calc.py\n  - test_calc.py\n---\n\nAdd div(a, b).\n"
+
+
+@dataclass
+class Outcome:
+    case: str
+    ok: bool
+    detail: str
+
+
+def _env(base: Path, wrapper: Path, extra: dict) -> dict:
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("CLAUDECODE", "TRACEPARENT", "AGENTKIT_EXTRA_REVIEW_WHEN", "AGENTKIT_HOLD")
+           and not k.startswith("LANGFUSE_")}
+    env.update({"AGENTKIT_QWEN": str(wrapper / "qwen"), "AGENTKIT_CLAUDE": str(wrapper / "claude"),
+                "AGENTKIT_CODEX": str(wrapper / "codex"), "AGENTKIT_AGY": str(wrapper / "agy"),
+                "AGENTKIT_STATE_DIR": str(base / "state"), "FAKE_DIR": str(base / "fake"),
+                "AGENTKIT_REVIEWERS": "", "AGENTKIT_CONFIG": str(base / "agentkit.json"),
+                "AGENTTRACE_ENV_FILE": "/dev/null", "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+    env.update(extra)
+    return env
+
+
+def replay(case_file: Path) -> Outcome:
+    case = json.loads(case_file.read_text())
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        repo, fake, wrapper = base / "repo", base / "fake", base / "bin"
+        for d in (repo, fake, wrapper):
+            d.mkdir()
+        for role in ("qwen", "claude"):
+            (wrapper / role).write_text(f"#!/bin/sh\nFAKE_ROLE={role} exec {sys.executable} {FAKES / 'fake_agent.py'} \"$@\"\n")
+        for vendor in ("codex", "agy"):
+            (wrapper / vendor).write_text(
+                f"#!/bin/sh\nFAKE_VENDOR={vendor} exec {sys.executable} {FAKES / 'fake_vendor.py'} \"$@\"\n")
+        for w in wrapper.iterdir():
+            w.chmod(0o755)
+        for name, body in case.get("files", {}).items():
+            (fake / name).write_text(body if isinstance(body, str) else json.dumps(body))
+        env = _env(base, wrapper, case.get("env", {}))
+        git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, env=env)  # noqa: E731
+        git("init", "-q", "-b", "main")
+        (repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        (repo / "test_calc.py").write_text("from calc import add\nassert add(1, 2) == 3\n")
+        (repo / "Makefile").write_text("verify:\n\t@test ! -e BROKEN\n")
+        git("add", "-A")
+        git("commit", "-qm", "init")
+        spec = base / "spec.md"
+        spec.write_text(case.get("spec", DEFAULT_SPEC))
+        report = {}
+        for _ in range(case.get("runs", 1)):
+            p = subprocess.run([str(ROOT / "bin" / "agent-task"), "run", "-C", str(repo), "--mode", "local", str(spec)],
+                               capture_output=True, text=True, env=env, timeout=300)
+            try:
+                report = json.loads(p.stdout[p.stdout.index("{\n"):])
+            except ValueError:
+                return Outcome(case_file.stem, False, f"no report: {(p.stderr or p.stdout)[-300:]}")
+        counts = {k: int((fake / f"count-{k}").read_text()) if (fake / f"count-{k}").exists() else 0
+                  for k in ("contract", "qwen", "review")}
+        got = {"status": report.get("status"), "stop_reason": report.get("stop_reason"), "rounds": report.get("rounds"),
+               "contract_calls": counts["contract"], "qwen_calls": counts["qwen"],
+               "patch_saved": bool(report.get("final_patch") and Path(report["final_patch"]).is_file())}
+        wrong = {k: (v, got.get(k)) for k, v in case["expect"].items() if got.get(k) != v}
+    if wrong:
+        return Outcome(case_file.stem, False, "; ".join(f"{k}: expected {e!r}, got {g!r}" for k, (e, g) in wrong.items()))
+    return Outcome(case_file.stem, True, "ok")
+
+
+def run_suite() -> list[Outcome]:
+    return [replay(f) for f in sorted(CASES.glob("*.json"))]
+
+
+def real_pass_k(repo: Path, spec: Path, k: int) -> tuple[int, list[str]]:
+    """Run a real spec k times on scratch clones (never the real repo): how many merged, and their statuses."""
+    statuses = []
+    for i in range(k):
+        with tempfile.TemporaryDirectory() as tmp:
+            clone = Path(tmp) / "repo"
+            subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
+            p = subprocess.run([str(ROOT / "bin" / "agent-task"), "run", "-C", str(clone), "--mode", "local", str(spec)],
+                               capture_output=True, text=True)
+            try:
+                statuses.append(json.loads(p.stdout[p.stdout.index("{\n"):])["status"])
+            except ValueError:
+                statuses.append("error")
+    return sum(s == "merged" for s in statuses), statuses
+
+
+def main(argv: list[str]) -> int:
+    if argv[:1] == ["--real"]:
+        if len(argv) < 2:
+            print("ageha eval --real SPEC [-k N] [-C REPO]", file=sys.stderr)
+            return 2
+        spec = Path(argv[1])
+        k = int(argv[argv.index("-k") + 1]) if "-k" in argv else 3
+        repo = Path(argv[argv.index("-C") + 1]) if "-C" in argv else Path(".")
+        merged, statuses = real_pass_k(repo, spec, k)
+        print(f"pass^{k}: {'成功' if merged == k else '失敗'}（{merged}/{k} 回 merge: {', '.join(statuses)}）")
+        return 0 if merged == k else 1
+    outcomes = run_suite()
+    for o in outcomes:
+        print(f"{'OK ' if o.ok else 'NG '} {o.case}" + ("" if o.ok else f": {o.detail}"))
+    passed = sum(o.ok for o in outcomes)
+    print(f"回帰テスト: {passed}/{len(outcomes)} 件が通りました。")
+    return 0 if passed == len(outcomes) else 1

@@ -1,0 +1,14 @@
+{
+ "incident": "2026-12-09: a 3600 s timeout threw away 663 lines of implementation.",
+ "env": {
+  "AGENTKIT_AGENT_TIMEOUT": "3"
+ },
+ "files": {
+  "qwen-1.sh": "echo '# partial work' >> calc.py; sleep 20\n"
+ },
+ "expect": {
+  "status": "error",
+  "stop_reason": "timeout",
+  "patch_saved": true
+ }
+}

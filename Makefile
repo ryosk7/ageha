@@ -3,3 +3,4 @@ verify:
 	cd hooks && python3 -m unittest discover -s . -q
 	cd tests && python3 -m unittest discover -s . -q
 	bin/agent-hygiene check
+	bin/ageha eval

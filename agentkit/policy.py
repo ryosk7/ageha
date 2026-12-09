@@ -30,6 +30,7 @@ JUDGE_GLOBS = (
     "tsconfig*.json", "jest.config.*", "vitest.config.*", "playwright.config.*",
     ".golangci.y*ml", "rustfmt.toml", "clippy.toml", ".rubocop.yml",
     ".github/**", ".gitlab-ci.yml", ".circleci/**", "scripts/verify*", POLICY_FILE,
+    "evals/**",  # the harness regression suite: an implementer or optimizer must not grade itself
 )
 DEPENDENCY_GLOBS = (
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "requirements*.txt", "poetry.lock",

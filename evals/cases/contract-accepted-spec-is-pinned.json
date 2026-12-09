@@ -1,0 +1,12 @@
+{
+ "incident": "2026-12-09: a byte-identical spec passed contract review twice and failed it once.",
+ "runs": 2,
+ "files": {
+  "qwen-1.sh": "echo '# try 1' >> calc.py\n",
+  "qwen-2.sh": "echo '# again' >> calc.py\n"
+ },
+ "expect": {
+  "status": "merged",
+  "contract_calls": 1
+ }
+}

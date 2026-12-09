@@ -1,0 +1,21 @@
+{
+ "incident": "2026-12-09: the same spec was accepted twice and rejected once with 10 detail remarks; specs grew for hours.",
+ "files": {
+  "contract-1.json": {
+   "agree": false,
+   "issues": [
+    {
+     "kind": "advice",
+     "criterion": "",
+     "detail": "say the date format"
+    }
+   ]
+  },
+  "qwen-1.sh": "echo '# try 1' >> calc.py\n"
+ },
+ "expect": {
+  "status": "merged",
+  "rounds": 1,
+  "contract_calls": 1
+ }
+}
