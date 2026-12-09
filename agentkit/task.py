@@ -11,6 +11,7 @@ import os
 import shutil
 import signal
 import subprocess
+import time
 from pathlib import Path
 
 from . import agents, decide, events, gitutil, pins, policy, reviewers, store, tracing, verify
@@ -18,6 +19,7 @@ from .spec import Spec
 from .store import Status, Task
 
 MAX_ROUNDS = 3
+LEGACY_STALE_S = 3 * 3600  # a pre-`pid` running task untouched this long is treated as dead
 CO_AUTHOR = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 EXIT = {Status.MERGED: 0, Status.NEEDS_HUMAN: 3, Status.ESCALATED: 4, Status.CONTRACT_REJECTED: 5,
         Status.ERROR: 1, Status.DISCARDED: 0}
@@ -440,7 +442,8 @@ def reconcile_stale() -> list[str]:
     """Running tasks whose process is gone (killed without a chance to record it) become typed stops."""
     fixed = []
     for t in store.all_tasks():
-        if t.status is Status.RUNNING and t.pid and not store.pid_alive(t.pid):
+        legacy_idle = t.pid is None and time.time() - t.updated > LEGACY_STALE_S  # tasks from before `pid`
+        if t.status is Status.RUNNING and (legacy_idle or (t.pid and not store.pid_alive(t.pid))):
             _save_patch(t)
             t.stop_reason = "interrupted"
             t.finish(Status.ERROR, "the run process disappeared without recording a result; work saved")

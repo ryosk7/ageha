@@ -1,0 +1,162 @@
+"""ageha: one command for the harness.
+
+  ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|github] [--tab]
+                               delegate a spec (Qwen implements, reviewers check, the policy gates the merge)
+  ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
+  ageha watch [--once]         live progress (open it in its own Rex tab)
+  ageha approve [ID]           review and approve waiting tasks: a Japanese summary, then y / N / q
+  ageha discard ID             drop a task (its work is kept as a patch)
+  ageha history ID             the task's recorded events
+  ageha stats                  outcomes, revert rate, recurring findings
+  ageha import                 load tasks from before the event log into it
+  ageha trace|hygiene|optimize ...   the tracing, hygiene and optimizer tools
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+from agentkit import cli as agentkit_cli
+from agentkit import events, store, task
+
+from . import views
+
+WATCH_TAB = "ageha 進捗"
+
+
+def _tasks() -> list:
+    return store.all_tasks()
+
+
+def human_terminal() -> bool:
+    """Approval is for a person at a terminal, never for an agent (agents run without a TTY, or inside Claude Code)."""
+    return sys.stdin.isatty() and sys.stdout.isatty() and not os.environ.get("CLAUDECODE")
+
+
+def cmd_status(task_id: str | None) -> int:
+    fixed = task.reconcile_stale()
+    for tid in fixed:
+        print(f"記録を直しました: {tid} は実行中のまま止まっていたので「中断」にしました（差分は保存済み）。")
+    if task_id:
+        print(views.detail(store.load(task_id)))
+        return 0
+    tasks = _tasks()
+    if not tasks:
+        print("タスクはまだありません。")
+        return 0
+    for t in tasks[-20:]:
+        print(views.one_line(t))
+    waiting = [t for t in tasks if t.status.value == "needs_human"]
+    if waiting:
+        print(f"\n承認待ちが {len(waiting)} 件あります。`ageha approve` で確認できます。")
+    return 0
+
+
+def cmd_watch(once: bool) -> int:
+    if once:
+        print(views.progress(_tasks()))
+        return 0
+    try:
+        while True:
+            sys.stdout.write("\033[H\033[2J" + views.progress(_tasks()) + "\n")
+            sys.stdout.flush()
+            time.sleep(5)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_approve(task_id: str | None, ask=input) -> int:
+    if not human_terminal():
+        print("ageha approve は、人がターミナル（Rex のペインなど）で実行します。エージェントからは承認できません。",
+              file=sys.stderr)
+        return 2
+    if task_id:
+        candidates = [store.load(task_id)]
+    else:
+        candidates = [t for t in _tasks() if t.status.value == "needs_human"]
+    if not candidates:
+        print("承認待ちの変更はありません。")
+        return 0
+    rc = 0
+    for i, t in enumerate(candidates, 1):
+        print(f"\n[{i}/{len(candidates)}]")
+        print(views.approval_summary(t))
+        answer = ask("\nこの変更を承認して merge しますか？ [y/N/q] ").strip().lower()
+        if answer == "q":
+            print("終了します。")
+            break
+        if answer != "y":
+            print("承認しませんでした（そのまま残します）。")
+            continue
+        code = task.approve(t.id)
+        print("merge しました。" if code == 0 else f"承認しましたが、merge できませんでした（終了コード {code}）。"
+              f"`ageha status {t.id}` で理由を確認できます。")
+        rc = rc or code
+    return rc
+
+
+def open_watch_tab() -> None:
+    """Show progress in its own Rex tab (once): only inside Rex, and only if the tab is not open yet."""
+    rex = shutil.which("rex")
+    if not rex or not os.environ.get("REX_BLOCK"):
+        return
+    windows = subprocess.run([rex, "window", "ls"], capture_output=True, text=True).stdout
+    if WATCH_TAB in windows:
+        return
+    ageha = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "ageha")
+    p = subprocess.run([rex, "run", "--focus=false", "--", ageha, "watch"], capture_output=True, text=True)
+    block = p.stdout.strip().splitlines()[-1] if p.returncode == 0 and p.stdout.strip() else ""
+    if block:
+        info = subprocess.run([rex, "block", "inspect", block], capture_output=True, text=True).stdout
+        window = next((w for w in info.split() if w.startswith("window:")), "")
+        if window:
+            subprocess.run([rex, "window", "rename", window, WATCH_TAB], capture_output=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "run":
+        if "--tab" in rest:
+            rest.remove("--tab")
+            open_watch_tab()
+        return agentkit_cli.main(["run", *rest])
+    if cmd in ("discard", "stats"):
+        return agentkit_cli.main([cmd, *rest])
+    if cmd == "status":
+        return cmd_status(rest[0] if rest else None)
+    if cmd == "watch":
+        return cmd_watch("--once" in rest)
+    if cmd == "approve":
+        return cmd_approve(rest[0] if rest else None)
+    if cmd == "history":
+        if not rest:
+            print("ageha history ID", file=sys.stderr)
+            return 2
+        print(views.history(rest[0]))
+        return 0
+    if cmd == "import":
+        print(f"{events.import_legacy()} 件のタスクを出来事ログに取り込みました。")
+        return 0
+    if cmd == "trace":
+        from agenttrace.cli import main as trace_main
+        return trace_main(rest)
+    if cmd == "hygiene":
+        from agenthygiene.cli import main as hygiene_main
+        return hygiene_main(rest)
+    if cmd == "optimize":
+        from agentoptimize.cli import main as optimize_main
+        return optimize_main(rest)
+    print(f"ageha: 知らないコマンドです: {cmd}\n{__doc__}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

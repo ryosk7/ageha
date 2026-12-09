@@ -1,0 +1,152 @@
+"""The ageha command: approval flow, status, history, progress view, dispatch."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from test_task import RepoFixture  # noqa: E402
+
+AGEHA = HERE.parent / "bin" / "ageha"
+
+
+class AgehaFixture(RepoFixture):
+    """Runs tasks through the real pipeline with fakes, then drives ageha in-process against the same state."""
+
+    def setUp(self):
+        super().setUp()
+        from agentkit import store
+        self.store, self._root = store, store.ROOT
+        store.ROOT = self.state
+        self._env = mock.patch.dict(os.environ, {k: v for k, v in self.env.items()
+                                                  if k.startswith(("AGENTKIT_", "GIT_", "FAKE_", "AGENTTRACE_"))})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self.store.ROOT = self._root
+        super().tearDown()
+
+    def waiting_task(self):
+        n = self.calls("qwen") + 1  # fake scripts are numbered per call
+        self.script(f"qwen-{n}.sh", "echo '# x' >> calc.py; echo 'x = 1' > other.py\n")  # other.py: not allowed
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (3, "needs_human"), r)
+        return r["task"]
+
+    def ageha(self, *args, ask=None, tty=True):
+        from ageha import cli
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(cli, "human_terminal", return_value=tty):
+            if args[0] == "approve":
+                rc = cli.cmd_approve(args[1] if len(args) > 1 else None, ask=ask or (lambda _: "n"))
+            else:
+                rc = cli.main(list(args))
+        return rc, out.getvalue()
+
+
+class ApproveTest(AgehaFixture):
+    def test_nothing_waiting(self):
+        rc, out = self.ageha("approve")
+        self.assertEqual(rc, 0)
+        self.assertIn("承認待ちの変更はありません。", out)
+
+    def test_summary_then_yes_merges(self):
+        tid = self.waiting_task()
+        prompts = []
+        rc, out = self.ageha("approve", ask=lambda p: prompts.append(p) or "y")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("人の承認が必要な理由", out)
+        self.assertIn("other.py", out)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("[y/N/q]", prompts[0])
+        self.assertEqual(self.store.load(tid).status.value, "merged")
+        self.assertEqual(self.git("rev-list", "--count", "main"), "2")
+
+    def test_default_answer_keeps_the_task_waiting(self):
+        tid = self.waiting_task()
+        rc, out = self.ageha("approve", ask=lambda _: "")
+        self.assertEqual(rc, 0)
+        self.assertIn("承認しませんでした", out)
+        self.assertEqual(self.store.load(tid).status.value, "needs_human")
+
+    def test_quit_stops_asking(self):
+        self.waiting_task()
+        self.waiting_task()
+        asked = []
+        rc, out = self.ageha("approve", ask=lambda p: asked.append(p) or "q")
+        self.assertEqual(len(asked), 1)
+        self.assertIn("終了します", out)
+
+    def test_refused_without_a_person_at_a_terminal(self):
+        self.waiting_task()
+        rc, _ = self.ageha("approve", tty=False)
+        self.assertEqual(rc, 2)
+
+    def test_launcher_refuses_inside_an_agent(self):
+        p = subprocess.run([str(AGEHA), "approve"], capture_output=True, text=True,
+                           env={**self.env, "CLAUDECODE": "1"})
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("エージェントからは承認できません", p.stderr)
+
+
+class StatusHistoryWatchTest(AgehaFixture):
+    def test_status_lists_tasks_and_points_to_approve(self):
+        tid = self.waiting_task()
+        rc, out = self.ageha("status")
+        self.assertIn(tid, out)
+        self.assertIn("承認待ち", out)
+        self.assertIn("ageha approve", out)
+        rc, out = self.ageha("status", tid)
+        self.assertIn("次の手", out)
+
+    def test_status_repairs_a_stale_running_task(self):
+        rc, r = self.run_task()
+        f = self.state / "tasks" / r["task"] / "task.json"
+        d = json.loads(f.read_text())
+        d.update(status="running", pid=2 ** 22 + 4321)
+        f.write_text(json.dumps(d))
+        rc, out = self.ageha("status")
+        self.assertIn("記録を直しました", out)
+        self.assertEqual(self.store.load(r["task"]).stop_reason, "interrupted")
+
+    def test_history_shows_the_recorded_steps(self):
+        tid = self.waiting_task()
+        rc, out = self.ageha("history", tid)
+        for word in ("開始", "仕様のレビュー", "実装", "検証", "レビュー", "承認待ち"):
+            self.assertIn(word, out)
+
+    def test_watch_once(self):
+        self.waiting_task()
+        rc, out = self.ageha("watch", "--once")
+        self.assertIn("実行中のタスクはありません", out)
+        self.assertIn("承認待ち", out)
+
+    def test_phase_of_a_running_task(self):
+        from ageha import views
+        from agentkit.store import Task
+        t = Task(id="x", repo="/r", base="main", base_sha="s", mode="local", title="t")
+        self.assertIn("仕様のレビュー中", views.phase(t))
+        t.contract = {"agree": True}
+        self.assertIn("ラウンド1: Qwen が実装中", views.phase(t))
+        t.rounds = [{"round": 1, "qwen_report": "r"}]
+        self.assertIn("ラウンド1: 検証とレビュー中", views.phase(t))
+        t.rounds[0]["outcome"] = "request_changes"
+        self.assertIn("ラウンド2: Qwen が実装中", views.phase(t))
+
+    def test_import_and_unknown_command(self):
+        rc, out = self.ageha("import")
+        self.assertIn("取り込みました", out)
+        p = subprocess.run([str(AGEHA), "bogus"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
