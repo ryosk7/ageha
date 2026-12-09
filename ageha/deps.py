@@ -19,6 +19,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from agentkit.text import msg
+
 from . import setup
 
 # tests that exercise each pinned Python package (run with the candidate venv)
@@ -55,12 +57,11 @@ def try_upgrade(requirement: str, apply: bool) -> int:
     name, _, version = requirement.partition("==")
     pins = setup.deps()
     if name not in pins["python"] or not version:
-        print(f"NAME==VERSION の形で、deps.json の python にあるパッケージを指定してください: {sorted(pins['python'])}",
-              file=sys.stderr)
+        print(msg("deps.bad_requirement", packages=sorted(pins["python"])), file=sys.stderr)
         return 2
     uv = shutil.which("uv")
     if not uv:
-        print("uv がありません。", file=sys.stderr)
+        print(msg("deps.no_uv"), file=sys.stderr)
         return 2
     want = {**pins["python"], name: version}
     with tempfile.TemporaryDirectory(prefix="ageha-deps-") as tmp:
@@ -70,23 +71,24 @@ def try_upgrade(requirement: str, apply: bool) -> int:
         p = subprocess.run([uv, "pip", "install", "-q", "--python", str(venv / "bin/python"),
                             *[f"{n}=={v}" for n, v in sorted(want.items())]], capture_output=True, text=True, env=env)
         if p.returncode != 0:
-            print(f"インストールできませんでした:\n{p.stderr[-800:]}")
+            print(msg("deps.install_failed", stderr=p.stderr[-800:]))
             return 1
         tests = DEPENDENT_TESTS.get(name, [])
         t = subprocess.run([sys.executable, "-m", "unittest", "-q", *tests], cwd=setup.REPO / "tests",
                            capture_output=True, text=True, env={**os.environ, "AGEHA_VENV": str(venv)})
         tail = "\n".join(t.stderr.strip().splitlines()[-3:])
         if t.returncode != 0 or "skipped" in tail:  # a skipped test did not run against the candidate
-            print(f"{requirement} ではテストが通りませんでした（{', '.join(tests)}）:\n{t.stderr[-1500:]}")
+            print(msg("deps.tests_failed", requirement=requirement, tests=", ".join(tests), stderr=t.stderr[-1500:]))
             return 1
-    print(f"{requirement} でテストが通りました（{', '.join(tests)}: {tail.splitlines()[-1] if tail else 'OK'}）。")
+    print(msg("deps.tests_passed", requirement=requirement, tests=", ".join(tests),
+              summary=tail.splitlines()[-1] if tail else "OK"))
     if not apply:
-        print("採用するには --apply を付けてください。deps.json の変更はコミットしてレビューします。")
+        print(msg("deps.apply_hint"))
         return 0
     data = json.loads((setup.REPO / "deps.json").read_text())
     data["python"][name] = version
     (setup.REPO / "deps.json").write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    print(f"deps.json を {requirement} に更新しました。venv を入れ直します。")
+    print(msg("deps.updated", requirement=requirement))
     return 0 if all(s.ok for s in setup.run(apply=True) if s.name == "venv") else 1
 
 
@@ -100,5 +102,5 @@ def main(argv: list[str]) -> int:
     for name, pinned, have in status():
         mark = "OK " if have == pinned else "NG "
         drift |= have != pinned
-        print(f"{mark} {name}: 固定 {pinned} / 導入済み {have or 'なし'}")
+        print(mark + " " + msg("deps.status", name=name, pinned=pinned, have=have or msg("deps.none")))
     return 1 if drift else 0

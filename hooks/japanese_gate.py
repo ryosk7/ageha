@@ -18,17 +18,18 @@ from __future__ import annotations
 import json
 import re
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agentkit.text import msg  # noqa: E402
 
 JP_RATIO = 0.3
 MIN_LETTERS = 20
-JP = re.compile(r"[぀-ヿ㐀-鿿ｦ-ﾟ]")
+JP = re.compile(r"[぀-ヿ㐀-鿿ｦ-ﾟ]")  # text-ok: the Japanese ranges this gate detects
 LATIN = re.compile(r"[A-Za-z]")
 NOISE = (re.compile(r"```.*?```", re.S), re.compile(r"`[^`\n]*`"), re.compile(r"https?://\S+"),
          re.compile(r"\S*[/\\]\S*"))
-
-REASON = ("ユーザーへの報告・質問・提案は日本語で書くこと（hook: japanese_gate）。"
-          "{what}を日本語で書き直してください。コード、コマンド、パス、識別子、固有名詞はそのままでよい。")
-
 
 def is_japanese(text: str) -> bool:
     for pattern in NOISE:
@@ -77,9 +78,9 @@ def decide(payload: dict, env: dict) -> dict | None:
         tool = payload.get("tool_name", "")
         text = tool_text(tool, payload.get("tool_input") or {})
         if text and not is_japanese(text):
-            what = "質問と選択肢" if tool == "AskUserQuestion" else "計画（提案）"
+            what = msg("japanese_gate.what.question") if tool == "AskUserQuestion" else msg("japanese_gate.what.plan")
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                           "permissionDecisionReason": REASON.format(what=what)}}
+                                           "permissionDecisionReason": msg("japanese_gate.reason", what=what)}}
         return None
     if event == "Stop":
         if payload.get("stop_hook_active"):
@@ -89,7 +90,7 @@ def decide(payload: dict, env: dict) -> dict | None:
             path = payload.get("transcript_path")
             text = last_assistant_text(path) if path else ""
         if text and not is_japanese(text):
-            return {"decision": "block", "reason": REASON.format(what="直前の報告（最後のメッセージ全体）")}
+            return {"decision": "block", "reason": msg("japanese_gate.reason", what=msg("japanese_gate.what.report"))}
     return None
 
 

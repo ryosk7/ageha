@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Annotated, TypedDict
 
 from agentkit import fit, registry, store
+from agentkit.text import msg
 
 from . import members as M
 
@@ -103,20 +104,21 @@ def run(question: str | None, context: str, names: list[str], resume: str | None
 
 def render(record: dict) -> str:
     v = record["verdict"]
-    lines = [f"合議 {record['id']}", f"参加: {', '.join(record.get('members') or [])}"]
+    lines = [msg("council.title", id=record["id"]), msg("council.members", names=", ".join(record.get("members") or []))]
     for name, a in (record.get("answers") or {}).items():
         if isinstance(a, str):
-            lines.append(f"  {name}: 回答なし（{a[:160]}）")
+            lines.append("  " + msg("council.no_answer", name=name, error=a[:160]))
     if isinstance(v, str):
-        lines.append(f"結論を出せませんでした: {v[:400]}")
+        lines.append(msg("council.no_verdict", error=v[:400]))
         return "\n".join(lines)
-    lines += ["", f"結論（確信度 {v.get('confidence')}）:", v.get("decision", "")]
+    lines += ["", msg("council.verdict", confidence=v.get("confidence")), v.get("decision", "")]
     if v.get("agreed"):
-        lines += ["", "全員が支持した点:"] + [f"  - {x}" for x in v["agreed"]]
+        lines += ["", msg("council.agreed")] + [f"  - {x}" for x in v["agreed"]]
     if v.get("disputed"):
-        lines += ["", "意見が分かれた点（決め手）:"]
-        lines += [f"  - {d['point']}: {d['positions']}（{d['what_would_settle_it']}）" for d in v["disputed"]]
-    lines.append(f"\n記録: {STATE / 'councils' / record['id'] / 'result.json'}")
+        lines += ["", msg("council.disputed")]
+        lines += ["  - " + msg("council.dispute", point=d["point"], positions=d["positions"],
+                                settle=d["what_would_settle_it"]) for d in v["disputed"]]
+    lines.append("\n" + msg("council.record", path=STATE / "councils" / record["id"] / "result.json"))
     return "\n".join(lines)
 
 
@@ -136,8 +138,7 @@ def main(argv: list[str]) -> int:
     else:
         names = [m.name for m in fit.council(registry.load(), private=a.private)]
     if not names and not a.resume:
-        print("合議に参加できるモデルがいません（--private では、データが手元から出ないモデルだけが対象です）。",
-              file=sys.stderr)
+        print(msg("council.no_members"), file=sys.stderr)
         return 2
     context = "\n\n".join(f"--- {p}\n{p.read_text()}" for p in a.context)
     print(render(run(a.question, context, names, a.resume)))

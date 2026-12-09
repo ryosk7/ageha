@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from agentkit.text import msg
+
 MERGE, NEXT_ROUND, STOP = "merge", "next_round", "stop"
 
 
@@ -60,28 +62,14 @@ def open_blocking(rnd: dict) -> list[dict]:
 
 # ---------------------------------------------------------------- overall assessment (for people)
 
-NEXT_STEP_JA = {
-    "running": "待つ（`ageha watch` で進捗を見られます）",
-    "stale": "実行していたプロセスが消えています。`ageha status` で記録を直してから、差分を見て出し直すか破棄します",
-    "needs_human": "`ageha approve` で内容を確認して承認するか、`ageha discard` で破棄します",
-    "contract_rejected": "仕様を直して出し直します",
-    "not_fixed": "前のラウンドの重大な指摘が1件も直らなかったので、指摘と仕様を見直して、新しいタスクとして出すか `ageha approve` で判断します",
-    "no_progress": "指摘が減らなかったので、仕様を分割するか、入力の範囲を書き足して新しいタスクとして出します",
-    "max_rounds": "残った指摘を読み、仕様を直して新しいタスクとして出すか、破棄します",
-    "timeout": "時間切れです。保存した差分を見て、タスクを小さく分けて出し直します",
-    "output_cap": "実装者の出力が上限を超えました。タスクを小さく分けて出し直します",
-    "interrupted": "中断されました。保存した差分を見て、出し直すか破棄します",
-    "agent_error": "エージェントのエラーです。ログを見て原因を直してから出し直します",
-    "gate_failure": "merge の前提が崩れました（rebase の衝突など）。内容を見て承認し直すか、出し直します",
-    "merged": "完了しています",
-    "discarded": "破棄済みです",
-    "error": "ログを見て原因を確かめます",
-}
+# States with a next step for people (text: decide.next.<state> in the message catalog).
+NEXT_STEP_STATES = ("running", "stale", "needs_human", "contract_rejected", "not_fixed", "no_progress", "max_rounds",
+                    "timeout", "output_cap", "interrupted", "agent_error", "gate_failure", "merged", "discarded", "error")
 
 
 @dataclass(frozen=True)
 class Assessment:
-    state: str           # key of NEXT_STEP_JA
+    state: str           # one of NEXT_STEP_STATES
     next_step_ja: str
     rounds: int
     blocking_trend: tuple[int, ...]
@@ -91,8 +79,8 @@ def assess(status: str, stop_reason: str | None, rounds: list[dict], pid_alive: 
     if status == "running":
         state = "running" if pid_alive else "stale"
     elif status in ("escalated", "error") and stop_reason:
-        state = stop_reason if stop_reason in NEXT_STEP_JA else status
+        state = stop_reason if stop_reason in NEXT_STEP_STATES else status
     else:
-        state = status if status in NEXT_STEP_JA else "error"
+        state = status if status in NEXT_STEP_STATES else "error"
     trend = tuple(c for c in (blocking_count(r) for r in rounds) if c is not None)
-    return Assessment(state, NEXT_STEP_JA[state], len(rounds), trend)
+    return Assessment(state, msg(f"decide.next.{state}"), len(rounds), trend)

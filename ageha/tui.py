@@ -21,15 +21,22 @@ from rich.text import Text
 
 from agentkit import events, registry, store
 from agentkit.store import Task
+from agentkit.text import msg
 
 from . import board
 from .board import ACTIVE, DONE, FAILED, PENDING, WARN
 
 ICON = {DONE: ("✓", "green"), ACTIVE: ("●", "cyan"), FAILED: ("✗", "red"), WARN: ("!", "yellow"),
         PENDING: ("○", "grey50")}
-STATUS = {"running": ("実行中", "cyan"), "merged": ("merge", "green"), "needs_human": ("判断待ち", "yellow"),
-          "contract_rejected": ("仕様差し戻し", "magenta"), "escalated": ("打ち切り", "red"), "error": ("エラー", "red"),
-          "discarded": ("破棄", "grey50")}
+STATUS_COLOR = {"running": "cyan", "merged": "green", "needs_human": "yellow", "contract_rejected": "magenta",
+                "escalated": "red", "error": "red", "discarded": "grey50"}
+
+
+def status_style(status: str) -> tuple[str, str]:
+    """(label, color) of a task status; an unknown status is shown as is, in white."""
+    if status not in STATUS_COLOR:
+        return status, "white"
+    return msg(f"tui.status.{status}"), STATUS_COLOR[status]
 
 
 def dur(seconds: float) -> str:
@@ -90,15 +97,16 @@ def _running_card(t: Task, now: float) -> Panel:
     cur = steps[-1] if steps else None
     head = Text()
     head.append(f"{t.id}", style="grey50")
-    head.append(f"   開始 {clock(t.created)}・{dur(now - t.created)}")
+    head.append("   " + msg("tui.started", at=clock(t.created), took=dur(now - t.created)))
     if t.team:
-        head.append(f"   実装 {t.team.get('implementer', '?')}・レビュー {t.team.get('reviewer', '?')}", style="grey62")
+        head.append("   " + msg("tui.team", implementer=t.team.get("implementer", "?"),
+                                 reviewer=t.team.get("reviewer", "?")), style="grey62")
     rows: list = [head, stepper(steps, ahead)]
     if cur and cur.state == ACTIVE:
         line = Text()
         line.append(f"{cur.name}", style="bold cyan")
         if cur.who:
-            line.append(f"（{', '.join(cur.who)}）")
+            line.append(msg("tui.who", names=", ".join(cur.who)))
         line.append(f"  {dur(now - cur.start)}", style="grey62")
         acts = activity(t, since=cur.start)
         if acts:
@@ -116,18 +124,18 @@ def dashboard(tasks: list[Task], now: float | None = None) -> Group:
     head = Text()
     head.append(" ageha ", style="bold black on cyan")
     head.append(f"  {time.strftime('%H:%M:%S', time.localtime(now))}   ")
-    head.append(f"実行中 {len(running)}", style="cyan")
+    head.append(msg("tui.running_count", n=len(running)), style="cyan")
     head.append("   ")
-    head.append(f"判断待ち {len(waiting)}", style="yellow" if waiting else "grey50")
+    head.append(msg("tui.waiting_count", n=len(waiting)), style="yellow" if waiting else "grey50")
     head.append("   ")
-    head.append(f"今日の merge {len(today)}", style="green")
+    head.append(msg("tui.merged_today", n=len(today)), style="green")
     parts: list = [head, Text()]
-    parts += [_running_card(t, now) for t in running] or [Text("  実行中のタスクはありません。", style="grey50")]
+    parts += [_running_card(t, now) for t in running] or [Text("  " + msg("tui.no_running"), style="grey50")]
     if waiting:
-        tbl = Table(box=box.SIMPLE_HEAD, title="判断待ち（`ageha recheck` で今の方針に照らし直す、人が決めるなら `ageha approve`）",
+        tbl = Table(box=box.SIMPLE_HEAD, title=msg("tui.waiting_title"),
                     title_justify="left", title_style="yellow", expand=True)
-        tbl.add_column("タスク")
-        tbl.add_column("理由", style="grey70")
+        tbl.add_column(msg("tui.column.task"))
+        tbl.add_column(msg("tui.column.reason"), style="grey70")
         tbl.add_column("PR", style="grey62")
         for t in waiting:
             tbl.add_row(t.title, "; ".join(t.human_reasons)[:90], t.pr_url or "")
@@ -135,17 +143,17 @@ def dashboard(tasks: list[Task], now: float | None = None) -> Group:
     recent = sorted((t for t in tasks if t.status.value not in ("running", "needs_human")),
                     key=lambda t: t.updated)[-8:]
     if recent:
-        tbl = Table(box=box.SIMPLE_HEAD, title="最近の結果", title_justify="left", title_style="bold", expand=True)
+        tbl = Table(box=box.SIMPLE_HEAD, title=msg("tui.recent_title"), title_justify="left", title_style="bold", expand=True)
         tbl.add_column("", width=12)
-        tbl.add_column("タスク", no_wrap=True, overflow="ellipsis", ratio=1)
+        tbl.add_column(msg("tui.column.task"), no_wrap=True, overflow="ellipsis", ratio=1)
         tbl.add_column("PR", width=6, no_wrap=True, style="grey62")
         tbl.add_column("R", justify="right", width=2)
-        tbl.add_column("所要", justify="right", width=7)
-        tbl.add_column("終了", width=5)
+        tbl.add_column(msg("tui.column.took"), justify="right", width=7)
+        tbl.add_column(msg("tui.column.ended"), width=5)
         for t in reversed(recent):
-            label, color = STATUS.get(t.status.value, (t.status.value, "white"))
+            label, color = status_style(t.status.value)
             if t.stop_reason and t.status.value in ("escalated", "error"):
-                label = board.STOP_JA.get(t.stop_reason, label)
+                label = board.stop_label(t.stop_reason, label)
             tbl.add_row(Text(label, style=color), Text(t.title, style="grey50" if t.status.value == "discarded" else ""),
                         pr_number(t.pr_url), str(len(t.rounds)), dur(t.updated - t.created), clock(t.updated))
         parts.append(tbl)
@@ -181,13 +189,13 @@ def side(tasks: list[Task], now: float | None = None) -> Group:
             parts.append(_line(doing, "grey70", 2))
         parts.append(Text("  ", no_wrap=True, overflow="ellipsis").append_text(stepper(steps, ahead)))
     if not running:
-        parts.append(_line("実行中のタスクはありません", "grey50"))
+        parts.append(_line(msg("tui.side_no_running"), "grey50"))
     if waiting:
-        parts += [Text(), _line("判断待ち", "bold yellow")]
+        parts += [Text(), _line(msg("tui.side_waiting"), "bold yellow")]
         parts += [_line(f"⏸ {t.title}", "yellow") for t in waiting]
     recent = sorted((t for t in tasks if t.status.value not in ("running", "needs_human")), key=lambda t: t.updated)[-10:]
     if recent:
-        parts += [Text(), _line("最近", "bold")]
+        parts += [Text(), _line(msg("tui.side_recent"), "bold")]
         for t in reversed(recent):
             icon, color = {"merged": ("✓", "green"), "discarded": ("·", "grey50")}.get(t.status.value, ("✗", "red"))
             line = Text(no_wrap=True, overflow="ellipsis")
@@ -203,7 +211,7 @@ def side(tasks: list[Task], now: float | None = None) -> Group:
 def task_view(t: Task, now: float | None = None) -> Group:
     now = now or time.time()
     steps, ahead = _steps(t)
-    label, color = STATUS.get(t.status.value, (t.status.value, "white"))
+    label, color = status_style(t.status.value)
     head = Text()
     head.append(f" {label} ", style=f"bold black on {color}")
     head.append(f"  {t.title}", style="bold")
@@ -225,7 +233,7 @@ def task_view(t: Task, now: float | None = None) -> Group:
     parts: list = [head, meta, tbl]
     findings = board.open_findings(t)
     if findings:
-        ft = Table(box=box.ROUNDED, title="未解決の重大な指摘", title_justify="left", title_style="yellow",
+        ft = Table(box=box.ROUNDED, title=msg("tui.open_findings"), title_justify="left", title_style="yellow",
                    show_header=False, expand=True, border_style="yellow")
         ft.add_column(style="grey62", width=12)
         ft.add_column()
@@ -233,7 +241,7 @@ def task_view(t: Task, now: float | None = None) -> Group:
             ft.add_row(f.get("reviewer", ""), f.get("summary", ""))
         parts.append(ft)
     if t.message and t.status.value != "running":
-        parts.append(Panel(Text(t.message, style="grey85"), title="結果", title_align="left", border_style=color))
+        parts.append(Panel(Text(t.message, style="grey85"), title=msg("tui.result"), title_align="left", border_style=color))
     return Group(*parts)
 
 
@@ -241,16 +249,16 @@ def feed_view(t: Task, now: float | None = None, rows: int = 40) -> Group:
     now = now or time.time()
     acts = activity(t)[-rows:]
     head = Text()
-    head.append(" 動き ", style="bold black on cyan")
+    head.append(" " + msg("tui.feed") + " ", style="bold black on cyan")
     head.append(f"  {t.title[:40]}", style="bold")
     if not acts:
-        return Group(head, Text("  まだ動きはありません。", style="grey50"))
+        return Group(head, Text("  " + msg("tui.no_activity"), style="grey50"))
     lines = []
     for a in acts:
         line = Text(no_wrap=True, overflow="ellipsis")
         line.append(f"{clock(a.ts) if a.ts else '     '} ", style="grey50")
         line.append(f"{a.who[:6]:<6} ", style="cyan")
-        line.append(a.text, style="grey62" if a.text == "考え中…" else "")
+        line.append(a.text, style="grey62" if a.text == msg("board.thinking") else "")
         lines.append(line)
     return Group(head, *lines)
 

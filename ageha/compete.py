@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from agentkit import decide, store
+from agentkit.text import msg
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -61,8 +62,7 @@ def main(argv: list[str]) -> int:
     from agentkit import fit, registry
     n = fit.parallel_attempts(fit.implementer(registry.load()), a.n)
     if n < 2:
-        print("実装担当のモデルは同時に 1 つしか処理できないので、競争させても意味がありません（models.json の concurrency）。",
-              file=sys.stderr)
+        print(msg("compete.no_concurrency"), file=sys.stderr)
         return 2
     run_argv = ["-C", a.dir, *(["--base", a.base] if a.base else []), *(["--mode", a.mode] if a.mode else []),
                 str(a.spec)]
@@ -70,7 +70,7 @@ def main(argv: list[str]) -> int:
         reports = list(pool.map(lambda _: _attempt(run_argv), range(n)))
     tasks = [store.load(r["task"]) for r in reports if r.get("task")]
     if not tasks:
-        print("どの試行も始められませんでした: " + "; ".join(r.get("message", "") for r in reports), file=sys.stderr)
+        print(msg("compete.none_started", messages="; ".join(r.get("message", "") for r in reports)), file=sys.stderr)
         return 1
     tasks.sort(key=rank)
     winner, others = tasks[0], tasks[1:]
@@ -81,13 +81,13 @@ def main(argv: list[str]) -> int:
                 T.discard(t.id)
             except SystemExit:
                 pass
-    print("競争の結果:")
+    print(msg("compete.results"))
     for t in tasks:
-        print(f"  {'★' if t is winner else ' '} {t.id}  ラウンド {len(t.rounds)}  {t.stop_reason or t.status.value}")
+        print(f"  {'★' if t is winner else ' '} {t.id}  " + msg("compete.round", n=len(t.rounds))
+              + f"  {t.stop_reason or t.status.value}")
     if winner.stop_reason != "held":
-        print("承認された試行がありませんでした。最良の試行を残しています: "
-              f"`ageha status {winner.id}`（`ageha resume {winner.id}` で続けられます）")
+        print(msg("compete.none_approved", task_id=winner.id))
         return 4
     rc = T.recheck(winner.id)
-    print(f"採用: {winner.id}（終了コード {rc}）")
+    print(msg("compete.adopted", task_id=winner.id, code=rc))
     return rc

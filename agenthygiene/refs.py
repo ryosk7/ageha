@@ -21,7 +21,7 @@ from .config import Config
 INLINE = re.compile(r"`([^`\n]+)`")
 FENCE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
 PLACEHOLDER = re.compile(r"[<>*{}$]")
-TRAILING = ".,;:)]'\"、。）"
+TRAILING = ".,;:)]'\"\u3001\u3002\uff09"  # also the Japanese comma, full stop and closing paren
 
 
 @dataclass(frozen=True)

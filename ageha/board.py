@@ -12,15 +12,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agentkit.events import Event
+from agentkit import text
 from agentkit.store import Task
+from agentkit.text import msg
 
 DONE, ACTIVE, FAILED, WARN, PENDING = "done", "active", "failed", "warn", "pending"
-NAME = {"contract": "仕様レビュー", "implement": "実装", "verify": "検証", "review": "レビュー", "merge": "merge",
-        "ci": "CI", "carry": "載せ替え", "end": "完了"}
-STOP_JA = {"not_fixed": "指摘が直らない", "no_progress": "指摘が減らない", "max_rounds": "ラウンドの上限", "timeout": "時間切れ",
-           "output_cap": "出力の上限", "interrupted": "中断", "agent_error": "エージェントのエラー",
-           "gate_failure": "merge の前提が崩れた", "contract_rejected": "仕様の差し戻し", "rebase_conflict": "main と衝突",
-           "held": "選考待ち", "error": "エラー"}
+
+
+def _known(key: str) -> bool:
+    return key in text.catalog(text.lang())
+
+
+def stop_label(reason: str | None, default: str | None) -> str | None:
+    """Label of a stop reason, or default when there is none."""
+    return msg(f"stop.{reason}") if _known(f"stop.{reason}") else default
+
+
 ROUND_STEPS = ("implement", "verify", "review")
 
 
@@ -37,8 +44,8 @@ class Step:
     @property
     def name(self) -> str:
         if self.kind == "end":
-            return {DONE: "完了", WARN: "判断待ち", FAILED: "停止"}.get(self.state, "完了")
-        return NAME.get(self.kind, self.kind) + (f" {self.round}" if self.round else "")
+            return msg(f"board.end.{self.state}") if self.state in (DONE, WARN, FAILED) else msg("board.end.done")
+        return (msg(f"board.step.{self.kind}") if _known(f"board.step.{self.kind}") else self.kind) + (f" {self.round}" if self.round else "")
 
 
 def timeline(t: Task, evs: list[Event]) -> list[Step]:
@@ -69,15 +76,17 @@ def timeline(t: Task, evs: list[Event]) -> list[Step]:
             close(e.ts)
             steps.append(Step(p.get("kind", "?"), ACTIVE, e.ts, round=p.get("round"), who=list(p.get("who") or [])))
         elif e.type == "contract_pinned":
-            steps.append(Step("contract", DONE, e.ts, e.ts, detail="通過済みの仕様（再レビューなし）"))
+            steps.append(Step("contract", DONE, e.ts, e.ts, detail=msg("board.contract_pinned")))
         elif e.type == "contract_reviewed":
             ensure("contract", None)
             close(e.ts, DONE if p.get("agree") else FAILED,
-                  "通過" if p.get("agree") else f"差し戻し: {'; '.join(p.get('issues') or [])[:120]}")
+                  msg("board.passed") if p.get("agree")
+                  else msg("board.contract_returned", issues="; ".join(p.get("issues") or [])[:120]))
         elif e.type == "carried":
             conflicts = p.get("conflicts") or []
             steps.append(Step("carry", WARN if conflicts else DONE, e.ts, e.ts,
-                              detail=f"衝突 {len(conflicts)} 件を実装担当が解く" if conflicts else "衝突なし"))
+                              detail=msg("board.conflicts", n=len(conflicts)) if conflicts
+                              else msg("board.no_conflicts")))
         elif e.type == "implemented":
             ensure("implement", p.get("round"))
             if not steps[-1].who and t.implementer:
@@ -95,9 +104,9 @@ def timeline(t: Task, evs: list[Event]) -> list[Step]:
         elif e.type == "reviewed":
             blocking = p.get("blocking") or 0
             missing = list((p.get("unavailable") or {}).keys())
-            detail = "通過" if blocking == 0 else f"重大な指摘 {blocking} 件"
+            detail = msg("board.passed") if blocking == 0 else msg("board.blocking", n=blocking)
             if missing:
-                detail += f"（使えなかった: {', '.join(missing)}）"
+                detail += msg("board.unavailable", names=", ".join(missing))
             ensure("review", p.get("round"))
             if not steps[-1].who:
                 steps[-1].who = list(p.get("reviewers") or [])
@@ -107,9 +116,9 @@ def timeline(t: Task, evs: list[Event]) -> list[Step]:
             steps.append(Step("end", DONE, e.ts, e.ts, detail=p.get("pr") or (p.get("commit") or "")[:8]))
         elif e.type == "needs_human":
             close(e.ts, WARN)
-            steps.append(Step("end", WARN, e.ts, e.ts, detail="人の判断が必要: " + "; ".join(p.get("reasons") or [])[:160]))
+            steps.append(Step("end", WARN, e.ts, e.ts, detail=msg("board.needs_human", reasons="; ".join(p.get("reasons") or [])[:160])))
         elif e.type == "stopped":
-            reason = STOP_JA.get(p.get("reason", ""), p.get("reason", ""))
+            reason = stop_label(p.get("reason", ""), p.get("reason", ""))
             close(e.ts, FAILED)
             steps.append(Step("end", FAILED, e.ts, e.ts, detail=reason))
         elif e.type == "discarded":
@@ -174,7 +183,7 @@ def transcript_actions(path: Path, who: str, worktree: str, limit: int = 400) ->
                 arg = str(arg).replace(worktree + "/", "").replace(worktree, ".").replace("\n", " ")
                 out.append(Action(ts, who, f"{c.get('name')} {arg}".strip()))
             elif c.get("type") == "thinking":
-                out.append(Action(ts, who, "考え中…"))
+                out.append(Action(ts, who, msg("board.thinking")))
             elif c.get("type") == "text" and c.get("text", "").strip():
                 out.append(Action(ts, who, "💬 " + c["text"].strip().splitlines()[0]))
     return out

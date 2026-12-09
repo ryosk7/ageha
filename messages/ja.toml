@@ -1,0 +1,323 @@
+# User-facing text of ageha (agentkit/text.py). Keys: TOML tables joined with dots. Values: str.format templates.
+
+[status]
+running = "実行中"
+merged = "merge 済み"
+needs_human = "承認待ち"
+contract_rejected = "仕様の差し戻し"
+escalated = "打ち切り"
+error = "エラー"
+discarded = "破棄"
+
+[stop]
+not_fixed = "指摘が直らない"
+no_progress = "指摘が減らない"
+max_rounds = "ラウンドの上限"
+timeout = "時間切れ"
+output_cap = "出力の上限"
+interrupted = "中断"
+agent_error = "エージェントのエラー"
+gate_failure = "merge の前提が崩れた"
+contract_rejected = "仕様の差し戻し"
+rebase_conflict = "main と衝突"
+held = "選考待ち"
+error = "エラー"
+
+[event]
+task_started = "開始"
+contract_reviewed = "仕様のレビュー"
+contract_pinned = "仕様のレビューを省略（通過済み）"
+implemented = "実装"
+verified = "検証"
+reviewed = "レビュー"
+decided = "判断"
+stopped = "停止"
+merged = "merge"
+needs_human = "承認待ち"
+approved = "承認"
+discarded = "破棄"
+synced = "手元に反映"
+imported = "過去の記録を取り込み"
+
+[views]
+hours_minutes = "{h}時間{m}分"
+minutes_seconds = "{m}分{s:02d}秒"
+seconds = "{s}秒"
+running_no_process = "実行中（プロセスなし）"
+status_with_stop = "{label}（{stop}）"
+verify_ok = "検証 OK"
+verify_failed = "検証 失敗"
+verify_none = "検証なし"
+round_running = "実行中"
+passed = "通過"
+changes_requested = "修正の依頼（重大 {n}件）"
+reviewer_separator = "・"
+round_review = "ラウンド{n}: {verify} / レビュー（{who}）{verdict}"
+round_outcome = "ラウンド{n}: {verify} / {outcome}"
+state = "状態: {status}"
+human_reasons = "人の承認が必要な理由:"
+caution = "注意: {message}"
+progress = "経過:"
+open_blocking = "残っている重大な指摘:"
+changes = "変更:"
+see_diff = "差分を見る: git -C {worktree} diff {base}...HEAD"
+next_step = "次の手: {step}"
+saved_patch = "保存した差分: {path}"
+blocking_trend = "重大な指摘の推移: {trend}"
+no_history = "{task_id} の出来事の記録はありません（出来事ログより前のタスクなら `ageha import` で取り込めます）。"
+failed = "失敗"
+reviewed = "{verdict}、重大 {blocking}件"
+decided = "{action}（{reason}）"
+contract_returned = "差し戻し（{n}件）"
+implemented = "ラウンド{n}"
+
+[board]
+contract_pinned = "通過済みの仕様（再レビューなし）"
+passed = "通過"
+contract_returned = "差し戻し: {issues}"
+conflicts = "衝突 {n} 件を実装担当が解く"
+no_conflicts = "衝突なし"
+blocking = "重大な指摘 {n} 件"
+unavailable = "（使えなかった: {names}）"
+needs_human = "人の判断が必要: {reasons}"
+thinking = "考え中…"
+
+[board.step]
+contract = "仕様レビュー"
+implement = "実装"
+verify = "検証"
+review = "レビュー"
+merge = "merge"
+ci = "CI"
+carry = "載せ替え"
+end = "完了"
+
+[board.end]
+done = "完了"
+warn = "判断待ち"
+failed = "停止"
+
+[tui]
+started = "開始 {at}・{took}"
+team = "実装 {implementer}・レビュー {reviewer}"
+who = "（{names}）"
+running_count = "実行中 {n}"
+waiting_count = "判断待ち {n}"
+merged_today = "今日の merge {n}"
+no_running = "実行中のタスクはありません。"
+waiting_title = "判断待ち（`ageha recheck` で今の方針に照らし直す、人が決めるなら `ageha approve`）"
+recent_title = "最近の結果"
+side_no_running = "実行中のタスクはありません"
+side_waiting = "判断待ち"
+side_recent = "最近"
+open_findings = "未解決の重大な指摘"
+result = "結果"
+feed = "動き"
+no_activity = "まだ動きはありません。"
+
+[tui.column]
+task = "タスク"
+reason = "理由"
+took = "所要"
+ended = "終了"
+
+[tui.status]
+running = "実行中"
+merged = "merge"
+needs_human = "判断待ち"
+contract_rejected = "仕様差し戻し"
+escalated = "打ち切り"
+error = "エラー"
+discarded = "破棄"
+
+[cli]
+imported = "{n} 件のタスクを出来事ログに取り込みました。"
+unknown_command = "ageha: 知らないコマンドです: {cmd}"
+
+[cli.status]
+fixed_stale = "記録を直しました: {task_id} は実行中のまま止まっていたので「中断」にしました（差分は保存済み）。"
+no_tasks = "タスクはまだありません。"
+waiting = "承認待ちが {n} 件あります。`ageha approve` で確認できます。"
+
+[cli.approve]
+not_human = "ageha approve は、人がターミナル（Rex のペインなど）で実行します。エージェントからは承認できません。"
+nothing = "承認待ちの変更はありません。"
+question = "この変更を承認して merge しますか？ [y/N/q] "
+question_escalated = "このタスクはレビューが通らずに止まりました。残っている指摘を承知のうえで merge しますか？（続けて直させるなら `ageha resume {task_id}`） [y/N/q] "
+quit = "終了します。"
+declined = "承認しませんでした（そのまま残します）。"
+merged = "merge しました。"
+merge_failed = "承認しましたが、merge できませんでした（終了コード {code}）。`ageha status {task_id}` で理由を確認できます。"
+
+[cli.discard]
+cannot = "破棄できません: {error}"
+saved = "破棄しました: {task_id}（作業は {path} に保存しました）"
+nothing_saved = "破棄しました: {task_id}（保存する変更はありませんでした）"
+
+[cli.models]
+observed = "{name}: レビュー {reviews} 回（使えなかった {unavailable}）、重大な指摘 {blocking} 件（根拠不足で格下げ {downgraded}）、実装 {implemented} 件"
+stops = "、止まり方 {stops}"
+no_suggestions = "記録から見て、models.json の値を変える根拠はまだありません。"
+suggestions = "models.json の見直し案（書き換えはレビューを経たコミットで）:"
+suggestion = "{model}.{trait}: {current} → {proposed}（{evidence}）"
+model = "{name}: 系統 {family}、推論 {reasoning}、較正 {calibration}、構造化 {structured}、ツール {tool_use}、費用 {cost}、同時 {concurrency}"
+local_only = "、手元から出ない"
+cast = "今の配役: 実装 {implementer}、仕様レビュー {contract}、コードレビュー {reviewer}、追加のレビュー {second}、合議 {council}"
+none = "なし"
+
+[decide.next]
+running = "待つ（`ageha watch` で進捗を見られます）"
+stale = "実行していたプロセスが消えています。`ageha status` で記録を直してから、差分を見て出し直すか破棄します"
+needs_human = "`ageha approve` で内容を確認して承認するか、`ageha discard` で破棄します"
+contract_rejected = "仕様を直して出し直します"
+not_fixed = "前のラウンドの重大な指摘が1件も直らなかったので、指摘と仕様を見直して、新しいタスクとして出すか `ageha approve` で判断します"
+no_progress = "指摘が減らなかったので、仕様を分割するか、入力の範囲を書き足して新しいタスクとして出します"
+max_rounds = "残った指摘を読み、仕様を直して新しいタスクとして出すか、破棄します"
+timeout = "時間切れです。保存した差分を見て、タスクを小さく分けて出し直します"
+output_cap = "実装者の出力が上限を超えました。タスクを小さく分けて出し直します"
+interrupted = "中断されました。保存した差分を見て、出し直すか破棄します"
+agent_error = "エージェントのエラーです。ログを見て原因を直してから出し直します"
+gate_failure = "merge の前提が崩れました（rebase の衝突など）。内容を見て承認し直すか、出し直します"
+merged = "完了しています"
+discarded = "破棄済みです"
+error = "ログを見て原因を確かめます"
+
+[optimize]
+config_unreadable = "Langfuse の設定を読めませんでした（{error}: {detail}）"
+not_configured = "Langfuse が設定されていません"
+fetch_failed = "トレースを取得できませんでした（{error}: {detail}）"
+no_traces = "この期間のトレースはありません"
+fetch_limit = "注意: 取得件数が上限に達したため、データが欠けている可能性があります。"
+no_report = "レポートがありません。先に `ageha optimize run` を実行してください。"
+
+[optimize.outcome]
+ok = "集計しました"
+no_data = "トレースなし（タスクの記録だけ集計）"
+error = "エラー"
+
+[optimize.report]
+title = "# ハーネス最適化レポート（{now:%Y-%m-%d %H:%M}）"
+result = "- 結果: {title}"
+period = "- 対象: 直近 {days:g} 日"
+error_heading = "## エラー"
+metrics_heading = "## 指標"
+metrics_header = "| 指標 | 前回 | 今回 | 差 | 差(%) |"
+prefill_heading = "## キャッシュの効かない大きな要求（エージェント別）"
+slow_first_token = "初回トークンが遅い要求: {slow} / {requests}（合計 {seconds} 秒）"
+repeated_heading = "## 同じツール呼び出しの繰り返し（上位）"
+failing_heading = "## 失敗したツール（上位）"
+ack_hint = "確認したら `ageha optimize ack` を実行します。"
+
+[optimize.column]
+agent = "エージェント"
+requests = "要求"
+uncached_tokens = "キャッシュされないトークン"
+call = "呼び出し"
+times = "回数"
+tool = "ツール"
+error = "エラー"
+
+[optimize.metric]
+llm_calls = "LLM の呼び出し"
+input_tokens = "入力トークン"
+cached_tokens = "キャッシュされた入力トークン"
+uncached_prefill_requests = "キャッシュの効かない大きな要求"
+slow_first_token_requests = "初回トークンが遅い要求"
+failing_tool_calls = "失敗したツール呼び出し"
+repeated_tool_calls = "同じツール呼び出しの繰り返し"
+tasks = "タスク"
+merged = "merge"
+needs_human = "承認待ちになった"
+escalated = "打ち切り"
+errors = "エラー"
+contract_rejected = "仕様の差し戻し"
+contract_pinned = "仕様のレビューを省略"
+mean_rounds = "平均ラウンド数"
+
+[optimize.cli]
+locked = "別の agent-optimize が実行中なので、何もせずに終わります。"
+report = "レポート: {path}"
+error = "エラー: {error}"
+rejected = "却下: {reason}"
+no_proposals = "提案はありません。"
+proposals_written = "提案を仕様として書きました。内容を読み、採用するものだけを実行してください（検証に回帰テストが含まれ、merge には人の承認が要ります）:"
+acked = "確認済みにしました。"
+nothing_to_ack = "未確認のレポートはありません。"
+
+[evals]
+no_history = "記録はまだありません。"
+passed = "成功"
+failed = "失敗"
+history_row = "{stamp}  pass^{k}: {result}（{merged}/{k}）  実装 {implementer}、レビュー {reviewer}"
+pass_k = "pass^{k}: {result}（{merged}/{k} 回 merge: {statuses}）"
+suite = "回帰テスト: {passed}/{total} 件が通りました。"
+
+[rexui]
+preparing = "準備中"
+
+[compete]
+round = "ラウンド {n}"
+no_concurrency = "実装担当のモデルは同時に 1 つしか処理できないので、競争させても意味がありません（models.json の concurrency）。"
+none_started = "どの試行も始められませんでした: {messages}"
+results = "競争の結果:"
+none_approved = "承認された試行がありませんでした。最良の試行を残しています: `ageha status {task_id}`（`ageha resume {task_id}` で続けられます）"
+adopted = "採用: {task_id}（終了コード {code}）"
+
+[deps]
+bad_requirement = "NAME==VERSION の形で、deps.json の python にあるパッケージを指定してください: {packages}"
+no_uv = "uv がありません。"
+install_failed = "インストールできませんでした:\n{stderr}"
+tests_failed = "{requirement} ではテストが通りませんでした（{tests}）:\n{stderr}"
+tests_passed = "{requirement} でテストが通りました（{tests}: {summary}）。"
+apply_hint = "採用するには --apply を付けてください。deps.json の変更はコミットしてレビューします。"
+updated = "deps.json を {requirement} に更新しました。venv を入れ直します。"
+status = "{name}: 固定 {pinned} / 導入済み {have}"
+none = "なし"
+
+[council]
+title = "合議 {id}"
+members = "参加: {names}"
+no_answer = "{name}: 回答なし（{error}）"
+no_verdict = "結論を出せませんでした: {error}"
+verdict = "結論（確信度 {confidence}）:"
+agreed = "全員が支持した点:"
+disputed = "意見が分かれた点（決め手）:"
+dispute = "{point}: {positions}（{settle}）"
+record = "記録: {path}"
+no_members = "合議に参加できるモデルがいません（--private では、データが手元から出ないモデルだけが対象です）。"
+
+[hygiene.review]
+none = "（なし）"
+header = "# エージェントのメモリ・指示ファイルの見直し案（{date}）\n\nこの案は自動で作られました。採用するかはユーザーが決めます。確認が終わったら `agent-hygiene ack` を実行します。\n\n"
+prompt = """
+あなたはエージェントのメモリと指示ファイルの見直し担当です。ファイルは編集せず、見直し案だけを日本語の Markdown で出力してください。
+
+対象:
+{targets}
+
+機械的チェックの結果:
+{findings}
+
+期限（review_by）が近いメモリは、期限までに必要な作業（切り替え手順、更新手順）を具体的に示してください。外部チェックが FAILED なら、原因と直し方を示してください。
+
+各メモリファイルについて、本文を読み、書かれた事実（パス、コマンド、設定値、サービスの状態、決定事項）を、このマシンの現在の状態と読み取り専用のコマンド（ls, cat, grep, systemctl --user status, which など）で照合してください。そのうえで、次のどれかを提案してください。
+- **維持**：内容が今も正しい。最終確認日の更新だけでよい（`agent-hygiene touch <path>`）。
+- **更新**：古い部分がある。置き換える文面をそのまま示す。
+- **削除**：役目を終えた、または重複している。理由を示す。
+- **判断が必要**：ユーザーの意思決定に依存する。何を確認すべきかを示す。
+
+指示ファイルの古い参照や、読み込み量の予算超過・警告（WARN）があれば、修正案も示してください。WARN の場合は、hook や機械的チェックで強制済みの記述、一般論、重複を中心に、削れる箇所と削減バイト数の見積もりを示してください。根拠には、実行したコマンドと観察結果を必ず添えてください。推測だけで「正しい」と判断してはいけません。"""
+
+[hygiene.notice]
+failing = "指示ファイルまたはメモリに、古い参照か読み込み量の予算超過があります。作業の前にユーザーへ伝え、修正を提案してください。"
+due = "期限が近い、または過ぎたメモリがあります。最初の応答でユーザーに伝えてください。"
+pending_review = "未確認のメモリ見直し案があります：{path}。最初の応答でユーザーにこのことを伝え、確認するか尋ねてください。"
+pending_optimize = "未確認のハーネス最適化レポートがあります：{path}。最初の応答でユーザーに伝え、確認後に `ageha optimize ack` を実行します。"
+
+[japanese_gate]
+reason = "ユーザーへの報告・質問・提案は日本語で書くこと（hook: japanese_gate）。{what}を日本語で書き直してください。コード、コマンド、パス、識別子、固有名詞はそのままでよい。"
+
+[japanese_gate.what]
+question = "質問と選択肢"
+plan = "計画（提案）"
+report = "直前の報告（最後のメッセージ全体）"

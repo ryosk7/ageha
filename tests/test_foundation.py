@@ -72,8 +72,8 @@ class DecideTest(unittest.TestCase):
         self.assertEqual((a.state, a.blocking_trend), ("no_progress", (3, 3)))
         self.assertIn("分割", a.next_step_ja)
         self.assertEqual(decide.assess("weird", None, [], True).state, "error")
-        for state in decide.NEXT_STEP_JA:
-            self.assertTrue(decide.NEXT_STEP_JA[state])
+        for state in decide.NEXT_STEP_STATES:
+            self.assertTrue(decide.assess(state, None, [], True).next_step_ja)
 
 
 class InProcessState(unittest.TestCase):

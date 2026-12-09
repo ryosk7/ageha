@@ -65,6 +65,7 @@
 | 他社のレビュアー | `agentkit/reviewers.py` | 同じモデルの系統的な見落とし |
 | `ageha` コマンド | `ageha/` | 操作が多くて分かりにくい |
 | 進捗の表示 | `ageha watch`、`ageha/board.py`（出来事から段階を組む純粋な関数）、`ageha/tui.py`（rich） | 何が起きているか見えない |
+| 利用者に見せる文言 | `messages/ja.toml`、`agentkit/text.py`（`msg(key, ...)`） | 文言が処理に混ざる・散らばる・言語を変えられない。`tests/test_text.py` がコードの日本語と未使用・未定義のキーを検出する |
 | Rex のタスクごとのタブ | `agentkit/rexui.py` | 進みを見に行く手間、終わったタブが残る、呼んだ側のセッションが終わるとタスクも止まる |
 | 作業ツリーの置き場所 | `agentkit/worktrees.py`（bare リポジトリでは workmux） | 作業ツリーが見えない場所に散る |
 | トレースの週次レポート | `agentoptimize/` | 無駄が見えない |

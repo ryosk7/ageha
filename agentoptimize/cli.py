@@ -1,4 +1,4 @@
-"""ageha optimize: weekly harness metrics and a Japanese report.
+"""ageha optimize: weekly harness metrics and a report for people.
 
   ageha optimize run [--days N] [--dry-run]   collect, compare with last run, write a report (and announce it)
   ageha optimize pending                      print the unacknowledged report, if any
@@ -12,6 +12,8 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
+
+from agentkit.text import msg
 
 from . import core
 
@@ -31,22 +33,21 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "run":
         res = core.run(a.days, a.dry_run)
         if res.outcome == "locked":
-            print("別の agent-optimize が実行中なので、何もせずに終わります。")
+            print(msg("optimize.cli.locked"))
             return 0
-        print(f"レポート: {res.report}")
+        print(msg("optimize.cli.report", path=res.report))
         if res.error:
-            print(f"エラー: {res.error}", file=sys.stderr)
+            print(msg("optimize.cli.error", error=res.error), file=sys.stderr)
         return 1 if res.outcome == "error" else 0
     if a.cmd == "propose":
         from . import propose
         written, rejected = propose.propose(a.report)
         for r in rejected:
-            print(f"却下: {r}")
+            print(msg("optimize.cli.rejected", reason=r))
         if not written:
-            print("提案はありません。")
+            print(msg("optimize.cli.no_proposals"))
             return 0
-        print("提案を仕様として書きました。内容を読み、採用するものだけを実行してください"
-              "（検証に回帰テストが含まれ、merge には人の承認が要ります）:")
+        print(msg("optimize.cli.proposals_written"))
         for f in written:
             print(f"  ageha run -C {propose.REPO} {f}")
         return 0
@@ -55,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         if p:
             print(p)
         return 0
-    print("確認済みにしました。" if core.ack() else "未確認のレポートはありません。")
+    print(msg("optimize.cli.acked") if core.ack() else msg("optimize.cli.nothing_to_ack"))
     return 0
 
 

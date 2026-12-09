@@ -33,6 +33,7 @@ from pathlib import Path
 
 from agentkit import cli as agentkit_cli
 from agentkit import events, store, task
+from agentkit.text import msg
 
 from . import views
 
@@ -50,27 +51,26 @@ def human_terminal() -> bool:
 def cmd_status(task_id: str | None) -> int:
     fixed = task.reconcile_stale()
     for tid in fixed:
-        print(f"記録を直しました: {tid} は実行中のまま止まっていたので「中断」にしました（差分は保存済み）。")
+        print(msg("cli.status.fixed_stale", task_id=tid))
     if task_id:
         print(views.detail(store.load(task_id)))
         return 0
     tasks = _tasks()
     if not tasks:
-        print("タスクはまだありません。")
+        print(msg("cli.status.no_tasks"))
         return 0
     for t in tasks[-20:]:
         print(views.one_line(t))
     waiting = [t for t in tasks if t.status.value == "needs_human"]
     if waiting:
-        print(f"\n承認待ちが {len(waiting)} 件あります。`ageha approve` で確認できます。")
+        print("\n" + msg("cli.status.waiting", n=len(waiting)))
     return 0
 
 
 
 def cmd_approve(task_id: str | None, ask=input) -> int:
     if not human_terminal():
-        print("ageha approve は、人がターミナル（Rex のペインなど）で実行します。エージェントからは承認できません。",
-              file=sys.stderr)
+        print(msg("cli.approve.not_human"), file=sys.stderr)
         return 2
     if task_id:
         candidates = [store.load(task_id)]
@@ -79,26 +79,24 @@ def cmd_approve(task_id: str | None, ask=input) -> int:
         candidates = [t for t in _tasks() if t.status.value == "needs_human"]
         candidates += [t for t in _tasks() if t.status.value == "escalated" and t.worktree and Path(t.worktree).is_dir()]
     if not candidates:
-        print("承認待ちの変更はありません。")
+        print(msg("cli.approve.nothing"))
         return 0
     rc = 0
     for i, t in enumerate(candidates, 1):
         print(f"\n[{i}/{len(candidates)}]")
         print(views.approval_summary(t))
-        question = "\nこの変更を承認して merge しますか？ [y/N/q] "
+        question = "\n" + msg("cli.approve.question")
         if t.status.value == "escalated":
-            question = ("\nこのタスクはレビューが通らずに止まりました。残っている指摘を承知のうえで merge しますか？"
-                        f"（続けて直させるなら `ageha resume {t.id}`） [y/N/q] ")
+            question = "\n" + msg("cli.approve.question_escalated", task_id=t.id)
         answer = ask(question).strip().lower()
         if answer == "q":
-            print("終了します。")
+            print(msg("cli.approve.quit"))
             break
         if answer != "y":
-            print("承認しませんでした（そのまま残します）。")
+            print(msg("cli.approve.declined"))
             continue
         code = task.approve(t.id)
-        print("merge しました。" if code == 0 else f"承認しましたが、merge できませんでした（終了コード {code}）。"
-              f"`ageha status {t.id}` で理由を確認できます。")
+        print(msg("cli.approve.merged") if code == 0 else msg("cli.approve.merge_failed", code=code, task_id=t.id))
         rc = rc or code
     return rc
 
@@ -109,16 +107,16 @@ def cmd_discard(task_id: str) -> int:
         with contextlib.redirect_stdout(io.StringIO()):  # the JSON report is not for humans
             task.discard(task_id)
     except SystemExit as exc:
-        print(f"破棄できません: {exc.code}", file=sys.stderr)
+        print(msg("cli.discard.cannot", error=exc.code), file=sys.stderr)
         return 2
     except KeyError as exc:
-        print(f"破棄できません: {exc}", file=sys.stderr)
+        print(msg("cli.discard.cannot", error=exc), file=sys.stderr)
         return 2
     t = store.load(task_id)
     if t.final_patch:
-        print(f"破棄しました: {t.id}（作業は {t.final_patch} に保存しました）")
+        print(msg("cli.discard.saved", task_id=t.id, path=t.final_patch))
     else:
-        print(f"破棄しました: {t.id}（保存する変更はありませんでした）")
+        print(msg("cli.discard.nothing_saved", task_id=t.id))
     return 0
 
 
@@ -128,28 +126,31 @@ def cmd_models(argv: list[str]) -> int:
     if argv[:1] == ["observe"]:
         obs = observe.collect(_tasks())
         for name, o in sorted(obs.items()):
-            print(f"{name}: レビュー {o.reviews} 回（使えなかった {o.unavailable}）、重大な指摘 {o.blocking} 件"
-                  f"（根拠不足で格下げ {o.downgraded}）、実装 {o.implemented} 件"
-                  + (f"、止まり方 {dict(o.stops)}" if o.stops else ""))
+            print(msg("cli.models.observed", name=name, reviews=o.reviews, unavailable=o.unavailable,
+                      blocking=o.blocking, downgraded=o.downgraded, implemented=o.implemented)
+                  + (msg("cli.models.stops", stops=dict(o.stops)) if o.stops else ""))
         suggestions = observe.suggest(models, obs)
         if not suggestions:
-            print("\n記録から見て、models.json の値を変える根拠はまだありません。")
+            print("\n" + msg("cli.models.no_suggestions"))
             return 0
-        print("\nmodels.json の見直し案（書き換えはレビューを経たコミットで）:")
+        print("\n" + msg("cli.models.suggestions"))
         for s in suggestions:
-            print(f"  {s.model}.{s.trait}: {s.current} → {s.proposed}（{s.evidence}）")
+            print("  " + msg("cli.models.suggestion", model=s.model, trait=s.trait, current=s.current,
+                                 proposed=s.proposed, evidence=s.evidence))
         return 1 if "--check" in argv else 0  # --check: a suggestion puts it in the monthly hygiene report
     if argv:
         print("ageha models [observe]", file=sys.stderr)
         return 2
     for m in models.values():
-        print(f"{m.name}: 系統 {m.family}、推論 {m.reasoning}、較正 {m.calibration}、構造化 {m.structured}、"
-              f"ツール {m.tool_use}、費用 {m.cost}、同時 {m.concurrency}" + ("、手元から出ない" if not m.egress else ""))
+        print(msg("cli.models.model", name=m.name, family=m.family, reasoning=m.reasoning, calibration=m.calibration,
+                  structured=m.structured, tool_use=m.tool_use, cost=m.cost, concurrency=m.concurrency)
+              + (msg("cli.models.local_only") if not m.egress else ""))
     cast = fit.team(models)
     second = fit.second_opinions(models, cast.reviewer, cast.implementer)
-    print(f"\n今の配役: 実装 {cast.implementer.name}、仕様レビュー {cast.contract.name}、コードレビュー {cast.reviewer.name}"
-          f"、追加のレビュー {', '.join(m.name for m in second) or 'なし'}、"
-          f"合議 {', '.join(m.name for m in fit.council(models))}")
+    print("\n" + msg("cli.models.cast", implementer=cast.implementer.name, contract=cast.contract.name,
+                     reviewer=cast.reviewer.name,
+                     second=", ".join(m.name for m in second) or msg("cli.models.none"),
+                     council=", ".join(m.name for m in fit.council(models))))
     return 0
 
 
@@ -194,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "recheck":
         ids = rest or [t.id for t in _tasks() if t.status.value == "needs_human" and t.worktree and Path(t.worktree).is_dir()]
         if not ids:
-            print("承認待ちの変更はありません。")
+            print(msg("cli.approve.nothing"))
         rc = 0
         for tid in ids:
             rc = max(rc, task.recheck(tid))
@@ -224,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         from . import setup
         return setup.main(rest)
     if cmd == "import":
-        print(f"{events.import_legacy()} 件のタスクを出来事ログに取り込みました。")
+        print(msg("cli.imported", n=events.import_legacy()))
         return 0
     if cmd == "trace":
         from agenttrace.cli import main as trace_main
@@ -235,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "optimize":
         from agentoptimize.cli import main as optimize_main
         return optimize_main(rest)
-    print(f"ageha: 知らないコマンドです: {cmd}\n{__doc__}", file=sys.stderr)
+    print(msg("cli.unknown_command", cmd=cmd) + f"\n{__doc__}", file=sys.stderr)
     return 2
 
 

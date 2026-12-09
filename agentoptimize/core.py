@@ -20,6 +20,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agentkit.text import msg
+
 from . import metrics as M
 
 FETCH_LIMIT = 20000
@@ -55,21 +57,21 @@ def load_analysis(days: float) -> tuple[dict | None, list[str]]:
     try:
         cfg = otlp.load_config()
     except Exception as e:  # missing or unreadable Langfuse config: report it, the task metrics still count
-        return None, [f"Langfuse の設定を読めませんでした（{type(e).__name__}: {e}）"]
+        return None, [msg("optimize.config_unreadable", error=type(e).__name__, detail=e)]
     if cfg is None:
-        return None, ["Langfuse が設定されていません"]
+        return None, [msg("optimize.not_configured")]
     try:
         obs = report.fetch(cfg, days, FETCH_LIMIT)
     except Exception as e:
-        return None, [f"トレースを取得できませんでした（{type(e).__name__}: {e}）"]
+        return None, [msg("optimize.fetch_failed", error=type(e).__name__, detail=e)]
     if not obs:
-        return None, ["この期間のトレースはありません"]
+        return None, [msg("optimize.no_traces")]
     analysis = report.analyze(obs)
     analysis["repeated_tool_calls"] = report.repeated_tool_calls(obs)  # analyze() caps these at 20
     analysis["failing_tools"] = report.failing_tools(obs)
     notes = []
     if len(obs) >= FETCH_LIMIT:
-        notes.append("注意: 取得件数が上限に達したため、データが欠けている可能性があります。")
+        notes.append(msg("optimize.fetch_limit"))
     return analysis, notes
 
 
@@ -117,36 +119,40 @@ def _table(rows: list[dict], cols: list[tuple[str, str]]) -> list[str]:
 
 def render(outcome: str, days: float, cur: dict | None, prev: dict | None, d: dict | None,
            analysis: dict | None, notes: list[str], error: str = "") -> str:
-    title = {"ok": "集計しました", "no_data": "トレースなし（タスクの記録だけ集計）", "error": "エラー"}[outcome]
-    lines = [f"# ハーネス最適化レポート（{dt.datetime.now():%Y-%m-%d %H:%M}）", "",
-             f"- 結果: {title}", f"- 対象: 直近 {days:g} 日", ""]
+    title = msg(f"optimize.outcome.{outcome}")
+    lines = [msg("optimize.report.title", now=dt.datetime.now()), "",
+             msg("optimize.report.result", title=title), msg("optimize.report.period", days=days), ""]
     lines += [f"> {n}" for n in notes]
     if error:
-        lines += ["", "## エラー", "", "```", error, "```"]
+        lines += ["", msg("optimize.report.error_heading"), "", "```", error, "```"]
     if cur:
-        lines += ["", "## 指標", "", "| 指標 | 前回 | 今回 | 差 | 差(%) |", "|---|---|---|---|---|"]
+        lines += ["", msg("optimize.report.metrics_heading"), "", msg("optimize.report.metrics_header"),
+                  "|---|---|---|---|---|"]
         for k in M.METRIC_KEYS:
             if k in cur:
                 dd = (d or {}).get(k, {})
-                lines.append(f"| {M.LABEL_JA[k]} | {_fmt((prev or {}).get(k))} | {_fmt(cur.get(k))} | "
+                lines.append(f"| {msg(f"optimize.metric.{k}")} | {_fmt((prev or {}).get(k))} | {_fmt(cur.get(k))} | "
                              f"{_fmt(dd.get('abs'))} | {_fmt(dd.get('pct'))} |")
     if analysis:
         prefill = sorted(((a, v) for a, v in (analysis.get("uncached_prefill") or {}).get("by_agent", {}).items()),
                          key=lambda kv: -kv[1].get("uncached_tokens", 0))
         if prefill:
-            lines += ["", "## キャッシュの効かない大きな要求（エージェント別）", ""]
+            lines += ["", msg("optimize.report.prefill_heading"), ""]
             lines += _table([{"agent": a, **v} for a, v in prefill],
-                            [("agent", "エージェント"), ("requests", "要求"), ("uncached_tokens", "キャッシュされないトークン")])
+                            [("agent", msg("optimize.column.agent")), ("requests", msg("optimize.column.requests")),
+                             ("uncached_tokens", msg("optimize.column.uncached_tokens"))])
         sft = analysis.get("slow_first_token") or {}
         if sft.get("requests"):
-            lines += ["", f"初回トークンが遅い要求: {sft.get('slow')} / {sft.get('requests')}（合計 {sft.get('slow_seconds')} 秒）"]
+            lines += ["", msg("optimize.report.slow_first_token", slow=sft.get("slow"), requests=sft.get("requests"),
+                              seconds=sft.get("slow_seconds"))]
         if analysis.get("repeated_tool_calls"):
-            lines += ["", "## 同じツール呼び出しの繰り返し（上位）", ""]
-            lines += _table(analysis["repeated_tool_calls"], [("call", "呼び出し"), ("times", "回数")])
+            lines += ["", msg("optimize.report.repeated_heading"), ""]
+            lines += _table(analysis["repeated_tool_calls"], [("call", msg("optimize.column.call")), ("times", msg("optimize.column.times"))])
         if analysis.get("failing_tools"):
-            lines += ["", "## 失敗したツール（上位）", ""]
-            lines += _table(analysis["failing_tools"], [("tool", "ツール"), ("error", "エラー"), ("count", "回数")])
-    lines += ["", "確認したら `ageha optimize ack` を実行します。", ""]
+            lines += ["", msg("optimize.report.failing_heading"), ""]
+            lines += _table(analysis["failing_tools"], [("tool", msg("optimize.column.tool")), ("error", msg("optimize.column.error")),
+                                                        ("count", msg("optimize.column.times"))])
+    lines += ["", msg("optimize.report.ack_hint"), ""]
     return "\n".join(lines)
 
 

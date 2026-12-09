@@ -18,26 +18,24 @@ def main() -> int:
     if os.environ.get("AGENT_TO_AGENT") == "1":
         return 0
     try:
+        from agentkit.text import msg
         from agenthygiene import cli, config, review
         today = dt.date.today()
         f = cli.collect(config.load(), today)
         parts = []
         if f.failing:
             bad = [ln for ln in f.lines(today) if "needs review" not in ln and not ln.endswith(" OK")]
-            parts.append("指示ファイルまたはメモリに、古い参照か読み込み量の予算超過があります。"
-                         "作業の前にユーザーへ伝え、修正を提案してください。\n" + "\n".join(f"- {b}" for b in bad))
+            parts.append(msg("hygiene.notice.failing") + "\n" + "\n".join(f"- {b}" for b in bad))
         if f.due_memories:
-            parts.append("期限が近い、または過ぎたメモリがあります。最初の応答でユーザーに伝えてください。\n"
+            parts.append(msg("hygiene.notice.due") + "\n"
                          + "\n".join(f"- {m.review_by}: {m.path}" for m in f.due_memories))
         pending = review.pending_report()
         if pending:
-            parts.append(f"未確認のメモリ見直し案があります：{pending}。"
-                         "最初の応答でユーザーにこのことを伝え、確認するか尋ねてください。")
+            parts.append(msg("hygiene.notice.pending_review", path=pending))
         from agentoptimize import core as optimize
         report = optimize.pending()
         if report:
-            parts.append(f"未確認のハーネス最適化レポートがあります：{report}。"
-                         "最初の応答でユーザーに伝え、確認後に `ageha optimize ack` を実行します。")
+            parts.append(msg("hygiene.notice.pending_optimize", path=report))
         if not parts:
             return 0
         print(json.dumps({"systemMessage": "agent-hygiene: " + " / ".join(p.splitlines()[0] for p in parts),

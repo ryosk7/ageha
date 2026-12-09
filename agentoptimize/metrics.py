@@ -14,15 +14,6 @@ TASK_KEYS = ("tasks", "merged", "needs_human", "escalated", "errors", "contract_
              "mean_rounds")
 METRIC_KEYS = TRACE_KEYS + TASK_KEYS
 
-LABEL_JA = {
-    "llm_calls": "LLM の呼び出し", "input_tokens": "入力トークン", "cached_tokens": "キャッシュされた入力トークン",
-    "uncached_prefill_requests": "キャッシュの効かない大きな要求", "slow_first_token_requests": "初回トークンが遅い要求",
-    "failing_tool_calls": "失敗したツール呼び出し", "repeated_tool_calls": "同じツール呼び出しの繰り返し",
-    "tasks": "タスク", "merged": "merge", "needs_human": "承認待ちになった", "escalated": "打ち切り",
-    "errors": "エラー", "contract_rejected": "仕様の差し戻し", "contract_pinned": "仕様のレビューを省略",
-    "mean_rounds": "平均ラウンド数",
-}
-
 
 def _int(d: dict, key: str, where: str) -> int:
     v = d.get(key) if isinstance(d, dict) else None

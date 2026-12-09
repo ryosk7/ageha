@@ -25,6 +25,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .text import msg
+
 ROOT = Path(__file__).resolve().parent.parent
 CASES = Path(os.environ.get("AGEHA_EVALS_DIR") or ROOT / "evals" / "cases")
 FAKES = ROOT / "tests"
@@ -136,13 +138,14 @@ def history() -> None:
             except ValueError:
                 continue
     if not rows:
-        print("記録はまだありません。")
+        print(msg("evals.no_history"))
         return
     for row in rows:
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["ts"]))
         team = row["team"]
-        print(f"{stamp}  pass^{row['k']}: {'成功' if row['pass'] else '失敗'}"
-              f"（{row['statuses'].count('merged')}/{row['k']}）  実装 {team['implementer']}、レビュー {team['reviewer']}")
+        print(msg("evals.history_row", stamp=stamp, k=row["k"],
+                  result=msg("evals.passed") if row["pass"] else msg("evals.failed"),
+                  merged=row["statuses"].count("merged"), implementer=team["implementer"], reviewer=team["reviewer"]))
 
 
 def real_pass_k(repo: Path, spec: Path, k: int) -> tuple[int, list[str]]:
@@ -174,11 +177,12 @@ def main(argv: list[str]) -> int:
                 else _probe_repo(Path(tmp) / "probe")
             merged, statuses = real_pass_k(repo, spec, k)
         record(spec, k, statuses)
-        print(f"pass^{k}: {'成功' if merged == k else '失敗'}（{merged}/{k} 回 merge: {', '.join(statuses)}）")
+        print(msg("evals.pass_k", k=k, result=msg("evals.passed") if merged == k else msg("evals.failed"), merged=merged,
+                  statuses=", ".join(statuses)))
         return 0 if merged == k else 1
     outcomes = run_suite()
     for o in outcomes:
         print(f"{'OK ' if o.ok else 'NG '} {o.case}" + ("" if o.ok else f": {o.detail}"))
     passed = sum(o.ok for o in outcomes)
-    print(f"回帰テスト: {passed}/{len(outcomes)} 件が通りました。")
+    print(msg("evals.suite", passed=passed, total=len(outcomes)))
     return 0 if passed == len(outcomes) else 1
