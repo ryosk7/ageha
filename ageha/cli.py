@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -110,11 +111,23 @@ def open_watch_tab() -> None:
     ageha = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "ageha")
     p = subprocess.run([rex, "run", "--focus=false", "--", ageha, "watch"], capture_output=True, text=True)
     block = p.stdout.strip().splitlines()[-1] if p.returncode == 0 and p.stdout.strip() else ""
-    if block:
-        info = subprocess.run([rex, "block", "inspect", block], capture_output=True, text=True).stdout
-        window = next((w for w in info.split() if w.startswith("window:")), "")
-        if window:
-            subprocess.run([rex, "window", "rename", window, WATCH_TAB], capture_output=True)
+    window = window_of_block(subprocess.run([rex, "window", "ls", "--json"], capture_output=True, text=True).stdout,
+                             block)
+    if window:
+        subprocess.run([rex, "window", "rename", window, WATCH_TAB], capture_output=True)
+
+
+def window_of_block(windows_json: str, block: str) -> str | None:
+    """The id of the Rex window that holds `block` (from `rex window ls --json`)."""
+    try:
+        windows = json.loads(windows_json).get("windows", [])
+    except (ValueError, AttributeError):
+        return None
+    for w in windows:
+        for layer in w.get("layers", []):
+            if any(b.get("block_id") == block for b in layer.get("blocks", [])):
+                return w.get("window_id")
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:

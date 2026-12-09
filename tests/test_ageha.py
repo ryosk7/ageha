@@ -141,6 +141,15 @@ class StatusHistoryWatchTest(AgehaFixture):
         t.rounds[0]["outcome"] = "request_changes"
         self.assertIn("ラウンド2: Qwen が実装中", views.phase(t))
 
+    def test_window_of_block(self):
+        from ageha.cli import window_of_block
+        doc = json.dumps({"windows": [
+            {"window_id": "window:a", "layers": [{"blocks": [{"block_id": "block:1"}]}]},
+            {"window_id": "window:b", "layers": [{"blocks": [{"block_id": "block:2"}, {"block_id": "block:3"}]}]}]})
+        self.assertEqual(window_of_block(doc, "block:3"), "window:b")
+        self.assertIsNone(window_of_block(doc, "block:9"))
+        self.assertIsNone(window_of_block("not json", "block:1"))
+
     def test_import_and_unknown_command(self):
         rc, out = self.ageha("import")
         self.assertIn("取り込みました", out)
