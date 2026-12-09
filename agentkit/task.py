@@ -128,13 +128,14 @@ def _stop(t: Task, reason: str, status: Status, message: str) -> int:
     return _report(t)
 
 
-def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None) -> int:
+def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_from: Task | None = None) -> int:
+    """resume_from: a stopped task whose work continues here (its branch head is the starting point)."""
     repo = gitutil.toplevel(repo_dir)
-    base = base or gitutil.current_branch(repo)
+    base = base or (resume_from.base if resume_from else None) or gitutil.current_branch(repo)
     if not base:
         raise SystemExit("agent-task: repository is on a detached HEAD; pass --base")
-    base_sha = gitutil.rev(repo, base)
-    mode = mode or detect_mode(repo)
+    base_sha = resume_from.base_sha if resume_from else gitutil.rev(repo, base)
+    mode = mode or (resume_from.mode if resume_from else None) or detect_mode(repo)
     t = Task(id=store.new_id(spec.title), repo=str(repo), base=base, base_sha=base_sha, mode=mode, title=spec.title)
     t.branch, t.worktree = f"agent/{t.id}", str(store.ROOT / "worktrees" / t.id)
     t.pid = os.getpid()
@@ -143,14 +144,18 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None) -> int:
     scratch = t.dir / "scratch"
     scratch.mkdir(exist_ok=True)
     t.save()
+    start = base_sha
+    if resume_from:
+        start = gitutil.rev(repo, resume_from.branch)
+        t.resumed_from = resume_from.id
     events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
-                  spec_digest=pins.digest(spec.raw), pid=t.pid)
+                  spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start)
     _say(f"task {t.id} ({mode}) on {base}@{base_sha[:8]}; state: {t.dir}")
     tracing.begin(t.id, spec.title, mode).open_root("agent-task run", "agent", input=spec.raw,
                                                    **tracing.metadata(repo=str(repo), base=base))
     previous = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        return _loop(t, spec, repo, base_sha, scratch)
+        return _loop(t, spec, repo, start, scratch, resume_from)
     except Interrupted as e:
         return _stop(t, "interrupted", Status.ERROR, f"interrupted by {e}; work saved, worktree kept")
     except agents.AgentError as e:
@@ -163,10 +168,14 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None) -> int:
             signal.signal(s, h)
 
 
-def _loop(t: Task, spec: Spec, repo: Path, base_sha: str, scratch: Path) -> int:
-    gitutil.git(repo, "worktree", "add", "-q", "-b", t.branch, t.worktree, base_sha)
+def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_from: Task | None = None) -> int:
+    gitutil.git(repo, "worktree", "add", "-q", "-b", t.branch, t.worktree, start)
     wt = Path(t.worktree)
-    brief = _brief(repo, base_sha)
+    brief = _brief(repo, t.base_sha)
+    if resume_from:  # the earlier task's work now lives on this branch; retire the old one
+        _cleanup(resume_from, delete_branch=True)
+        resume_from.finish(Status.DISCARDED, f"superseded by {t.id} (work continued there)")
+        events.append(resume_from.id, "discarded", superseded_by=t.id)
 
     pinned_by = pins.lookup(spec.raw)
     if pinned_by:
@@ -190,6 +199,14 @@ def _loop(t: Task, spec: Spec, repo: Path, base_sha: str, scratch: Path) -> int:
         return _report(t)
 
     prompt = agents.brief_section(brief) + spec.raw
+    if resume_from:
+        prompt += ("\n\nRESUMED TASK: the repository already contains your earlier work on this spec (an earlier "
+                   "run stopped: " + (resume_from.stop_reason or "stopped") + "). The spec above may have been "
+                   "amended. Continue from the current state; do not start over.")
+        open_ = decide.open_blocking(resume_from.rounds[-1]) if resume_from.rounds else []
+        if open_:
+            prompt += "\nOpen blocking findings from the earlier run:\n" + "\n".join(
+                f"- {f.get('summary', '')}" for f in open_)
     if t.contract["advice"]:
         prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
     for n in range(1, MAX_ROUNDS + 1):
@@ -443,6 +460,21 @@ def discard(task_id: str) -> int:
     t.finish(Status.DISCARDED, "discarded by user")
     events.append(t.id, "discarded", final_patch=t.final_patch)
     return _report(t)
+
+
+RESUMABLE = (Status.ESCALATED, Status.ERROR, Status.NEEDS_HUMAN)
+
+
+def resume(task_id: str, spec: Spec | None) -> int:
+    """Continue a stopped task's work in a new task (same base), optionally with an amended spec."""
+    old = store.load(task_id)
+    if old.status not in RESUMABLE or not old.branch or gitutil.git(Path(old.repo), "rev-parse", "--verify", "-q",
+                                                                  f"refs/heads/{old.branch}", check=False) == "":
+        raise SystemExit(f"agent-task: {task_id} ({old.status.value}) has no kept work to resume")
+    if old.mode == "github" and old.pr_url:
+        _gh("pr", "close", old.pr_url, cwd=Path(old.repo), check=False)
+    from .spec import parse
+    return run(Path(old.repo), spec or parse((old.dir / "spec.md").read_text()), None, None, resume_from=old)
 
 
 def reconcile_stale() -> list[str]:

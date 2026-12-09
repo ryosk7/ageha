@@ -4,6 +4,7 @@
   agent-task status [ID]           list tasks, or show one
   agent-task approve ID            human approval (interactive terminal only)
   agent-task discard ID            drop the branch/worktree (and close the PR)
+  agent-task resume ID [--spec S]  continue a stopped task's work in a new task (optionally with an amended spec)
   agent-task stats                 outcomes, revert rate, recurring review findings
 """
 
@@ -77,6 +78,9 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--mode", choices=["local", "github"])
     for name in ("approve", "discard"):
         sub.add_parser(name).add_argument("id")
+    rs = sub.add_parser("resume")
+    rs.add_argument("id")
+    rs.add_argument("--spec", type=Path, help="amended spec (default: the task's own spec)")
     sub.add_parser("status").add_argument("id", nargs="?")
     sub.add_parser("stats")
     a = ap.parse_args(argv)
@@ -103,6 +107,13 @@ def main(argv: list[str] | None = None) -> int:
         return task.approve(a.id)
     if a.cmd == "discard":
         return task.discard(a.id)
+    if a.cmd == "resume":
+        try:
+            s = specmod.parse(a.spec.read_text()) if a.spec else None
+        except (OSError, specmod.SpecError) as e:
+            print(f"agent-task: invalid spec: {e}", file=sys.stderr)
+            return 2
+        return task.resume(a.id, s)
     if a.cmd == "status":
         return _status(a.id)
     return _stats()

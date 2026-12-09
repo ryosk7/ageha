@@ -232,6 +232,37 @@ class PipelineFoundationTest(RepoFixture):
         self.assertIn(f"git diff {head1}..HEAD", prompt2)
         self.assertNotIn("FOLLOW-UP", (self.fake / "prompt-review-1.txt").read_text())
 
+    def test_resume_continues_the_saved_work_with_an_amended_spec(self):
+        for n in (1, 2):
+            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"review-{n}.json", json.dumps(fail_review(2)))
+        rc, r1 = self.run_task()
+        self.assertEqual(r1["stop_reason"], "no_progress")
+        amended = self.spec.parent / "amended.md"
+        amended.write_text(self.spec.read_text() + "Input domain: ints only.\n")
+        self.script("qwen-3.sh", "echo '# resumed' >> calc.py\n")
+        p = subprocess.run([str(AGENT_TASK), "resume", r1["task"], "--spec", str(amended)],
+                           capture_output=True, text=True, env=self.env)
+        r2 = json.loads(p.stdout[p.stdout.index("{\n"):])
+        self.assertEqual((p.returncode, r2["status"]), (0, "merged"), r2)
+        calc = self.git("show", "main:calc.py")
+        self.assertIn("# try 2", calc)   # earlier work kept
+        self.assertIn("# resumed", calc)
+        prompt = (self.fake / "prompt-qwen-3.txt").read_text()
+        self.assertIn("RESUMED TASK", prompt)
+        self.assertIn("Input domain: ints only.", prompt)
+        old = json.loads((self.state / "tasks" / r1["task"] / "task.json").read_text())
+        self.assertEqual(old["status"], "discarded")
+        self.assertIn(r2["task"], old["message"])
+        self.assertEqual(self.task_state(r2)["resumed_from"], r1["task"])
+
+    def test_resume_refuses_a_task_without_kept_work(self):
+        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        rc, r = self.run_task()
+        p = subprocess.run([str(AGENT_TASK), "resume", r["task"]], capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("no kept work", p.stderr)
+
     def test_stale_running_task_is_reconciled(self):
         rc, r = self.run_task()
         f = self.state / "tasks" / r["task"] / "task.json"

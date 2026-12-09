@@ -58,6 +58,7 @@ class Task:
     stop_reason: str | None = None   # typed stop (docs/ARCHITECTURE.md): no_progress, max_rounds, timeout, ...
     final_patch: str | None = None   # the work as a patch, saved on every stop so nothing is lost
     pid: int | None = None           # the `run` process; a running task whose pid is gone was killed
+    resumed_from: str | None = None  # the stopped task whose work this one continues
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
 
