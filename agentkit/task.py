@@ -145,12 +145,23 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None) -> int:
                           f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}")
                 continue
 
+            when_ = reviewers.review_when()
             extra = reviewers.configured()
-            _say(f"round {n}: adversarial review (independent claude{''.join(', ' + e for e in extra)})...")
+            ch = gitutil.changes(wt, base_sha)
+            extra_globs = policy.parse_extra_globs(_base_policy_text(repo, base_sha))
+            risks = policy.risk_reasons(ch, gitutil.diff(wt, base_sha), spec.allowed_paths, extra_globs)
+            ran_before = any(r.get("extra_review", {}).get("ran") for r in t.rounds if r is not rnd)
+            run_extra = bool(extra) and (when_ == "always" or bool(risks) or ran_before)
+            if run_extra:
+                run_reasons = risks or (["ran in an earlier round"] if ran_before else ["extra_review_when=always"])
+            else:
+                run_reasons = []
+            rnd["extra_review"] = {"ran": run_extra, "reasons": run_reasons}
+            _say(f"round {n}: adversarial review (independent claude{''.join(', ' + e for e in extra if run_extra)})...")
             with tracing.phase(f"round {n}: review (claude)", "evaluator", **tracing.metadata(reviewer="claude", round=n)):
                 review = agents.review_code(wt, spec.raw, base_sha, v.label, t.dir / "logs" / f"review-{n}.txt", scratch)
                 tracing.annotate(output=review)
-            if extra:
+            if run_extra:
                 review_prompt = agents.code_review_prompt(spec.raw, base_sha, v.label, scratch)
                 with tracing.phase(f"round {n}: review ({', '.join(extra)})", "evaluator",
                                    **tracing.metadata(reviewers=extra, round=n)):
@@ -159,6 +170,8 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None) -> int:
                 review = reviewers.merge(review, results)
                 for name, why in review.get("unavailable", {}).items():
                     _say(f"round {n}: reviewer {name} unavailable: {why}")
+            elif extra:
+                _say(f"round {n}: extra reviewers skipped (low risk)")
             if not gitutil.is_clean(wt):
                 gitutil.discard_changes(wt)
                 rnd["note"] = "reviewer modified the worktree; its changes were discarded"

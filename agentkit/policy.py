@@ -44,6 +44,11 @@ TEST_GLOBS = (
     "test_*.py", "*_test.py", "*_test.go", "*.test.*", "*.spec.*", "**/tests/**", "**/test/**",
     "**/__tests__/**", "**/spec/**",
 )
+RISK_DIFF_LINES = 200  # a diff with more added+removed lines than this is risky for the extra reviewers
+SENSITIVE_GLOBS = (
+    "*auth*", "*crypt*", "*token*", "*password*", "*passwd*", "*permission*", "*secret*", "*session*",
+    "*credential*", "*sandbox*",
+)
 SKIP_MARKER = re.compile(
     r"^\+.*(@(pytest\.mark\.)?skip|unittest\.skip|\.skip\(|\bxit\(|\bxdescribe\(|\bt\.Skip\(|#\[ignore\]|"
     r"@Disabled|@Ignore|pending\(|skipIf|xfail)"
@@ -148,4 +153,35 @@ def human_review_reasons(changes: list[Change], diff_text: str, allowed_paths: t
         reasons.append(f"tests weakened?: {n} line(s) removed or changed in existing test file {path}")
     for hit in added_skip_markers(diff_text):
         reasons.append(f"tests skipped?: {hit}")
+    return list(dict.fromkeys(reasons))
+
+
+def _diff_line_count(diff_text: str) -> int:
+    """Added plus removed lines of a unified diff. Only the +++/--- file header lines are excluded,
+    recognized by position (they precede the first @@ of each file section); hunk content such as
+    '++i;' or '--- x' is counted."""
+    n, in_hunk = 0, False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif in_hunk and line[:1] in ("+", "-"):
+            n += 1
+    return n
+
+
+def risk_reasons(changes: list[Change], diff_text: str, allowed_paths: tuple[str, ...],
+                 extra_globs: list[str] = ()) -> list[str]:
+    """Why the extra reviewers (codex, agy) must review this diff: every human_review_reason, a diff
+    with more than RISK_DIFF_LINES added/removed lines, or a changed path matching SENSITIVE_GLOBS.
+    Empty list = low risk, the independent claude reviewer alone is enough."""
+    reasons = human_review_reasons(changes, diff_text, allowed_paths, extra_globs)
+    n = _diff_line_count(diff_text)
+    if n > RISK_DIFF_LINES:
+        reasons.append(f"diff size: {n} added/removed lines (more than {RISK_DIFF_LINES})")
+    for c in changes:
+        for p in [c.path] + ([c.old_path] if c.old_path else []):
+            if match(p, SENSITIVE_GLOBS):
+                reasons.append(f"sensitive path: {p}")
     return list(dict.fromkeys(reasons))

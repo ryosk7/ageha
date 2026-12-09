@@ -95,6 +95,48 @@ class PolicyTest(unittest.TestCase):
             self.assertNotEqual(reasons(cs, allowed=("**",)), [])
 
 
+class RiskReasonsTest(unittest.TestCase):
+    """policy.risk_reasons: when the extra reviewers (codex, agy) must run."""
+
+    def risk(self, changes, diff="", allowed=ALLOWED, extra=()):
+        return policy.risk_reasons(changes, diff, allowed, list(extra))
+
+    def test_small_in_scope_change_is_low_risk(self):
+        d = "diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+        self.assertEqual(self.risk([Change("M", "calc.py")], d), [])
+
+    def test_diff_size_above_and_at_the_threshold(self):
+        header = "diff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,202 @@\n"
+        at = header + "".join(f"+line{i}\n" for i in range(200))
+        self.assertEqual(self.risk([Change("M", "calc.py")], at), [])
+        over = self.risk([Change("M", "calc.py")], at + "+line200\n")
+        self.assertTrue(any("201" in x for x in over), over)
+
+    def test_plus_plus_and_dash_dash_content_is_counted(self):
+        # regression: excluding by prefix dropped '++i;' / '-- rule' hunk content, not just the headers
+        d = ("diff --git a/c.c b/c.c\n--- a/c.c\n+++ b/c.c\n@@ -1 +1,301 @@\n"
+             + "".join("++i;\n" for _ in range(300))
+             + "diff --git a/lua/l.lua b/lua/l.lua\n--- a/lua/l.lua\n+++ b/lua/l.lua\n@@ -1,300 +1 @@\n"
+             + "".join(f"-- rule {i}\n" for i in range(300)))
+        r = self.risk([Change("M", "c.c"), Change("M", "lua/l.lua")], d, allowed=("**",))
+        self.assertTrue(any("600" in x for x in r), r)
+
+    def test_sensitive_paths_are_risky(self):
+        for p in ("auth.py", "src/crypto_util.py", "app/session_store.py", "auth_utils.py",
+                  "lib/sandbox_runner.py", "token.py"):
+            with self.subTest(p):
+                self.assertTrue(any(p in x for x in self.risk([Change("A", p)], allowed=("**",))), p)
+
+    def test_rename_with_a_sensitive_old_path_is_risky(self):
+        r = self.risk([Change("R", "login.py", "auth.py")], allowed=("**",))
+        self.assertTrue(any("auth.py" in x for x in r), r)
+
+    def test_human_review_reasons_are_included(self):
+        for changes, needle in (([Change("M", "Makefile")], "judge:"), ([Change("M", "other.py")], "scope:")):
+            with self.subTest(needle):
+                self.assertTrue(any(x.startswith(needle) for x in self.risk(changes)), self.risk(changes))
+
+
 GOOD = "---\ntitle: Add div\nallowed_paths:\n  - calc.py\n  - test_calc.py\n---\n\n## Goal\nAdd div.\n"
 
 

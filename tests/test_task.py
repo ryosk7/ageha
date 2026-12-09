@@ -35,11 +35,13 @@ class RepoFixture(unittest.TestCase):
             w.write_text(f"#!/bin/sh\nFAKE_VENDOR={vendor} exec {sys.executable} {HERE / 'fake_vendor.py'} \"$@\"\n")
             w.chmod(0o755)
         self.env = {**{k: v for k, v in os.environ.items()
-                       if k not in ("CLAUDECODE", "TRACEPARENT") and not k.startswith("LANGFUSE_")},
+                       if k not in ("CLAUDECODE", "TRACEPARENT", "AGENTKIT_EXTRA_REVIEW_WHEN")
+                       and not k.startswith("LANGFUSE_")},
                     "AGENTKIT_QWEN": str(wrapper / "qwen"), "AGENTKIT_CLAUDE": str(wrapper / "claude"),
                     "AGENTKIT_STATE_DIR": str(self.state), "FAKE_DIR": str(self.fake),
                     "AGENTKIT_CODEX": str(wrapper / "codex"), "AGENTKIT_AGY": str(wrapper / "agy"),
                     "AGENTKIT_REVIEWERS": "",  # never reach the real vendors from tests
+                    "AGENTKIT_CONFIG": str(base / "agentkit.json"),  # does not exist: tests never read the real config
                     "AGENTTRACE_ENV_FILE": "/dev/null",  # never send test runs to the real Langfuse
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
@@ -70,6 +72,9 @@ class RepoFixture(unittest.TestCase):
     def calls(self, kind):
         f = self.fake / f"count-{kind}"
         return int(f.read_text()) if f.exists() else 0
+
+    def task_state(self, r):
+        return json.loads(Path(r["state"]).read_text())
 
 
 class TaskLoopTest(RepoFixture):
@@ -237,6 +242,7 @@ class ExtraReviewersTest(RepoFixture):
     def setUp(self):
         super().setUp()
         self.env["AGENTKIT_REVIEWERS"] = "codex,agy"
+        self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "always"  # these tests exercise the extras, not the risk gate
         self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
 
     def test_all_approve_merges_and_names_every_reviewer(self):
@@ -307,6 +313,97 @@ class ExtraReviewersTest(RepoFixture):
         self.env["AGENTKIT_REVIEWERS"] = "gpt9"
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (1, "error"))
+
+
+class RiskGatedReviewersTest(RepoFixture):
+    """codex/agy as extra reviewers, gated on risk (default extra_review_when=risky)."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["AGENTKIT_REVIEWERS"] = "codex,agy"
+        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+
+    def test_small_change_merges_on_claude_alone(self):
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertFalse((self.fake / "count-codex").exists())
+        self.assertFalse((self.fake / "count-agy").exists())
+        self.assertEqual(self.task_state(r)["rounds"][0]["extra_review"], {"ran": False, "reasons": []})
+
+    def test_large_diff_runs_both_extras_and_records_the_line_count(self):
+        self.script("qwen-1.sh", "seq 1 250 | sed 's/^/x = /' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertEqual((self.calls("codex"), self.calls("agy")), (1, 1))
+        rnd = self.task_state(r)["rounds"][0]
+        self.assertTrue(rnd["extra_review"]["ran"], rnd)
+        self.assertTrue(any("250" in x for x in rnd["extra_review"]["reasons"]), rnd)
+
+    def test_new_sensitive_file_runs_both_extras_and_names_the_path(self):
+        self.spec.write_text("---\ntitle: Add auth utils\nallowed_paths:\n  - calc.py\n  - auth_utils.py\n---\n\n"
+                             "Add auth_utils.py.\n")
+        self.script("qwen-1.sh", "printf 'def check_token(t):\\n    return t == \"ok\"\\n' > auth_utils.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertEqual((self.calls("codex"), self.calls("agy")), (1, 1))
+        rnd = self.task_state(r)["rounds"][0]
+        self.assertTrue(any("auth_utils.py" in x for x in rnd["extra_review"]["reasons"]), rnd)
+
+    def test_sticky_after_a_large_blocking_round(self):
+        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py; "
+                                 "seq 1 250 | sed 's/^/x = /' >> calc.py\n")
+        self.script("codex-review-1.json", json.dumps(FAIL_REVIEW))
+        self.script("qwen-2.sh", "head -10 calc.py > calc.tmp && mv calc.tmp calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
+        self.assertEqual((self.calls("codex"), self.calls("agy")), (2, 2))
+        rounds = self.task_state(r)["rounds"]
+        self.assertTrue(any("diff size" in x for x in rounds[0]["extra_review"]["reasons"]), rounds[0])
+        self.assertEqual(rounds[1]["extra_review"], {"ran": True, "reasons": ["ran in an earlier round"]})
+
+    def test_bogus_review_when_is_an_error(self):
+        self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "bogus"
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (1, "error"), r)
+        self.assertIn("extra_review_when", r["message"])
+
+    def test_bogus_review_when_is_an_error_even_with_no_extras(self):
+        self.env["AGENTKIT_REVIEWERS"] = ""
+        self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "bogus"
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (1, "error"), r)
+        self.assertIn("extra_review_when", r["message"])
+
+    def test_malformed_config_file_is_an_error(self):
+        # review_when() parses the config file even when AGENTKIT_REVIEWERS is set
+        (Path(self.tmp.name) / "agentkit.json").write_text("{ not json")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (1, "error"), r)
+        self.assertIn("extra_review_when", r["message"])
+
+
+class ReviewWhenPrecedenceTest(RepoFixture):
+    """AGENTKIT_CONFIG file vs AGENTKIT_EXTRA_REVIEW_WHEN env."""
+
+    def setUp(self):
+        super().setUp()
+        (Path(self.tmp.name) / "agentkit.json").write_text(
+            json.dumps({"extra_reviewers": ["codex", "agy"], "extra_review_when": "always"}))
+        del self.env["AGENTKIT_REVIEWERS"]  # so the config file's list applies
+        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+
+    def test_config_file_always_runs_the_extras(self):
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertEqual((self.calls("codex"), self.calls("agy")), (1, 1))
+        self.assertTrue(self.task_state(r)["rounds"][0]["extra_review"]["ran"])
+
+    def test_env_overrides_the_config_file(self):
+        self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "risky"
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertEqual((self.calls("codex"), self.calls("agy")), (0, 0))
+        self.assertEqual(self.task_state(r)["rounds"][0]["extra_review"], {"ran": False, "reasons": []})
 
 
 class ClaudeReviewNormalizationTest(RepoFixture):
