@@ -13,9 +13,9 @@
   ageha setup [--check]        make this machine match the repository (launchers, model connections, hooks, venv)
   ageha council "QUESTION"     independent answers from claude / codex / agy, aggregated by evidence
   ageha compete SPEC.md [-n 2] implement a spec n times in parallel, keep the best by evidence
-  ageha eval [--real SPEC -k 3]  replay the harness regression suite (or pass^k with real agents)
+  ageha eval [--real [SPEC -C REPO] -k 3]  replay the regression suite (or pass^k with real agents)
   ageha deps [try NAME==VER [--apply]]  pinned dependencies; validated upgrades
-  ageha models [observe]       model profiles and the team fit casts; observe: what the records suggest changing
+  ageha models [observe [--check]]  model profiles and the cast; observe: what the records suggest changing
   ageha trace|hygiene|optimize ...   the tracing, hygiene and optimizer tools
 """
 
@@ -160,7 +160,7 @@ def cmd_models(argv: list[str]) -> int:
         print("\nmodels.json の見直し案（書き換えはレビューを経たコミットで）:")
         for s in suggestions:
             print(f"  {s.model}.{s.trait}: {s.current} → {s.proposed}（{s.evidence}）")
-        return 0
+        return 1 if "--check" in argv else 0  # --check: a suggestion puts it in the monthly hygiene report
     if argv:
         print("ageha models [observe]", file=sys.stderr)
         return 2

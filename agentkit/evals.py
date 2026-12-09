@@ -1,7 +1,9 @@
 """Harness regression suite: real incidents replayed with scripted agents, plus pass^k with real agents.
 
   ageha eval                       replay every case in evals/cases (deterministic, no network, ~seconds)
-  ageha eval --real SPEC -k 3      run a real spec k times on a scratch clone; pass^k = all k merged
+  ageha eval --real [SPEC -C REPO] [-k 3]   run a real spec k times on scratch clones; pass^k = all k merged.
+                                   Without SPEC: the probe (evals/probe/spec.md on a fresh calc repo). Every run is
+                                   appended to ~/.local/state/ageha/pass-k.jsonl with the team fit cast.
 
 A case (evals/cases/<name>.json) records an incident and what the harness must do now:
   {"incident": "...", "spec": optional text, "runs": 1, "env": {...},
@@ -18,12 +20,15 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = Path(os.environ.get("AGEHA_EVALS_DIR") or ROOT / "evals" / "cases")
 FAKES = ROOT / "tests"
+PROBE = ROOT / "evals" / "probe" / "spec.md"
+HISTORY = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "ageha" / "pass-k.jsonl"
 DEFAULT_SPEC = "---\ntitle: Add div\nallowed_paths:\n  - calc.py\n  - test_calc.py\n---\n\nAdd div(a, b).\n"
 
 
@@ -98,6 +103,28 @@ def run_suite() -> list[Outcome]:
     return [replay(f) for f in sorted(CASES.glob("*.json"))]
 
 
+def _probe_repo(path: Path) -> Path:
+    """The repository the probe spec is written against: calc.py with add(), tests run by `make verify`."""
+    path.mkdir(parents=True)
+    (path / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+    (path / "test_calc.py").write_text("import unittest\n\nfrom calc import add\n\n\nclass AddTest(unittest.TestCase):\n"
+                                       "    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n")
+    (path / "Makefile").write_text("verify:\n\tpython3 -m unittest -q\n")
+    for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "init"]):
+        subprocess.run(["git", "-C", str(path), *cmd], check=True, capture_output=True)
+    return path
+
+
+def record(spec: Path, k: int, statuses: list[str]) -> None:
+    from . import fit, registry
+    cast = fit.team(registry.load())
+    HISTORY.parent.mkdir(parents=True, exist_ok=True)
+    with HISTORY.open("a") as f:
+        f.write(json.dumps({"ts": time.time(), "spec": str(spec), "k": k, "statuses": statuses,
+                            "pass": statuses.count("merged") == k,
+                            "team": {r: getattr(cast, r).name for r in ("implementer", "contract", "reviewer")}}) + "\n")
+
+
 def real_pass_k(repo: Path, spec: Path, k: int) -> tuple[int, list[str]]:
     """Run a real spec k times on scratch clones (never the real repo): how many merged, and their statuses."""
     statuses = []
@@ -116,13 +143,14 @@ def real_pass_k(repo: Path, spec: Path, k: int) -> tuple[int, list[str]]:
 
 def main(argv: list[str]) -> int:
     if argv[:1] == ["--real"]:
-        if len(argv) < 2:
-            print("ageha eval --real SPEC [-k N] [-C REPO]", file=sys.stderr)
-            return 2
-        spec = Path(argv[1])
         k = int(argv[argv.index("-k") + 1]) if "-k" in argv else 3
-        repo = Path(argv[argv.index("-C") + 1]) if "-C" in argv else Path(".")
-        merged, statuses = real_pass_k(repo, spec, k)
+        spec_given = len(argv) > 1 and not argv[1].startswith("-")
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = Path(argv[1]) if spec_given else PROBE
+            repo = (Path(argv[argv.index("-C") + 1]) if "-C" in argv else Path(".")) if spec_given \
+                else _probe_repo(Path(tmp) / "probe")
+            merged, statuses = real_pass_k(repo, spec, k)
+        record(spec, k, statuses)
         print(f"pass^{k}: {'成功' if merged == k else '失敗'}（{merged}/{k} 回 merge: {', '.join(statuses)}）")
         return 0 if merged == k else 1
     outcomes = run_suite()

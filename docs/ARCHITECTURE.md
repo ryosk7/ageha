@@ -86,6 +86,10 @@
   系統から一つずつ追加のレビュアーを選ぶ。合議は系統ごとに最良の一つ。呼び出しの設定（思考量の上限、差分の上限、
   並列数）も特徴から決める。
 - **秘密**：egress のあるモデルには、送ってよいものだけを送る（`ageha council --private` は手元から出ないモデルだけ）。
+- **pass^k**：`ageha eval --real` は、既定の probe（`evals/probe/spec.md`）を新しい小さなリポジトリで k 回実行し、全部 merge できたか
+  と、そのときの配役を `~/.local/state/ageha/pass-k.jsonl` に記録する。定期実行は上書きファイルに
+  `"pass_k": {"on_calendar": "Sun 03:00", "k": 3}` を書いたときだけ `ageha setup` が systemd のタイマーを入れる（本物の
+  モデルを呼ぶので opt-in）。
 - **記録からの見直し**：`ageha models observe` がタスクの記録からモデルごとの実績（重大な指摘のうち根拠不足だった割合、使えな
   かったレビュー、止まり方、収束した/しなかった差分の大きさ）を集め、`models.json` の見直し案を根拠つきで出す。書き換えは
   しない。`models.json` は配役を決めるので、変更には人の承認が要る（merge の方針の判定対象）。
@@ -120,4 +124,17 @@
 | 段階 | 内容 |
 |---|---|
 | 済 | 思考の上限、仕様レビューの判定の絞り込み、方向の共有、レビューの基準、仕様の記録、捨てない、出来事ログと判断の関数、`ageha` コマンド（承認、進捗、merge 後の同期、再開）、隠した受け入れ検査、指摘ごとの収束判定、編集ごとの点検、回帰テスト集、合議、競争実装、エージェントの登録、`ageha setup` / `deps`、改善の提案 |
-| 次 | bare リポジトリへの移行（実行中のタスクがないときに）、実エージェントでの pass^k の定期計測、`ageha models observe` の見直し案を定期レポートに載せる |
+| 済（v5） | モデルを特徴で扱う（`models.json`、`fit`、接続のアダプター）、`ageha models observe`（見直し案は月次の hygiene レポートに載る）、pass^k の定期計測の仕組み（`ageha eval --real` の既定の probe と履歴、上書きファイルの `pass_k` で有効にするタイマー） |
+| 次 | bare リポジトリへの移行（下の手順。実行中のタスクがないときに）、pass^k の定期計測を有効にする（費用がかかるので、頻度はユーザーが決める） |
+
+### bare リポジトリへの移行の手順
+実行中のタスク（`ageha status` で running）がないときに行う。hook と launcher は `~/.config/agents` を指しているので、そのパスは
+symlink として残す。
+1. `git clone --bare ~/.config/agents ~/dev/ageha/.bare`、`echo 'gitdir: ./.bare' > ~/dev/ageha/.git`、
+   `git -C ~/dev/ageha config remote.origin.url https://github.com/ryosk7/ageha.git`、
+   `git -C ~/dev/ageha config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`
+2. `git -C ~/dev/ageha worktree add main main`、foundation などの作業用ブランチも同じように worktree にする
+3. `mv ~/.config/agents ~/.config/agents.old && ln -s ~/dev/ageha/main ~/.config/agents`
+4. 機械ローカルで追跡していないファイル（`langfuse.env` など）を `agents.old` から移す。`ageha setup --check` が全部 OK で、
+   `make verify` が通ることを確かめる
+5. 古いタスクの worktree は `agents.old` の `.git` を指しているので、`ageha discard` で片付けてから `agents.old` を消す

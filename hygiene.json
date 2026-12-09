@@ -81,7 +81,9 @@
   ],
   "deadline_horizon_days": 14,
   "budget_warn_ratio": 0.9,
-  "review_checks": [],
+  "review_checks": [
+    "ageha models observe --check"
+  ],
   "instruction_globs": [
     "~/.config/agents/skills/*/SKILL.md"
   ]

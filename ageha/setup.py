@@ -9,6 +9,8 @@ What it manages, and why each piece exists:
   implement: syntax errors reach the implementer at once
 - a uv virtualenv with the pinned LangGraph (deps.json) for multi-agent flows (`ageha council`)
 - workmux's update check stays off (updates go through `ageha deps`)
+- the scheduled pass^k probe (`ageha eval --real`), a systemd user timer, only when the overlay sets
+  "pass_k": {"on_calendar": "Sun 03:00", "k": 3}: every run calls real models and may cost money, so it is opt-in
 It never touches credentials, never upgrades anything that is not pinned in deps.json, and reports every change.
 """
 
@@ -28,6 +30,9 @@ HOME = Path.home()
 BIN = Path(os.environ.get("AGEHA_BIN_DIR") or HOME / ".local/bin")
 VENV = Path(os.environ.get("AGEHA_VENV") or HOME / ".local/share/ageha/venv")
 WORKMUX_CONFIG = HOME / ".config/workmux/config.yaml"
+SYSTEMD = Path(os.environ.get("AGEHA_SYSTEMD_DIR") or HOME / ".config/systemd/user")
+SYSTEMCTL = os.environ.get("AGEHA_SYSTEMCTL", "systemctl")
+PASS_K_UNIT = "ageha-pass-k"
 
 AGENT_LAUNCHER = REPO / "bin/ageha-agent"
 LINKS = {"ageha": REPO / "bin/ageha", "agent-task": REPO / "bin/agent-task", "agent-trace": REPO / "bin/agent-trace",
@@ -140,6 +145,47 @@ def _connections() -> list[Step]:
     return steps
 
 
+def pass_k_units(cfg: dict) -> dict[str, str]:
+    k = int(cfg.get("k", 3))
+    return {
+        f"{PASS_K_UNIT}.service": "[Unit]\nDescription=ageha pass^k probe with the real models (ageha eval --real)\n\n"
+                                  f"[Service]\nType=oneshot\nEnvironment=AGENT_TO_AGENT=1\n"
+                                  f"ExecStart={BIN / 'ageha'} eval --real -k {k}\n",
+        f"{PASS_K_UNIT}.timer": f"[Unit]\nDescription=Run {PASS_K_UNIT}.service on schedule\n\n"
+                                f"[Timer]\nOnCalendar={cfg['on_calendar']}\nPersistent=true\n\n"
+                                "[Install]\nWantedBy=timers.target\n",
+    }
+
+
+def _pass_k(apply: bool) -> Step:
+    cfg = registry.overlay().get("pass_k")
+    timer = SYSTEMD / f"{PASS_K_UNIT}.timer"
+    if not cfg:
+        if timer.exists():
+            if not apply:
+                return Step("pass^k timer", False, "installed but no longer in the overlay; setup removes it")
+            subprocess.run([SYSTEMCTL, "--user", "disable", "--now", timer.name], capture_output=True)
+            for name in pass_k_units({"on_calendar": "-"}):
+                (SYSTEMD / name).unlink(missing_ok=True)
+            return Step("pass^k timer", True, "removed (not in the overlay)")
+        return Step("pass^k timer", True, f'off (opt-in: "pass_k" in {registry.overlay_path()})')
+    if "on_calendar" not in cfg:
+        return Step("pass^k timer", False, f'set pass_k.on_calendar in {registry.overlay_path()}')
+    units = pass_k_units(cfg)
+    stale = [n for n, body in units.items() if not (SYSTEMD / n).is_file() or (SYSTEMD / n).read_text() != body]
+    if not stale:
+        return Step("pass^k timer", True, f"{cfg['on_calendar']}, k={cfg.get('k', 3)}")
+    if not apply:
+        return Step("pass^k timer", False, f"{', '.join(stale)} missing or out of date")
+    SYSTEMD.mkdir(parents=True, exist_ok=True)
+    for n in stale:
+        (SYSTEMD / n).write_text(units[n])
+    subprocess.run([SYSTEMCTL, "--user", "daemon-reload"], capture_output=True)
+    p = subprocess.run([SYSTEMCTL, "--user", "enable", "--now", timer.name], capture_output=True, text=True)
+    return Step("pass^k timer", p.returncode == 0,
+                f"installed: {cfg['on_calendar']}, k={cfg.get('k', 3)}" if p.returncode == 0 else p.stderr.strip())
+
+
 def run(apply: bool) -> list[Step]:
     steps = [_link(n, t, apply) for n, t in links().items()]
     steps += _connections()
@@ -149,6 +195,7 @@ def run(apply: bool) -> list[Step]:
     except (subprocess.CalledProcessError, OSError, ValueError) as e:
         steps.append(Step("venv", False, f"{type(e).__name__}: {e}"))
     steps.append(_workmux())
+    steps.append(_pass_k(apply))
     return steps
 
 

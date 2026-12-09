@@ -25,7 +25,9 @@ class SetupTest(unittest.TestCase):
         self.setup = setup
         env = {**os.environ, "AGEHA_REGISTRY": str(HERE / "models.test.json"), "AGEHA_MODELS_OVERLAY": str(self.overlay)}
         self.patches = [mock.patch.object(setup, "BIN", base / "bin"), mock.patch.dict(os.environ, env, clear=True),
-                        mock.patch.object(setup, "VENV", base / "venv")]
+                        mock.patch.object(setup, "VENV", base / "venv"),
+                        mock.patch.object(setup, "SYSTEMD", base / "systemd"),
+                        mock.patch.object(setup, "SYSTEMCTL", "true")]
         for p in self.patches:
             p.start()
         self.base = base
@@ -76,6 +78,22 @@ class SetupTest(unittest.TestCase):
         self.assertFalse(step.ok)
         self.assertIn("proxy_port", step.detail)
         self.assertIn("model_id", step.detail)
+
+    def test_pass_k_timer_is_opt_in_follows_the_overlay_and_goes_away_with_it(self):
+        self.assertIn("off", self.setup._pass_k(apply=True).detail)
+        self.assertFalse((self.base / "systemd").exists())
+        models = json.loads(self.overlay.read_text())["models"]
+        self.overlay.write_text(json.dumps({"models": models, "pass_k": {"on_calendar": "Sun 03:00", "k": 2}}))
+        self.assertFalse(self.setup._pass_k(apply=False).ok)
+        self.assertTrue(self.setup._pass_k(apply=True).ok)
+        service = (self.base / "systemd" / "ageha-pass-k.service").read_text()
+        self.assertIn("eval --real -k 2", service)
+        self.assertIn("OnCalendar=Sun 03:00", (self.base / "systemd" / "ageha-pass-k.timer").read_text())
+        self.assertTrue(self.setup._pass_k(apply=False).ok)  # idempotent
+        self.write_overlay(models)
+        self.assertFalse(self.setup._pass_k(apply=False).ok)
+        self.setup._pass_k(apply=True)
+        self.assertEqual(list((self.base / "systemd").iterdir()), [])
 
     def test_deps_are_pinned_exactly(self):
         d = self.setup.deps()

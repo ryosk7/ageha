@@ -34,6 +34,29 @@ class EvalRunnerTest(unittest.TestCase):
         from agentkit import policy
         self.assertTrue(policy.match("evals/cases/x.json", policy.JUDGE_GLOBS))
 
+    def test_probe_repo_starts_green_and_the_probe_asks_for_real_work(self):
+        sys.path.insert(0, str(ROOT))
+        from agentkit import evals
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = evals._probe_repo(Path(tmp) / "probe")
+            self.assertEqual(subprocess.run(["make", "-s", "verify"], cwd=repo, capture_output=True).returncode, 0)
+            spec = evals.PROBE.read_text()
+            acceptance = spec.split("acceptance:\n  - ", 1)[1].split("\n", 1)[0]
+            self.assertNotEqual(subprocess.run(acceptance, shell=True, cwd=repo, capture_output=True).returncode, 0)
+
+    def test_every_real_run_is_recorded_with_the_cast(self):
+        sys.path.insert(0, str(ROOT))
+        from unittest import mock
+        from agentkit import evals
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Path(tmp) / "pass-k.jsonl"
+            env = {"AGEHA_REGISTRY": str(ROOT / "tests" / "models.test.json"),
+                   "AGEHA_MODELS_OVERLAY": str(Path(tmp) / "none.json")}
+            with mock.patch.object(evals, "HISTORY", history), mock.patch.dict(os.environ, env):
+                evals.record(evals.PROBE, 2, ["merged", "escalated"])
+            [row] = [json.loads(ln) for ln in history.read_text().splitlines()]
+            self.assertEqual((row["k"], row["pass"], row["team"]["implementer"]), (2, False, "impl"))
+
 
 if __name__ == "__main__":
     unittest.main()
