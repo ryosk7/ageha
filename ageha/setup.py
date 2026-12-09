@@ -26,6 +26,10 @@ from pathlib import Path
 from agentkit import fit, registry
 
 REPO = Path(__file__).resolve().parent.parent
+LIVE = Path.home() / ".config/agents"
+# Paths written into other files (launcher links, hook commands) go through the live path when it is this checkout
+# (usually a symlink to the main worktree of the bare repository), so moving the checkout never stales them.
+ROOT = LIVE if LIVE.resolve() == REPO else REPO
 HOME = Path.home()
 BIN = Path(os.environ.get("AGEHA_BIN_DIR") or HOME / ".local/bin")
 VENV = Path(os.environ.get("AGEHA_VENV") or HOME / ".local/share/ageha/venv")
@@ -34,11 +38,11 @@ SYSTEMD = Path(os.environ.get("AGEHA_SYSTEMD_DIR") or HOME / ".config/systemd/us
 SYSTEMCTL = os.environ.get("AGEHA_SYSTEMCTL", "systemctl")
 PASS_K_UNIT = "ageha-pass-k"
 
-AGENT_LAUNCHER = REPO / "bin/ageha-agent"
-LINKS = {"ageha": REPO / "bin/ageha", "agent-task": REPO / "bin/agent-task", "agent-trace": REPO / "bin/agent-trace",
-         "agent-hygiene": REPO / "bin/agent-hygiene", "ageha-agent": AGENT_LAUNCHER,
-         "automode-off": REPO / "bin/automode-off"}
-EDIT_HOOK = f"python3 {REPO / 'hooks/edit_check.py'}"
+AGENT_LAUNCHER = ROOT / "bin/ageha-agent"
+LINKS = {"ageha": ROOT / "bin/ageha", "agent-task": ROOT / "bin/agent-task", "agent-trace": ROOT / "bin/agent-trace",
+         "agent-hygiene": ROOT / "bin/agent-hygiene", "ageha-agent": AGENT_LAUNCHER,
+         "automode-off": ROOT / "bin/automode-off"}
+EDIT_HOOK = f"python3 {ROOT / 'hooks/edit_check.py'}"
 
 
 def links() -> dict[str, Path]:

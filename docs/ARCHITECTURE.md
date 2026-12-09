@@ -132,7 +132,8 @@
 |---|---|
 | 済 | 思考の上限、仕様レビューの判定の絞り込み、方向の共有、レビューの基準、仕様の記録、捨てない、出来事ログと判断の関数、`ageha` コマンド（承認、進捗、merge 後の同期、再開）、隠した受け入れ検査、指摘ごとの収束判定、編集ごとの点検、回帰テスト集、合議、競争実装、エージェントの登録、`ageha setup` / `deps`、改善の提案 |
 | 済（v5） | モデルを特徴で扱う（`models.json`、`fit`、接続のアダプター）、`ageha models observe`（見直し案は月次の hygiene レポートに載る）、pass^k の定期計測の仕組み（`ageha eval --real` の既定の probe と履歴、上書きファイルの `pass_k` で有効にするタイマー） |
-| 次 | bare リポジトリへの移行（下の手順。実行中のタスクがないときに）、pass^k の定期計測を有効にする（費用がかかるので、頻度はユーザーが決める） |
+| 済（2026-12-09） | bare リポジトリへの移行（`~/dev/ageha/.bare`、worktree は `main` と `foundation`、`~/.config/agents` は `main` への symlink） |
+| 次 | pass^k の定期計測を有効にする（費用がかかるので、頻度はユーザーが決める） |
 
 ### bare リポジトリへの移行の手順
 実行中のタスク（`ageha status` で running）がないときに行う。hook と launcher は `~/.config/agents` を指しているので、そのパスは
