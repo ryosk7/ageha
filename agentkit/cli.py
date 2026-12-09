@@ -83,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     rs.add_argument("--spec", type=Path, help="amended spec (default: the task's own spec)")
     sub.add_parser("status").add_argument("id", nargs="?")
     sub.add_parser("stats")
+    argv = list(sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(argv)
 
     if a.cmd == "run":
@@ -91,6 +92,11 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, specmod.SpecError) as e:
             print(f"agent-task: invalid spec: {e}", file=sys.stderr)
             return 2
+        from . import rexui
+        if rexui.available() and not os.environ.get(rexui.IN_TAB):
+            rc = rexui.run_in_tab(argv[argv.index("run") + 1:], Path.cwd())
+            if rc is not None:
+                return rc
         return task.run(a.dir, s, a.base, a.mode)
     if a.cmd == "approve":
         # Human-in-the-loop: agents run commands without a terminal, so they cannot approve.

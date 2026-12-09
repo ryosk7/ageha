@@ -603,9 +603,11 @@ def _report(t: Task) -> int:
                                "human_reasons": t.human_reasons},
                        level={"error": "ERROR", "escalated": "WARNING", "needs_human": "WARNING"}.get(t.status.value),
                        **tracing.metadata(status=t.status.value, rounds=len(t.rounds), merge_commit=t.merge_commit))
-    print(json.dumps({"task": t.id, "status": t.status.value, "message": t.message, "rounds": len(t.rounds),
-                      "human_reasons": t.human_reasons, "merge_commit": t.merge_commit, "pr": t.pr_url,
-                      "worktree": t.worktree if Path(t.worktree).exists() else None,
-                      "stop_reason": t.stop_reason, "final_patch": t.final_patch,
-                      "state": str(t.dir / "task.json")}, indent=2, ensure_ascii=False))
+    text = json.dumps({"task": t.id, "status": t.status.value, "message": t.message, "rounds": len(t.rounds),
+                       "human_reasons": t.human_reasons, "merge_commit": t.merge_commit, "pr": t.pr_url,
+                       "worktree": t.worktree if Path(t.worktree).exists() else None,
+                       "stop_reason": t.stop_reason, "final_patch": t.final_patch,
+                       "state": str(t.dir / "task.json")}, indent=2, ensure_ascii=False)
+    print(text)
+    rexui.write_report(t.status.value, EXIT[t.status], text)
     return EXIT[t.status]

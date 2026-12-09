@@ -122,6 +122,19 @@ class RexTabTest(unittest.TestCase):
         self.assertEqual(splits[0][-3:], ["watch", "t", "--feed"])
         self.assertIn("/w", splits[1])
 
+    def test_in_its_own_tab_the_pipeline_lays_the_views_out_above_itself(self):
+        t = task(worktree="/w", status=Status.RUNNING)
+        with mock.patch.dict(os.environ, {"AGEHA_IN_TAB": "1"}), mock.patch.object(Task, "save"):
+            rexui.open_task(t)
+            rexui.finish(task(rex_window="window:w1", status=Status.MERGED))
+        calls = self.calls()
+        self.assertEqual(calls[0], ["block", "inspect", "block:me", "--json"])
+        self.assertEqual(calls[1][:4], ["split", "-b", "block:me", "--split=above"])
+        self.assertEqual(calls[1][-2:], ["watch", "t"])
+        self.assertEqual(calls[2][-3:], ["watch", "t", "--feed"])
+        self.assertNotIn(["window", "new"], [c[:2] for c in calls])
+        self.assertEqual(calls[-1][:2], ["window", "rename"])  # the waiting caller closes it, after the pipeline exits
+
     def test_the_tab_shows_the_outcome_and_closes_when_nothing_is_left_to_see(self):
         rexui.finish(task(rex_window="window:w1", status=Status.NEEDS_HUMAN))
         rexui.finish(task(rex_window="window:w2", status=Status.MERGED))
@@ -131,6 +144,87 @@ class RexTabTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"REX_BLOCK": ""}):
             rexui.open_task(task(worktree="/w"))
         self.assertFalse(self.log.exists())
+
+
+FAKE_REX = """#!/usr/bin/env python3
+import json, os, subprocess, sys
+args = sys.argv[1:]
+open(os.environ["FAKE_REX_LOG"], "a").write(json.dumps(args) + "\\n")
+if args[:2] == ["window", "new"] and "--" in args:
+    env = dict(os.environ)
+    for a in args[:args.index("--")]:
+        if a.startswith("--env="):
+            k, _, v = a[6:].partition("=")
+            if v:
+                env[k] = v
+    env["REX_BLOCK"] = "block:tab"
+    subprocess.run(args[args.index("--") + 1:], env=env)
+if "--json" in args:
+    print(json.dumps({"window_id": "window:tab", "block_ids": ["block:tab"], "windows": []}))
+"""
+
+
+class RunInTabTest(unittest.TestCase):
+    """The pipeline runs in its own tab; the caller waits and gets the same result it would get in-process."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        (base / "rex").write_text(FAKE_REX)
+        (base / "rex").chmod(0o755)
+        self.log = base / "rex.log"
+        self.pipeline = base / "agent-task"
+        self.env = mock.patch.dict(os.environ, {"REX_BLOCK": "block:me", "AGEHA_REX": "1", "FAKE_REX_LOG": str(self.log),
+                                                "AGENTKIT_STATE_DIR": str(base / "state"), "AGENTKIT_X": "kept",
+                                                "PATH": f"{base}:{os.environ['PATH']}"})
+        self.env.start()
+        self.patches = [mock.patch.object(rexui, "AGENT_TASK", str(self.pipeline)),
+                        mock.patch.object(rexui.store, "ROOT", base / "state")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def pipeline_reports(self, status, code):
+        self.pipeline.write_text(f"#!{sys.executable}\nimport os, sys\nsys.path.insert(0, {str(HERE.parent)!r})\n"
+                                 "from agentkit import rexui\n"
+                                 "assert os.environ['AGEHA_IN_TAB'] == '1' and os.environ['AGENTKIT_X'] == 'kept'\n"
+                                 f"rexui.write_report({status!r}, {code}, 'report of ' + ' '.join(sys.argv[1:]))\n")
+        self.pipeline.chmod(0o755)
+
+    def calls(self):
+        return [json.loads(ln) for ln in self.log.read_text().splitlines()]
+
+    def test_merged_run_returns_its_result_and_its_tab_closes(self):
+        self.pipeline_reports("merged", 0)
+        with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            rc = rexui.run_in_tab(["-C", "/r", "spec.md"], Path("/tmp"))
+        self.assertEqual(rc, 0)
+        self.assertIn("report of run -C /r spec.md", out.getvalue())
+        calls = self.calls()
+        new = calls[0]
+        self.assertEqual(new[:3], ["window", "new", "● 準備中"])
+        self.assertIn("--focus=false", new)
+        self.assertIn("--keep-open", new)
+        self.assertIn(["wait", "block:tab"], calls)
+        self.assertEqual(calls[-1], ["window", "close", "window:tab"])
+
+    def test_a_run_waiting_for_a_person_keeps_its_tab(self):
+        self.pipeline_reports("needs_human", 3)
+        with mock.patch("sys.stdout", new_callable=__import__("io").StringIO):
+            self.assertEqual(rexui.run_in_tab(["spec.md"], Path("/tmp")), 3)
+        self.assertNotIn("close", [c[1] for c in self.calls() if len(c) > 1])
+
+    def test_no_report_means_failure_and_the_tab_stays(self):
+        self.pipeline.write_text("#!/bin/sh\nexit 0\n")
+        self.pipeline.chmod(0o755)
+        with mock.patch("sys.stdout", new_callable=__import__("io").StringIO) as out:
+            self.assertEqual(rexui.run_in_tab(["spec.md"], Path("/tmp")), 1)
+        self.assertIn("without a result", out.getvalue())
 
 
 class WorkmuxTest(unittest.TestCase):

@@ -1,6 +1,9 @@
-"""A Rex tab per task, so the work is visible where the user already is.
+"""A Rex tab per task: the pipeline runs in it, so the work is visible, controllable and outlives its caller.
 
-When the pipeline runs inside Rex (REX_BLOCK is set), each task opens a tab in that session without taking focus:
+`ageha run` inside Rex (REX_BLOCK set) starts the pipeline itself in a new tab of that session without taking
+focus (`run_in_tab`) and waits for it with `rex wait`; the result comes back through a report file. So the run is
+a process the user can see and stop in Rex (closing the tab interrupts it; the work is saved), and it keeps going
+when whoever started it (an agent's session) ends. In the tab the pipeline lays itself out:
 
   ┌───────────────────────────────┬────────────────────┐
   │ ageha watch ID                │ ageha watch ID     │
@@ -9,7 +12,9 @@ When the pipeline runs inside Rex (REX_BLOCK is set), each task opens a tab in t
   │                               ├────────────────────┤
   │                               │ shell in the       │
   │                               │ task's worktree    │
-  └───────────────────────────────┴────────────────────┘
+  ├───────────────────────────────┴────────────────────┤
+  │ the pipeline itself (its log; Ctrl-C stops the task) │
+  └──────────────────────────────────────────────────────┘
 
 The tab's name carries the state (● running, ✓ merged, ⏸ waiting for a person, ✗ stopped). A merged or discarded
 task's tab closes; the others stay for reading. The `ageha` tab (the dashboard of every task) opens with the first
@@ -22,11 +27,18 @@ import json
 import os
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
+from . import store
 from .store import Status, Task
 
 AGEHA = str(Path(__file__).resolve().parent.parent / "bin" / "ageha")
+AGENT_TASK = str(Path(__file__).resolve().parent.parent / "bin" / "agent-task")
+IN_TAB = "AGEHA_IN_TAB"      # set in the tab's pipeline process
+REPORT = "AGEHA_REPORT"      # where that process writes its result for the waiting caller
+PASSED_ENV = ("AGENTKIT_", "AGEHA_", "AGENTTRACE_", "AGENT_TO_AGENT")  # settings the pipeline must see too
+_laid_out: list[str] = []    # panes this process added around itself (a resumed task in the same tab replaces them)
 DASHBOARD = "ageha"
 GLYPH = {Status.RUNNING: "●", Status.MERGED: "✓", Status.NEEDS_HUMAN: "⏸", Status.DISCARDED: "·"}
 TITLE_COLUMNS = 28
@@ -64,8 +76,68 @@ def ensure_dashboard() -> None:
         _rex("window", "new", DASHBOARD, "--focus=false", "--json", "--", AGEHA, "watch")
 
 
+def run_in_tab(argv: list[str], cwd: Path) -> int | None:
+    """Run `agent-task run ARGV` in a new tab and wait for it. None when Rex cannot start it (run in-process)."""
+    report = store.ROOT / "reports" / f"{uuid.uuid4().hex}.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    env = [f"--env={k}" for k in sorted(os.environ) if k.startswith(PASSED_ENV)]
+    w = _rex("window", "new", "● 準備中", "--focus=false", "--keep-open", "-c", str(cwd), *env,
+             f"--env={IN_TAB}=1", f"--env={REPORT}={report}", "--json", "--", AGENT_TASK, "run", *argv)
+    if not w or not w.get("block_ids"):
+        return None
+    ensure_dashboard()
+    print(f"[agent-task] running in the Rex tab {w.get('window_id')} (closing the tab stops the task)", flush=True)
+    subprocess.run(["rex", "wait", w["block_ids"][0]], capture_output=True)
+    if not report.is_file():
+        print("[agent-task] the run in Rex ended without a result; its tab is kept open for reading", flush=True)
+        return 1
+    result = json.loads(report.read_text())
+    report.unlink()
+    print(result["text"], flush=True)
+    if result.get("status") in (Status.MERGED.value, Status.DISCARDED.value):
+        _rex("window", "close", w["window_id"])
+    return int(result["exit"])
+
+
+def write_report(status: str, exit_code: int, text: str) -> None:
+    """In the tab: hand the result to the waiting caller (run_in_tab)."""
+    path = os.environ.get(REPORT)
+    if path:
+        Path(path).write_text(json.dumps({"status": status, "exit": exit_code, "text": text}, ensure_ascii=False))
+
+
+def _beside(progress: str, t: Task) -> list[str]:
+    """Live actions over a shell in the worktree, right of the progress pane. Returns the panes made."""
+    made = []
+    feed = _rex("split", "-b", progress, "--split=right", "--ratio", "38", "--focus=false", "--label", "activity",
+                "--json", "--", AGEHA, "watch", t.id, "--feed")
+    if feed and feed.get("block_ids"):
+        made.append(feed["block_ids"][0])
+        shell = _rex("split", "-b", made[0], "--split=below", "--ratio", "35", "--focus=false",
+                     "--label", "worktree", "-c", t.worktree, "--json")
+        if shell and shell.get("block_ids"):
+            made.append(shell["block_ids"][0])
+    return made
+
+
 def open_task(t: Task) -> None:
     if not available():
+        return
+    if os.environ.get(IN_TAB):  # the pipeline runs in this tab: lay the views out around it
+        me = os.environ["REX_BLOCK"]
+        info = _rex("block", "inspect", me, "--json") or {}
+        t.rex_window = (info.get("block") or {}).get("window_id")
+        t.save()
+        for b in _laid_out:
+            _rex("block", "close", b)
+        _laid_out.clear()
+        progress = _rex("split", "-b", me, "--split=above", "--ratio", "72", "--focus=false", "--label", "progress",
+                        "--json", "--", AGEHA, "watch", t.id)
+        if progress and progress.get("block_ids"):
+            _laid_out.append(progress["block_ids"][0])
+            _laid_out.extend(_beside(progress["block_ids"][0], t))
+        if t.rex_window:
+            _rex("window", "rename", t.rex_window, label(t))
         return
     ensure_dashboard()
     w = _rex("window", "new", label(t), "--focus=false", "-c", t.worktree, "--json", "--", AGEHA, "watch", t.id)
@@ -73,19 +145,15 @@ def open_task(t: Task) -> None:
         return
     t.rex_window = w.get("window_id")
     t.save()
-    main = w["block_ids"][0]
-    feed = _rex("split", "-b", main, "--split=right", "--ratio", "38", "--focus=false", "--label", "activity",
-                "--json", "--", AGEHA, "watch", t.id, "--feed")
-    if feed and feed.get("block_ids"):
-        _rex("split", "-b", feed["block_ids"][0], "--split=below", "--ratio", "35", "--focus=false",
-             "--label", "worktree", "-c", t.worktree, "--json")
+    _beside(w["block_ids"][0], t)
 
 
 def finish(t: Task) -> None:
-    """Show the outcome in the tab's name; close it when nothing is left to look at (merged or discarded)."""
+    """Show the outcome in the tab's name; close it when nothing is left to look at (merged or discarded). A tab
+    the pipeline itself runs in is closed by the waiting caller, after the pipeline has exited."""
     if not t.rex_window or not available():
         return
-    if t.status in (Status.MERGED, Status.DISCARDED):
+    if t.status in (Status.MERGED, Status.DISCARDED) and not os.environ.get(IN_TAB):
         _rex("window", "close", t.rex_window)
     else:
         _rex("window", "rename", t.rex_window, label(t))
