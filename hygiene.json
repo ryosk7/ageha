@@ -58,7 +58,13 @@
       "import",
       "trace",
       "hygiene",
-      "optimize"
+      "optimize",
+      "resume",
+      "setup",
+      "council",
+      "compete",
+      "eval",
+      "deps"
     ]
   },
   "retired": {

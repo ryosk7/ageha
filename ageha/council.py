@@ -86,7 +86,7 @@ def run(question: str | None, context: str, names: list[str], resume: str | None
             out = graph.invoke(None, config)
             cid = resume
         else:
-            cid = store.new_id(question[:40])
+            cid = store.new_id(question[:40], reserve=False) + f"-{os.getpid()}"
             config = {"configurable": {"thread_id": cid}}
             out = graph.invoke({"id": cid, "question": question, "context": context, "members": names,
                                 "answers": {}}, config)

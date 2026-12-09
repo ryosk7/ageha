@@ -80,15 +80,22 @@ class Task:
             f.write(json.dumps({**asdict(self), "status": status.value}, ensure_ascii=False, default=str) + "\n")
 
 
-def new_id(title: str) -> str:
-    """Unique even for two runs of the same spec within one second (a suffix is added)."""
+def new_id(title: str, reserve: bool = True) -> str:
+    """Unique even for runs of the same spec started in the same second, in parallel (ageha compete): the id's
+    task directory is created here with mkdir, which only one process can win. reserve=False only formats."""
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:32] or "task"
     base = f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
+    if not reserve:
+        return base
+    (ROOT / "tasks").mkdir(parents=True, exist_ok=True)
     candidate, n = base, 1
-    while (ROOT / "tasks" / candidate).exists():
-        n += 1
-        candidate = f"{base}-{n}"
-    return candidate
+    while True:
+        try:
+            (ROOT / "tasks" / candidate).mkdir()
+            return candidate
+        except FileExistsError:
+            n += 1
+            candidate = f"{base}-{n}"
 
 
 def pid_alive(pid: int | None) -> bool:

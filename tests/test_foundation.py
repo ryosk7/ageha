@@ -10,6 +10,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -143,7 +144,7 @@ class EventsTest(InProcessState):
 
     def test_new_id_is_unique_within_a_second(self):
         a = self.store.new_id("Same title")
-        (self.store.ROOT / "tasks" / a).mkdir(parents=True)
+        self.assertTrue((self.store.ROOT / "tasks" / a).is_dir())  # reserved
         b = self.store.new_id("Same title")
         self.assertNotEqual(a, b)
         self.assertTrue(b.startswith(a))
@@ -321,3 +322,13 @@ class CompeteTest(RepoFixture):
         r = json.loads(p.stdout[p.stdout.index("{\n"):])
         self.assertEqual((r["status"], r["stop_reason"]), ("needs_human", "held"))
         self.assertEqual(self.git("rev-list", "--count", "main"), "1")
+
+
+class NewIdTest(unittest.TestCase):
+    def test_parallel_allocations_are_unique(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from agentkit import store
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(store, "ROOT", Path(tmp)):
+            with ThreadPoolExecutor(8) as pool:
+                ids = list(pool.map(lambda _: store.new_id("same title"), range(16)))
+        self.assertEqual(len(set(ids)), 16)
