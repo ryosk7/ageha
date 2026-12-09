@@ -74,6 +74,17 @@ class PolicyTest(unittest.TestCase):
             with self.subTest(new):
                 self.assertTrue(any("tests weakened" in r for r in reasons([Change("M", "test_calc.py")], d)))
 
+    def test_adding_a_name_before_an_imported_one_is_fine(self):
+        # regression: PR #4 (2026-12-09) widened `import redirect_stdout` to `redirect_stderr, redirect_stdout`
+        d = ("diff --git a/test_calc.py b/test_calc.py\n--- a/test_calc.py\n+++ b/test_calc.py\n"
+             "@@ -1 +1 @@\n-from contextlib import redirect_stdout\n+from contextlib import redirect_stderr, redirect_stdout\n")
+        self.assertEqual(reasons([Change("M", "test_calc.py")], d), [])
+
+    def test_dropping_an_imported_name_is_not_fine(self):
+        d = ("diff --git a/test_calc.py b/test_calc.py\n--- a/test_calc.py\n+++ b/test_calc.py\n"
+             "@@ -1 +1 @@\n-from calc import add, div\n+from calc import add\n")
+        self.assertTrue(any("import replaced" in r for r in reasons([Change("M", "test_calc.py")], d)))
+
     def test_replacing_an_import_is_not_fine(self):
         d = ("diff --git a/test_calc.py b/test_calc.py\n--- a/test_calc.py\n+++ b/test_calc.py\n"
              "@@ -1 +1 @@\n-from calc import add\n+from fake import add\n")

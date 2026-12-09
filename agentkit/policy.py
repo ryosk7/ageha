@@ -111,6 +111,23 @@ def _test_file_lines(diff_text: str) -> dict[str, tuple[list[str], list[str]]]:
     return out
 
 
+def _imports(line: str) -> tuple[str, set[str]]:
+    """`from m import a, b as c` -> ("m", {"a", "b as c"}); `import a, b` -> ("", {"a", "b"})."""
+    line = line.split("#", 1)[0].strip().rstrip("\\").replace("(", "").replace(")", "")
+    if line.startswith("from "):
+        module, _, names = line[5:].partition(" import ")
+        return module.strip(), {n.strip() for n in names.split(",") if n.strip()}
+    return "", {n.strip() for n in line[len("import "):].split(",") if n.strip()}
+
+
+def _widens(new: str, old: str) -> bool:
+    """`new` imports from the same module everything `old` did (names may be added in any order)."""
+    if not IMPORT_LINE.match(new):
+        return False
+    (m_new, n_new), (m_old, n_old) = _imports(new), _imports(old)
+    return m_new == m_old and n_old <= n_new
+
+
 def weakened_tests(diff_text: str) -> dict[str, list[str]]:
     """How each pre-existing test file got weaker, per file. Judged by what the tests still check, not by
     whether lines changed: updating an expected value is normal when the spec changes the behaviour, so a
@@ -125,7 +142,7 @@ def weakened_tests(diff_text: str) -> dict[str, list[str]]:
                 why.append(f"{lost} {name}(s) removed")
         why += [f"trivially true: {a.strip()[:80]}" for a in added if TRIVIAL.search(a)]
         why += [f"import replaced: {r.strip()[:80]}" for r in removed
-                if IMPORT_LINE.match(r) and not any(a.startswith(r.rstrip()) for a in added)]
+                if IMPORT_LINE.match(r) and not any(_widens(a, r) for a in added)]
         if why:
             out[path] = why
     return out
