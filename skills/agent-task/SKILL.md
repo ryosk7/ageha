@@ -1,11 +1,11 @@
 ---
 name: agent-task
-description: How the orchestrator (claude) delegates code changes in a git repository to Qwen through the ageha pipeline (`ageha run`, formerly agent-task) - writing the spec (front matter title/allowed_paths, Goal, Input domain, Out of scope), running it, reading typed stops, and handling each exit code (merged, contract_rejected, escalated, needs_human, error). Use whenever code inside a git repository must change.
+description: How the orchestrator (claude) delegates code changes in a git repository to the implementer model through the ageha pipeline (`ageha run`, formerly agent-task) - writing the spec (front matter title/allowed_paths, Goal, Input domain, Out of scope), running it, reading typed stops, and handling each exit code (merged, contract_rejected, escalated, needs_human, error). Use whenever code inside a git repository must change.
 ---
 
 # ageha による委任
 
-実装は Qwen（claude-qwen）、レビューは前提を共有しない別の claude（リスクが高い変更では Codex と agy も）、
+実装とレビューの担当は、モデルの特徴から `agentkit/fit.py` が決める（実装は安くてツールを扱えるモデル、レビューは前提を共有しない別系統の強いモデル、リスクが高い変更ではさらに別系統のモデルも）、
 merge の判定はスクリプトが行う（`~/.config/agents/agentkit/`、設計は `docs/ARCHITECTURE.md`）。
 git リポジトリ内のドキュメント以外のファイルは、Edit / Write で直接編集できない（hook `delegate_gate.py`）。シェルで回避しない。
 `agent-task` は `ageha` の旧名で、同じように動く。
@@ -24,7 +24,7 @@ git リポジトリ内のドキュメント以外のファイルは、Edit / Wri
      - tests/test_foo.py
    ---
    ```
-   本文には次を書く。Qwen は会話の文脈を持たないので、仕様書と brief だけで作業できるよう自己完結させる。
+   本文には次を書く。実装担当は会話の文脈を持たないので、仕様書と brief だけで作業できるよう自己完結させる。
    - **Goal**：目的と、なぜ必要か
    - 変更箇所（パス、関数名）と期待される動作
    - **Input domain**：現実に来る入力の範囲。**Out of scope**：扱わない入力（巨大な値、特殊な型など）。
@@ -52,12 +52,12 @@ git リポジトリ内のドキュメント以外のファイルは、Edit / Wri
    自分で実行しようとせず、回避もしない。ユーザーには、自分の端末（Rex のペインなど）で `ageha approve` を実行すると、
    日本語の要約が出て y / N / q で答えられることを伝える。
 6. **報告**：skill `engineering-workflow` の「11. 実装結果の報告形式」で報告する。合わせて次を含める。
-   - 誰が何をしたか（Qwen が実装、独立したレビュアーの判定、決定的チェックの結果）
+   - 誰が何をしたか（どのモデルが実装したか、独立したレビュアーの判定、決定的チェックの結果）
    - merge されたかどうか、止まったならその種類
    - レビューで出た指摘
 7. **その他の道具**：同じ小さな仕様を 2 回並行で実装して良い方を残すなら `ageha compete spec.md`（選ぶのは記録された
    根拠で、LLM ではない）。設計の判断で意見が欲しいときは `ageha council "質問" --context ファイル`（会社の違うエージェントが
-   独立に答え、根拠で集約する。クラウドに送るので秘密を含めない）。
+   独立に答え、根拠で集約する。egress のあるモデルには秘密を含めない。手元から出さないなら `--private`）。
 8. **再発防止**：`ageha stats` で繰り返し出るレビュー指摘を、`ageha optimize run` で週次の指標を確認する。
    3回以上出た種類は、lint ルール、型、テストにできないかユーザーに提案する。採用するかはユーザーが決める。
    直した失敗は `evals/cases` に事例として加える（`ageha eval` が `make verify` で毎回再生する）。
