@@ -1,0 +1,226 @@
+"""Live views of the pipeline, drawn with rich: the dashboard (`ageha watch`), one task (`ageha watch ID`) and the
+agents' live actions in a task (`ageha watch ID --feed`). Rex shows them in a tab per task (agentkit/rexui.py).
+
+Everything shown comes from ageha/board.py; this module only lays it out. Without a terminal (or with --once)
+it prints one frame and exits.
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from rich import box
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.spinner import Spinner
+from rich.table import Table
+from rich.text import Text
+
+from agentkit import events, registry, store
+from agentkit.store import Task
+
+from . import board
+from .board import ACTIVE, DONE, FAILED, PENDING, WARN
+
+ICON = {DONE: ("✓", "green"), ACTIVE: ("●", "cyan"), FAILED: ("✗", "red"), WARN: ("!", "yellow"),
+        PENDING: ("○", "grey50")}
+STATUS = {"running": ("実行中", "cyan"), "merged": ("merge", "green"), "needs_human": ("判断待ち", "yellow"),
+          "contract_rejected": ("仕様差し戻し", "magenta"), "escalated": ("打ち切り", "red"), "error": ("エラー", "red"),
+          "discarded": ("破棄", "grey50")}
+
+
+def dur(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s >= 3600:
+        return f"{s // 3600}h{s % 3600 // 60:02d}m"
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def clock(ts: float) -> str:
+    return time.strftime("%H:%M", time.localtime(ts))
+
+
+def _steps(t: Task) -> tuple[list[board.Step], list[board.Step]]:
+    done = board.timeline(t, events.for_task(t.id))
+    return done, board.upcoming(t, done)
+
+
+def stepper(steps: list[board.Step], ahead: list[board.Step]) -> Text:
+    out = Text()
+    for i, s in enumerate(steps + ahead):
+        if i:
+            out.append(" › ", style="grey50")
+        icon, color = ICON[s.state]
+        out.append(f"{icon} {s.name}", style=f"bold {color}" if s.state == ACTIVE else color)
+    return out
+
+
+def activity(t: Task, since: float | None = None) -> list[board.Action]:
+    """Live actions of every Claude Code model working in the task's worktree, oldest first."""
+    if not t.worktree:
+        return []
+    seen, out = set(), []
+    for m in registry.load().values():
+        cfg = m.config_dir()
+        if not cfg or cfg in seen:
+            continue
+        seen.add(cfg)
+        proj = board.project_dir(cfg, t.worktree)
+        for f in sorted(proj.glob("*.jsonl")) if proj.is_dir() else []:
+            if f.stat().st_mtime >= (since or t.created):
+                out += board.transcript_actions(f, m.name, t.worktree)
+    return sorted(out, key=lambda a: a.ts)
+
+
+# ---------------------------------------------------------------- dashboard
+
+def _running_card(t: Task, now: float) -> Panel:
+    steps, ahead = _steps(t)
+    cur = steps[-1] if steps else None
+    head = Text()
+    head.append(f"{t.id}", style="grey50")
+    head.append(f"   開始 {clock(t.created)}・{dur(now - t.created)}")
+    if t.team:
+        head.append(f"   実装 {t.team.get('implementer', '?')}・レビュー {t.team.get('reviewer', '?')}", style="grey62")
+    rows: list = [head, stepper(steps, ahead)]
+    if cur and cur.state == ACTIVE:
+        line = Text()
+        line.append(f"{cur.name}", style="bold cyan")
+        if cur.who:
+            line.append(f"（{', '.join(cur.who)}）")
+        line.append(f"  {dur(now - cur.start)}", style="grey62")
+        acts = activity(t, since=cur.start)
+        if acts:
+            line.append(f"   {acts[-1].who}: {acts[-1].text[:70]}", style="grey70")
+        rows.append(Group(Spinner("dots", text=line, style="cyan")))
+    return Panel(Group(*rows), title=Text(t.title, style="bold"), title_align="left", border_style="cyan",
+                 box=box.ROUNDED)
+
+
+def dashboard(tasks: list[Task], now: float | None = None) -> Group:
+    now = now or time.time()
+    running = [t for t in tasks if t.status.value == "running" and store.pid_alive(t.pid)]
+    waiting = [t for t in tasks if t.status.value == "needs_human"]
+    today = [t for t in tasks if t.status.value == "merged" and time.localtime(t.updated)[:3] == time.localtime(now)[:3]]
+    head = Text()
+    head.append(" ageha ", style="bold black on cyan")
+    head.append(f"  {time.strftime('%H:%M:%S', time.localtime(now))}   ")
+    head.append(f"実行中 {len(running)}", style="cyan")
+    head.append("   ")
+    head.append(f"判断待ち {len(waiting)}", style="yellow" if waiting else "grey50")
+    head.append("   ")
+    head.append(f"今日の merge {len(today)}", style="green")
+    parts: list = [head, Text()]
+    parts += [_running_card(t, now) for t in running] or [Text("  実行中のタスクはありません。", style="grey50")]
+    if waiting:
+        tbl = Table(box=box.SIMPLE_HEAD, title="判断待ち（`ageha recheck` で今の方針に照らし直す、人が決めるなら `ageha approve`）",
+                    title_justify="left", title_style="yellow", expand=True)
+        tbl.add_column("タスク")
+        tbl.add_column("理由", style="grey70")
+        tbl.add_column("PR", style="grey62")
+        for t in waiting:
+            tbl.add_row(t.title, "; ".join(t.human_reasons)[:90], t.pr_url or "")
+        parts.append(tbl)
+    recent = sorted((t for t in tasks if t.status.value not in ("running", "needs_human")),
+                    key=lambda t: t.updated)[-8:]
+    if recent:
+        tbl = Table(box=box.SIMPLE_HEAD, title="最近の結果", title_justify="left", title_style="bold", expand=True)
+        tbl.add_column("", width=12)
+        tbl.add_column("タスク", no_wrap=True, overflow="ellipsis", ratio=1)
+        tbl.add_column("R", justify="right", width=2)
+        tbl.add_column("所要", justify="right", width=7)
+        tbl.add_column("終了", width=5)
+        for t in reversed(recent):
+            label, color = STATUS.get(t.status.value, (t.status.value, "white"))
+            if t.stop_reason and t.status.value in ("escalated", "error"):
+                label = board.STOP_JA.get(t.stop_reason, label)
+            tbl.add_row(Text(label, style=color), Text(t.title, style="grey50" if t.status.value == "discarded" else ""),
+                        str(len(t.rounds)), dur(t.updated - t.created),
+                        clock(t.updated))
+        parts.append(tbl)
+    return Group(*parts)
+
+
+# ---------------------------------------------------------------- one task
+
+def task_view(t: Task, now: float | None = None) -> Group:
+    now = now or time.time()
+    steps, ahead = _steps(t)
+    label, color = STATUS.get(t.status.value, (t.status.value, "white"))
+    head = Text()
+    head.append(f" {label} ", style=f"bold black on {color}")
+    head.append(f"  {t.title}", style="bold")
+    meta = Text(f"{t.id}   {t.base}@{t.base_sha[:8]}   {t.mode}", style="grey50")
+    if t.pr_url:
+        meta.append(f"   {t.pr_url}", style="underline grey62")
+    tbl = Table(box=box.SIMPLE, show_header=False, expand=True, padding=(0, 1))
+    tbl.add_column(width=1)
+    tbl.add_column(width=12, no_wrap=True)
+    tbl.add_column(style="grey62", width=28, no_wrap=True, overflow="ellipsis")
+    tbl.add_column(ratio=1)
+    tbl.add_column(justify="right", width=7)
+    for s in steps + ahead:
+        icon, c = ICON[s.state]
+        took = "" if s.state == PENDING else dur((s.end or now) - s.start)
+        mark: object = Spinner("dots", style="cyan") if s.state == ACTIVE else Text(icon, style=c)
+        tbl.add_row(mark, Text(s.name, style=f"bold {c}" if s.state == ACTIVE else c), ", ".join(s.who),
+                    Text(s.detail, style="grey70"), took)
+    parts: list = [head, meta, tbl]
+    findings = board.open_findings(t)
+    if findings:
+        ft = Table(box=box.ROUNDED, title="未解決の重大な指摘", title_justify="left", title_style="yellow",
+                   show_header=False, expand=True, border_style="yellow")
+        ft.add_column(style="grey62", width=12)
+        ft.add_column()
+        for f in findings:
+            ft.add_row(f.get("reviewer", ""), f.get("summary", ""))
+        parts.append(ft)
+    if t.message and t.status.value != "running":
+        parts.append(Panel(Text(t.message, style="grey85"), title="結果", title_align="left", border_style=color))
+    return Group(*parts)
+
+
+def feed_view(t: Task, now: float | None = None, rows: int = 40) -> Group:
+    now = now or time.time()
+    acts = activity(t)[-rows:]
+    head = Text()
+    head.append(" 動き ", style="bold black on cyan")
+    head.append(f"  {t.title[:40]}", style="bold")
+    if not acts:
+        return Group(head, Text("  まだ動きはありません。", style="grey50"))
+    tbl = Table(box=None, show_header=False, expand=True, padding=(0, 1))
+    tbl.add_column(style="grey50", width=5, no_wrap=True)
+    tbl.add_column(style="cyan", width=12, no_wrap=True)
+    tbl.add_column(no_wrap=True, overflow="ellipsis")
+    for a in acts:
+        tbl.add_row(clock(a.ts) if a.ts else "", a.who, a.text)
+    return Group(head, tbl)
+
+
+# ---------------------------------------------------------------- loop
+
+def _tasks() -> list[Task]:
+    return sorted(store.all_tasks(), key=lambda t: t.created)
+
+
+def frame(task_id: str | None, feed: bool) -> Group:
+    if not task_id:
+        return dashboard(_tasks())
+    t = store.load(task_id)
+    return feed_view(t) if feed else task_view(t)
+
+
+def watch(task_id: str | None = None, feed: bool = False, once: bool = False) -> int:
+    console = Console()
+    if once or not console.is_terminal:
+        console.print(frame(task_id, feed))
+        return 0
+    try:
+        with Live(frame(task_id, feed), console=console, screen=True, refresh_per_second=4) as live:
+            while True:
+                time.sleep(1)
+                live.update(frame(task_id, feed))
+    except KeyboardInterrupt:
+        return 0

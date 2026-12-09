@@ -223,28 +223,19 @@ class StatusHistoryWatchTest(AgehaFixture):
         self.waiting_task()
         rc, out = self.ageha("watch", "--once")
         self.assertIn("実行中のタスクはありません", out)
-        self.assertIn("承認待ち", out)
+        self.assertIn("判断待ち", out)
 
-    def test_phase_of_a_running_task(self):
-        from ageha import views
-        from agentkit.store import Task
-        t = Task(id="x", repo="/r", base="main", base_sha="s", mode="local", title="t")
-        self.assertIn("仕様のレビュー中", views.phase(t))
-        t.contract = {"agree": True}
-        self.assertIn("ラウンド1: 実装担当（impl）が実装中", views.phase(t))
-        t.rounds = [{"round": 1, "implementer_report": "r"}]
-        self.assertIn("ラウンド1: 検証とレビュー中", views.phase(t))
-        t.rounds[0]["outcome"] = "request_changes"
-        self.assertIn("ラウンド2: 実装担当（impl）が実装中", views.phase(t))
+    def test_watch_one_task_shows_each_step_and_the_outcome(self):
+        tid = self.waiting_task()
+        rc, out = self.ageha("watch", tid, "--once")
+        self.assertEqual(rc, 0)
+        for word in ("仕様レビュー", "実装 1", "検証 1", "レビュー 1", "merge", "判断待ち", "人の判断が必要"):
+            self.assertIn(word, out)
 
-    def test_window_of_block(self):
-        from ageha.cli import window_of_block
-        doc = json.dumps({"windows": [
-            {"window_id": "window:a", "layers": [{"blocks": [{"block_id": "block:1"}]}]},
-            {"window_id": "window:b", "layers": [{"blocks": [{"block_id": "block:2"}, {"block_id": "block:3"}]}]}]})
-        self.assertEqual(window_of_block(doc, "block:3"), "window:b")
-        self.assertIsNone(window_of_block(doc, "block:9"))
-        self.assertIsNone(window_of_block("not json", "block:1"))
+    def test_feed_without_transcripts(self):
+        tid = self.waiting_task()
+        rc, out = self.ageha("watch", tid, "--feed", "--once")
+        self.assertIn("まだ動きはありません", out)
 
     def test_import_and_unknown_command(self):
         rc, out = self.ageha("import")

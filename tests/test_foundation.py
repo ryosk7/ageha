@@ -159,8 +159,12 @@ class PipelineFoundationTest(RepoFixture):
         self.script("implement-1.sh", "echo '# x' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual(rc, 0, r)
-        self.assertEqual(self.events(r["task"]), ["task_started", "contract_reviewed", "implemented", "verified",
-                                                  "reviewed", "decided", "merged"])
+        self.assertEqual([e for e in self.events(r["task"]) if e != "step"],
+                         ["task_started", "contract_reviewed", "implemented", "verified", "reviewed", "decided", "merged"])
+        con = sqlite3.connect(self.state / "events.db")
+        kinds = [json.loads(p)["kind"] for (p,) in con.execute(
+            "SELECT payload FROM events WHERE task_id = ? AND type = 'step' ORDER BY seq", (r["task"],))]
+        self.assertEqual(kinds, ["contract", "implement", "verify", "review", "merge"])
 
     def test_accepted_spec_is_not_reviewed_again(self):
         rc1, r1 = self.run_task()  # implement does nothing: no_changes, but the contract was accepted

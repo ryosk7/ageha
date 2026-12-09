@@ -53,6 +53,7 @@ class RepoFixture(unittest.TestCase):
                     "AGEHA_MODELS_OVERLAY": str(base / "models.local.json"),  # does not exist
                     "AGENTKIT_CONFIG": str(base / "agentkit.json"),  # does not exist: tests never read the real config
                     "AGENTTRACE_ENV_FILE": "/dev/null",  # never send test runs to the real Langfuse
+                    "AGEHA_REX": "0",  # never open tabs in the user's Rex session
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         self.git("init", "-q", "-b", "main")

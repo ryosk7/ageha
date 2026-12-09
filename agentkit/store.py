@@ -48,6 +48,8 @@ class Task:
     status: Status = Status.RUNNING
     branch: str = ""
     worktree: str = ""
+    workmux: str | None = None              # workmux handle when the worktree came from workmux (agentkit/worktrees.py)
+    rex_window: str | None = None           # the task's Rex tab (ageha/rexui.py)
     implementer: str | None = None          # the model that implemented (models.json)
     team: dict = field(default_factory=dict)  # role -> model chosen for this task (agentkit/fit.py)
     implementer_session: str | None = None

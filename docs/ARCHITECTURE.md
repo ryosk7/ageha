@@ -64,7 +64,9 @@
 | merge の方針 | `agentkit/policy.py`, `.agent-policy.json` | 判定の仕組みへの自己改変 |
 | 他社のレビュアー | `agentkit/reviewers.py` | 同じモデルの系統的な見落とし |
 | `ageha` コマンド | `ageha/` | 操作が多くて分かりにくい |
-| 進捗の表示 | `ageha watch` | 何が起きているか見えない |
+| 進捗の表示 | `ageha watch`、`ageha/board.py`（出来事から段階を組む純粋な関数）、`ageha/tui.py`（rich） | 何が起きているか見えない |
+| Rex のタスクごとのタブ | `agentkit/rexui.py` | 進みを見に行く手間、終わったタブが残る |
+| 作業ツリーの置き場所 | `agentkit/worktrees.py`（bare リポジトリでは workmux） | 作業ツリーが見えない場所に散る |
 | トレースの週次レポート | `agentoptimize/` | 無駄が見えない |
 | 観測 | Langfuse（`agenttrace/`） | 判断には使わない、観測だけ |
 | 隠した受け入れ検査 | 仕様の `acceptance`（`agentkit/verify.py`） | 見える評価に合わせた過剰適合 |
@@ -134,6 +136,7 @@
 | 済（v5） | モデルを特徴で扱う（`models.json`、`fit`、接続のアダプター）、`ageha models observe`（見直し案は月次の hygiene レポートに載る）、pass^k の定期計測の仕組み（`ageha eval --real` の既定の probe と履歴、上書きファイルの `pass_k` で有効にするタイマー） |
 | 済（2026-12-09） | bare リポジトリへの移行（`~/dev/ageha/.bare`、worktree は `main` と `foundation`、`~/.config/agents` は `main` への symlink） |
 | 済（2026-12-09） | pass^k の定期計測（毎週日曜 03:00、k=3） |
+| 済（2026-12-09） | 見せ方と作業場所：rich の画面（`ageha watch` は全体、`ageha watch ID` はタスクの段階ごとの進み、`--feed` はエージェントの操作）、Rex のタスクごとのタブ（進み・操作・作業ツリーのシェル、結果をタブ名に出し、merge したら閉じる）、bare リポジトリでは workmux が作業ツリーを作る（`~/dev/<repo>/<タスク>`、`workmux list` に出る） |
 | 次 | 定期計測と `ageha models observe` の結果を見て、models.json の値を実測で直していく |
 
 ### bare リポジトリへの移行の手順

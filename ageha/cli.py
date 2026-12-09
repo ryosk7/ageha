@@ -3,7 +3,8 @@
   ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|github] [--tab]
                                delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
-  ageha watch [--once]         live progress (open it in its own Rex tab)
+  ageha watch [ID [--feed]] [--once]  live dashboard, one task, or its agents' live actions (Rex opens
+                               a tab per task by itself)
   ageha approve [ID]           review and approve waiting tasks: a Japanese summary, then y / N / q
   ageha recheck [ID]           put tasks waiting for a human through the current gate again (no approval implied)
   ageha discard ID             drop a task (its work is kept as a patch)
@@ -27,10 +28,7 @@ import contextlib
 import io
 import json
 import os
-import shutil
-import subprocess
 import sys
-import time
 from pathlib import Path
 
 from agentkit import cli as agentkit_cli
@@ -38,7 +36,6 @@ from agentkit import events, store, task
 
 from . import views
 
-WATCH_TAB = "ageha 進捗"
 
 
 def _tasks() -> list:
@@ -68,18 +65,6 @@ def cmd_status(task_id: str | None) -> int:
         print(f"\n承認待ちが {len(waiting)} 件あります。`ageha approve` で確認できます。")
     return 0
 
-
-def cmd_watch(once: bool) -> int:
-    if once:
-        print(views.progress(_tasks()))
-        return 0
-    try:
-        while True:
-            sys.stdout.write("\033[H\033[2J" + views.progress(_tasks()) + "\n")
-            sys.stdout.flush()
-            time.sleep(5)
-    except KeyboardInterrupt:
-        return 0
 
 
 def cmd_approve(task_id: str | None, ask=input) -> int:
@@ -135,36 +120,6 @@ def cmd_discard(task_id: str) -> int:
     else:
         print(f"破棄しました: {t.id}（保存する変更はありませんでした）")
     return 0
-
-
-def open_watch_tab() -> None:
-    """Show progress in its own Rex tab (once): only inside Rex, and only if the tab is not open yet."""
-    rex = shutil.which("rex")
-    if not rex or not os.environ.get("REX_BLOCK"):
-        return
-    windows = subprocess.run([rex, "window", "ls"], capture_output=True, text=True).stdout
-    if WATCH_TAB in windows:
-        return
-    ageha = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "ageha")
-    p = subprocess.run([rex, "run", "--focus=false", "--", ageha, "watch"], capture_output=True, text=True)
-    block = p.stdout.strip().splitlines()[-1] if p.returncode == 0 and p.stdout.strip() else ""
-    window = window_of_block(subprocess.run([rex, "window", "ls", "--json"], capture_output=True, text=True).stdout,
-                             block)
-    if window:
-        subprocess.run([rex, "window", "rename", window, WATCH_TAB], capture_output=True)
-
-
-def window_of_block(windows_json: str, block: str) -> str | None:
-    """The id of the Rex window that holds `block` (from `rex window ls --json`)."""
-    try:
-        windows = json.loads(windows_json).get("windows", [])
-    except (ValueError, AttributeError):
-        return None
-    for w in windows:
-        for layer in w.get("layers", []):
-            if any(b.get("block_id") == block for b in layer.get("blocks", [])):
-                return w.get("window_id")
-    return None
 
 
 def cmd_models(argv: list[str]) -> int:
@@ -223,7 +178,9 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "run":
         if "--tab" in rest:
             rest.remove("--tab")
-            open_watch_tab()
+            from agentkit import rexui
+            if rexui.available():
+                rexui.ensure_dashboard()
         return agentkit_cli.main(["run", *rest])
     if cmd == "discard":
         ap = argparse.ArgumentParser(prog="ageha discard")
@@ -234,7 +191,9 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "status":
         return cmd_status(rest[0] if rest else None)
     if cmd == "watch":
-        return cmd_watch("--once" in rest)
+        from . import tui
+        ids = [a for a in rest if not a.startswith("-")]
+        return tui.watch(ids[0] if ids else None, feed="--feed" in rest, once="--once" in rest)
     if cmd == "approve":
         return cmd_approve(rest[0] if rest else None)
     if cmd == "recheck":

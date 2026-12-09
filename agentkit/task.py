@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, decide, events, fit, gitutil, pins, policy, registry, reviewers, store, tracing, verify
+from . import agents, decide, events, fit, gitutil, pins, policy, registry, reviewers, rexui, store, tracing, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -36,6 +36,12 @@ class RebaseConflict(GateFailure):
 
 def _say(msg: str) -> None:
     print(f"[agent-task] {msg}", flush=True)
+
+
+def _step(t: Task, kind: str, msg: str, **detail) -> None:
+    """A pipeline step starts (contract, implement, verify, review, merge, ci): recorded for the live views."""
+    events.append(t.id, "step", kind=kind, **detail)
+    _say(msg)
 
 
 def _gh(*args: str, cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
@@ -81,11 +87,7 @@ def _base_policy_text(repo: Path, sha: str) -> str | None:
 
 
 def _cleanup(t: Task, delete_branch: bool) -> None:
-    repo = Path(t.repo)
-    if t.worktree and Path(t.worktree).exists():
-        gitutil.git(repo, "worktree", "remove", "--force", t.worktree)
-    if delete_branch and t.branch:
-        gitutil.git(repo, "branch", "-D", t.branch, check=False)
+    worktrees.remove(Path(t.repo), t.worktree, t.workmux, t.branch, delete_branch)
 
 
 # ---------------------------------------------------------------- loop
@@ -166,7 +168,7 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     else:
         base_sha = gitutil.rev(repo, base)
     t = Task(id=store.new_id(spec.title), repo=str(repo), base=base, base_sha=base_sha, mode=mode, title=spec.title)
-    t.branch, t.worktree = f"agent/{t.id}", str(store.ROOT / "worktrees" / t.id)
+    t.branch, t.worktree = f"agent/{t.id}", str(store.ROOT / "worktrees" / t.id)  # replaced once created
     t.pid = os.getpid()
     t.dir.mkdir(parents=True, exist_ok=True)
     (t.dir / "spec.md").write_text(spec.raw)
@@ -197,8 +199,11 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
 
 
 def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_from: Task | None = None) -> int:
-    gitutil.git(repo, "worktree", "add", "-q", "-b", t.branch, t.worktree, start)
+    made = worktrees.create(repo, t.branch, t.id, start, store.ROOT / "worktrees" / t.id)
+    t.worktree, t.workmux = made.path, made.handle
+    t.save()
     wt = Path(t.worktree)
+    rexui.open_task(t)
     brief = _brief(repo, t.base_sha)
     models = registry.load()
     cast = fit.team(models)
@@ -217,7 +222,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         t.contract = {"agree": True, "issues": [], "advice": [], "pinned_by": pinned_by}
         events.append(t.id, "contract_pinned", pinned_by=pinned_by)
     else:
-        _say(f"contract review (independent {cast.contract.name})...")
+        _step(t, "contract", f"contract review (independent {cast.contract.name})...", who=[cast.contract.name])
         with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer=cast.contract.name)):
             t.contract = agents.review_contract(cast.contract, wt, spec.visible, t.dir / "logs" / "contract.txt",
                                                 scratch, brief)
@@ -251,7 +256,8 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     for n in range(1, MAX_ROUNDS + 1):
         rnd: dict = {"round": n}
         t.rounds.append(rnd)
-        _say(f"round {n}/{MAX_ROUNDS}: implementing ({cast.implementer.name})...")
+        _step(t, "implement", f"round {n}/{MAX_ROUNDS}: implementing ({cast.implementer.name})...", round=n,
+              who=[cast.implementer.name])
         with tracing.phase(f"round {n}: implement", "agent", input=prompt,
                            **tracing.metadata(agent=cast.implementer.name, round=n)):
             try:
@@ -275,6 +281,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
             prompt = "You made no changes to the repository. Implement the spec now."
             continue
 
+        _step(t, "verify", f"round {n}: verifying", round=n)
         with tracing.phase(f"round {n}: verify", "tool", **tracing.metadata(round=n)):
             v = verify.run(wt)
             tracing.annotate(output=v.summary, **tracing.metadata(ok=v.ok, command=v.label),
@@ -357,8 +364,9 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
         follow_up = agents.follow_up_section(n, decide.open_blocking(reviewed[-1]),
                                              reviewed[-1].get("head") or t.base_sha)
     names = [m.name for m in extra]
-    _say(f"round {n}: {'follow-up' if follow_up else 'adversarial'} review "
-         f"(independent {cast.reviewer.name}{''.join(', ' + e for e in names if run_extra)})...")
+    _step(t, "review", f"round {n}: {'follow-up' if follow_up else 'adversarial'} review "
+          f"(independent {cast.reviewer.name}{''.join(', ' + e for e in names if run_extra)})...", round=n,
+          who=[cast.reviewer.name] + (names if run_extra else []))
     review_prompt = agents.code_review_prompt(spec.visible, t.base_sha, v.label, scratch, brief, follow_up)
     with tracing.phase(f"round {n}: review ({cast.reviewer.name})", "evaluator",
                        **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
@@ -406,6 +414,7 @@ def _prepare(t: Task, spec: Spec, onto: str) -> list[str]:
 
 def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
     repo = Path(t.repo)
+    _step(t, "merge", f"merge gate: rebase onto {t.base}, verify, policy")
     try:
         if t.mode == "github":
             return _finalize_github(t, spec, approved_by_human)
@@ -439,6 +448,7 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
             return _report(t)
         t.finish(Status.ERROR, f"{e}; the implementer resolves it in a resumed task")
         events.append(t.id, "stopped", reason="rebase_conflict", status="error", message=t.message)
+        rexui.finish(t)
         _say(f"{t.base} moved and the work conflicts with it; resuming so the implementer resolves it")
         return resume(t.id, None)
     except GateFailure as e:
@@ -469,7 +479,7 @@ def _finalize_github(t: Task, spec: Spec, approved_by_human: bool) -> int:
         t.save()
         events.append(t.id, "needs_human", reasons=t.human_reasons, pr=t.pr_url)
         return _report(t)
-    _say(f"waiting for CI on {t.pr_url} ...")
+    _step(t, "ci", f"waiting for CI on {t.pr_url} ...", pr=t.pr_url)
     checks = _gh("pr", "checks", t.pr_url, "--watch", "--interval", "20", cwd=wt, check=False)
     if checks.returncode != 0 and "no checks reported" not in (checks.stderr + checks.stdout):
         raise GateFailure(f"CI failed on {t.pr_url}:\n{(checks.stdout + checks.stderr)[-1500:]}")
@@ -539,6 +549,7 @@ def discard(task_id: str) -> int:
     _cleanup(t, delete_branch=True)
     t.finish(Status.DISCARDED, "discarded by user")
     events.append(t.id, "discarded", final_patch=t.final_patch)
+    rexui.finish(t)
     return _report(t)
 
 
@@ -581,11 +592,13 @@ def reconcile_stale() -> list[str]:
             t.finish(Status.ERROR, "the run process disappeared without recording a result; work saved")
             events.append(t.id, "stopped", reason="interrupted", status="error", message=t.message,
                           final_patch=t.final_patch, reconciled=True)
+            rexui.finish(t)
             fixed.append(t.id)
     return fixed
 
 
 def _report(t: Task) -> int:
+    rexui.finish(t)
     tracing.close_root(output={"status": t.status.value, "message": t.message, "rounds": len(t.rounds),
                                "human_reasons": t.human_reasons},
                        level={"error": "ERROR", "escalated": "WARNING", "needs_human": "WARNING"}.get(t.status.value),

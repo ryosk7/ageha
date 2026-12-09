@@ -1,0 +1,190 @@
+"""Live views and where tasks live: the step timeline, transcripts, the Rex tab per task, workmux worktrees."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+
+from ageha import board  # noqa: E402
+from agentkit import rexui, worktrees  # noqa: E402
+from agentkit.events import Event  # noqa: E402
+from agentkit.store import Status, Task  # noqa: E402
+
+
+def ev(seq, type_, **payload):
+    return Event("t", seq, float(seq), type_, payload)
+
+
+def task(**kw):
+    t = Task(id="t", repo="/r", base="main", base_sha="0" * 40, mode="local", title="Add div")
+    for k, v in kw.items():
+        setattr(t, k, v)
+    return t
+
+
+def recorder(bin_dir: Path, name: str, log: Path, stdout: str = "") -> None:
+    """A stand-in command that appends its argv (one JSON list per line) and prints `stdout`."""
+    (bin_dir / name).write_text(f"#!/bin/sh\n{sys.executable} -c 'import json,sys; "
+                                f"open(\"{log}\",\"a\").write(json.dumps(sys.argv[1:])+\"\\n\")' \"$@\"\n"
+                                f"printf '%s' '{stdout}'\n")
+    (bin_dir / name).chmod(0o755)
+
+
+class TimelineTest(unittest.TestCase):
+    def test_steps_follow_the_events_and_show_how_each_ended(self):
+        steps = board.timeline(task(), [
+            ev(1, "step", kind="contract", who=["claude"]), ev(2, "contract_reviewed", agree=True),
+            ev(3, "step", kind="implement", round=1, who=["impl"]), ev(4, "implemented", round=1),
+            ev(5, "step", kind="verify", round=1), ev(6, "verified", round=1, ok=False, label="make verify",
+                                                      summary="exit 2"),
+            ev(7, "step", kind="implement", round=2, who=["impl"]), ev(8, "implemented", round=2),
+            ev(9, "step", kind="verify", round=2), ev(10, "verified", round=2, ok=True, label="make verify"),
+            ev(11, "step", kind="review", round=2, who=["claude", "gpt"]),
+            ev(12, "reviewed", round=2, blocking=1, unavailable={"gpt": "timeout"})])
+        self.assertEqual([(s.name, s.state) for s in steps],
+                         [("仕様レビュー", "done"), ("実装 1", "done"), ("検証 1", "failed"), ("実装 2", "done"),
+                          ("検証 2", "done"), ("レビュー 2", "warn")])
+        self.assertEqual(steps[2].detail, "make verify: exit 2")
+        self.assertIn("重大な指摘 1 件", steps[-1].detail)
+        self.assertIn("gpt", steps[-1].detail)
+        self.assertEqual(steps[-1].end - steps[-1].start, 1.0)
+
+    def test_records_without_step_events_still_show_every_step_timed_from_the_previous_event(self):
+        steps = board.timeline(task(created=0.0, implementer="impl"), [
+            ev(1, "task_started"), ev(3, "contract_reviewed", agree=True), ev(10, "implemented", round=1),
+            ev(12, "verified", round=1, ok=True, label="make verify"),
+            ev(20, "reviewed", round=1, blocking=0, reviewers=["claude"])])
+        self.assertEqual([(s.name, s.end - s.start) for s in steps],
+                         [("仕様レビュー", 2.0), ("実装 1", 7.0), ("検証 1", 2.0), ("レビュー 1", 8.0)])
+        self.assertEqual((steps[1].who, steps[3].who), (["impl"], ["claude"]))
+
+    def test_a_running_step_is_active_and_the_rest_of_the_round_is_pending(self):
+        t = task(status=Status.RUNNING)
+        steps = board.timeline(t, [ev(1, "contract_pinned"), ev(2, "step", kind="implement", round=1, who=["impl"])])
+        self.assertEqual(steps[-1].state, "active")
+        self.assertEqual([s.name for s in board.upcoming(t, steps)], ["検証 1", "レビュー 1", "merge"])
+
+    def test_endings(self):
+        merged = board.timeline(task(), [ev(1, "step", kind="merge"), ev(2, "merged", commit="abcdef123")])
+        self.assertEqual([(s.name, s.state) for s in merged], [("merge", "done"), ("完了", "done")])
+        stopped = board.timeline(task(), [ev(1, "step", kind="review", round=3), ev(2, "stopped", reason="not_fixed")])
+        self.assertEqual((stopped[-1].name, stopped[-1].detail), ("停止", "指摘が直らない"))
+
+    def test_transcript_actions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "s.jsonl"
+            f.write_text("\n".join(json.dumps(d) for d in [
+                {"timestamp": "2026-12-09T03:00:00Z", "message": {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "x"},
+                    {"type": "tool_use", "name": "Edit", "input": {"file_path": "/w/calc.py"}}]}},
+                {"message": {"role": "user", "content": "ignored"}}, "not json"]))
+            acts = board.transcript_actions(f, "impl", "/w")
+        self.assertEqual([a.text for a in acts], ["考え中…", "Edit calc.py"])
+        self.assertEqual(acts[0].who, "impl")
+        self.assertGreater(acts[0].ts, 0)
+
+
+class RexTabTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.log = self.base / "rex.log"
+        recorder(self.base, "rex", self.log, '{"window_id":"window:w1","block_ids":["block:b1"]}')
+        self.env = mock.patch.dict(os.environ, {"REX_BLOCK": "block:me", "AGEHA_REX": "1",
+                                                "PATH": f"{self.base}:{os.environ['PATH']}"})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def calls(self):
+        return [json.loads(ln) for ln in self.log.read_text().splitlines()]
+
+    def test_a_task_gets_a_tab_with_its_progress_live_actions_and_a_shell_without_taking_focus(self):
+        t = task(worktree="/w", status=Status.RUNNING)
+        with mock.patch.object(Task, "save"):
+            rexui.open_task(t)
+        self.assertEqual(t.rex_window, "window:w1")
+        calls = self.calls()
+        news = [c for c in calls if c[:2] == ["window", "new"]]
+        self.assertEqual([c[2] for c in news], ["ageha", "● Add div"])  # dashboard first, then the task
+        self.assertTrue(all("--focus=false" in c for c in calls if c[0] in ("window", "split") and c[1:2] != ["ls"]))
+        self.assertEqual(news[1][-2:], ["watch", "t"])
+        splits = [c for c in calls if c[0] == "split"]
+        self.assertEqual(splits[0][-3:], ["watch", "t", "--feed"])
+        self.assertIn("/w", splits[1])
+
+    def test_the_tab_shows_the_outcome_and_closes_when_nothing_is_left_to_see(self):
+        rexui.finish(task(rex_window="window:w1", status=Status.NEEDS_HUMAN))
+        rexui.finish(task(rex_window="window:w2", status=Status.MERGED))
+        self.assertEqual(self.calls(), [["window", "rename", "window:w1", "⏸ Add div"], ["window", "close", "window:w2"]])
+
+    def test_off_outside_rex(self):
+        with mock.patch.dict(os.environ, {"REX_BLOCK": ""}):
+            rexui.open_task(task(worktree="/w"))
+        self.assertFalse(self.log.exists())
+
+
+class WorkmuxTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        git = lambda *a, cwd=base: subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True)  # noqa: E731
+        src = base / "src"
+        src.mkdir()
+        git("init", "-q", "-b", "main", cwd=src)
+        (src / "a").write_text("a")
+        git("add", "a", cwd=src)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", cwd=src)
+        self.bare = base / "repo"
+        self.bare.mkdir()
+        git("clone", "-q", "--bare", str(src), str(self.bare / ".bare"))
+        (self.bare / ".git").write_text("gitdir: ./.bare\n")
+        git("worktree", "add", "-q", "main", "main", cwd=self.bare)
+        self.main = self.bare / "main"
+        self.plain = src
+        self.log = base / "workmux.log"
+        receipt = json.dumps({"handle": "t1", "worktree_path": str(self.bare / "t1")})
+        recorder(base, "workmux", self.log, receipt)
+        self.env = mock.patch.dict(os.environ, {"PATH": f"{base}:{os.environ['PATH']}", "AGEHA_WORKMUX": "1"})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_bare_layout_repositories_get_their_worktrees_from_workmux(self):
+        self.assertTrue(worktrees.bare_layout(self.main))
+        wt = worktrees.create(self.main, "agent/t1", "t1", "main", self.bare / "unused")
+        self.assertEqual(wt, worktrees.Worktree(str(self.bare / "t1"), "t1"))
+        [call] = [json.loads(ln) for ln in self.log.read_text().splitlines()]
+        self.assertEqual(call, ["add", "agent/t1", "--name", "t1", "--base", "main", "--headless", "--json"])
+
+    def test_other_repositories_and_workmux_off_use_plain_git(self):
+        self.assertFalse(worktrees.bare_layout(self.plain))
+        fallback = Path(self.tmp.name) / "wt"
+        wt = worktrees.create(self.plain, "agent/x", "x", "main", fallback)
+        self.assertEqual(wt, worktrees.Worktree(str(fallback), None))
+        self.assertTrue((fallback / "a").exists())
+        with mock.patch.dict(os.environ, {"AGEHA_WORKMUX": "0"}):
+            self.assertFalse(worktrees.use_workmux(self.main))
+        self.assertFalse(self.log.exists())
+
+    def test_removal_goes_through_workmux_and_keeps_the_branch_when_asked(self):
+        (self.bare / "t1").mkdir()
+        worktrees.remove(self.main, str(self.bare / "t1"), "t1", "agent/t1", delete_branch=False)
+        worktrees.remove(self.main, str(self.bare / "t1"), "t1", "agent/t1", delete_branch=True)
+        self.assertEqual([json.loads(ln) for ln in self.log.read_text().splitlines()],
+                         [["remove", "-f", "-k", "t1"], ["remove", "-f", "t1"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -11,7 +11,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from agentkit import decide, events, fit, registry, store
+from agentkit import decide, events, store
 from agentkit.store import Task
 
 STATUS_JA = {"running": "実行中", "merged": "merge 済み", "needs_human": "承認待ち", "contract_rejected": "仕様の差し戻し",
@@ -136,87 +136,3 @@ def history(task_id: str) -> str:
         }.get(e.type, lambda: "")()
         out.append(f"+{ago(start, e.ts):>8}  {EVENT_JA.get(e.type, e.type)}  {extra}".rstrip())
     return "\n".join(out)
-
-
-# ---------------------------------------------------------------- live progress
-
-def _implementer_name(t: Task) -> str:
-    if t.implementer:
-        return t.implementer
-    try:
-        return fit.implementer(registry.load()).name
-    except SystemExit:
-        return "?"
-
-
-def implementer_activity(t: Task) -> str:
-    """The implementer's last action, read from its live Claude Code transcript (written as it works)."""
-    wt = t.worktree or ""
-    model = registry.load().get(_implementer_name(t))
-    config_dir = model.config_dir() if model else None
-    if not config_dir:
-        return ""
-    proj = config_dir / "projects" / wt.replace("/", "-").replace(".", "-")
-    files = sorted(proj.glob("*.jsonl"), key=lambda f: f.stat().st_mtime) if proj.is_dir() else []
-    if not files:
-        return ""
-    f, last = files[-1], ""
-    for line in f.read_text(errors="replace").splitlines()[-200:]:
-        try:
-            m = json.loads(line).get("message") or {}
-        except ValueError:
-            continue
-        if m.get("role") != "assistant" or not isinstance(m.get("content"), list):
-            continue
-        for c in m["content"]:
-            if c.get("type") == "tool_use":
-                i = c.get("input") or {}
-                arg = i.get("file_path") or i.get("command") or i.get("pattern") or ""
-                last = f"{c.get('name')} {str(arg).replace(wt + '/', '')[:70]}"
-            elif c.get("type") == "thinking":
-                last = "考え中"
-    return f"実装担当（{_implementer_name(t)}）の最後の操作: {last or '—'}（{ago(f.stat().st_mtime)}前）"
-
-
-def phase(t: Task) -> str:
-    """Where a running task is. task.json is saved after each step, so a round still being implemented is not
-    in it yet: the last saved round with an outcome means the next round is being implemented."""
-    if not t.contract:
-        return "① 仕様のレビュー中"
-    if not t.rounds:
-        return f"② ラウンド1: 実装担当（{_implementer_name(t)}）が実装中"
-    last = t.rounds[-1]
-    if "implementer_report" not in last:
-        return f"② ラウンド{last.get('round')}: 実装担当（{_implementer_name(t)}）が実装中"
-    if "outcome" not in last:
-        return f"③ ラウンド{last.get('round')}: 検証とレビュー中"
-    return f"② ラウンド{last.get('round', 0) + 1}: 実装担当（{_implementer_name(t)}）が実装中"
-
-
-def progress(tasks: list[Task]) -> str:
-    lines = [f"ageha 進捗  {time.strftime('%H:%M:%S')}  （Ctrl-C で終了）", ""]
-    running = [t for t in tasks if t.status.value == "running" and assessment(t).state == "running"]
-    stale = [t for t in tasks if t.status.value == "running" and assessment(t).state == "stale"]
-    if not running:
-        lines.append("実行中のタスクはありません。")
-    for t in running:
-        lines += [f"■ {t.title}", f"   ID: {t.id}   開始から {ago(t.created)}", "   今: " + phase(t)]
-        act = implementer_activity(t)
-        if act:
-            lines.append("   " + act)
-        lines += [f"   {round_line(r)}" for r in t.rounds if "review" in r or "verify_ok" in r]
-        lines.append("")
-    if stale:
-        lines.append("止まったまま記録が残っているもの（`ageha status` で直ります）:")
-        lines += [f"   {t.id}" for t in stale]
-        lines.append("")
-    waiting = [t for t in tasks if t.status.value == "needs_human"]
-    if waiting:
-        lines.append("承認待ち（`ageha approve`）:")
-        lines += [f"   {t.id}  {t.pr_url or ''}" for t in waiting]
-        lines.append("")
-    done = [t for t in tasks if t.status.value != "running"][-6:]
-    if done:
-        lines.append("最近の結果:")
-        lines += [f"   {one_line(t)}" for t in reversed(done)]
-    return "\n".join(lines)
