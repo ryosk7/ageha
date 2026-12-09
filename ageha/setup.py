@@ -63,11 +63,13 @@ def _edit_hook(apply: bool) -> Step:
         return Step("qwen edit hook", False, f"{QWEN_SETTINGS} not found (run claude-qwen once)")
     data = json.loads(QWEN_SETTINGS.read_text())
     post = data.setdefault("hooks", {}).setdefault("PostToolUse", [])
-    present = any(h.get("command") == EDIT_HOOK for entry in post for h in entry.get("hooks", []))
-    if present:
+    ours = [e for e in post if any(h.get("command", "").endswith("hooks/edit_check.py") for h in e.get("hooks", []))]
+    if len(ours) == 1 and any(h.get("command") == EDIT_HOOK for h in ours[0].get("hooks", [])):
         return Step("qwen edit hook", True, "ok")
     if not apply:
-        return Step("qwen edit hook", False, "PostToolUse edit_check.py not registered for claude-qwen")
+        return Step("qwen edit hook", False, "PostToolUse edit_check.py not registered (or registered from another "
+                                             "checkout) for claude-qwen")
+    post[:] = [e for e in post if e not in ours]  # an entry from another checkout is replaced, never duplicated
     post.append({"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": EDIT_HOOK}]})
     tmp = QWEN_SETTINGS.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")

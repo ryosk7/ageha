@@ -51,6 +51,14 @@ class SetupTest(unittest.TestCase):
         self.assertIn("edit_check.py", hooks["PostToolUse"][0]["hooks"][0]["command"])
         self.assertEqual(hooks["Stop"], [])  # other settings untouched
 
+    def test_hook_from_another_checkout_is_replaced(self):
+        other = {"matcher": "Edit", "hooks": [{"type": "command", "command": "python3 /elsewhere/hooks/edit_check.py"}]}
+        (self.base / "settings.json").write_text(json.dumps({"hooks": {"PostToolUse": [other]}}))
+        self.assertFalse(self.setup._edit_hook(apply=False).ok)
+        self.setup._edit_hook(apply=True)
+        post = json.loads((self.base / "settings.json").read_text())["hooks"]["PostToolUse"]
+        self.assertEqual([h["command"] for e in post for h in e["hooks"]], [self.setup.EDIT_HOOK])
+
     def test_deps_are_pinned_exactly(self):
         d = self.setup.deps()
         self.assertTrue(all(v and v[0].isdigit() for v in d["python"].values()))

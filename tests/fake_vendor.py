@@ -36,8 +36,14 @@ if (d / f"{vendor}-fail").exists():
     sys.exit("fake vendor: not logged in")
 if (d / f"{vendor}-review-{n}.sh").exists():
     subprocess.run(["sh", str(d / f"{vendor}-review-{n}.sh")], check=True)
-f = d / f"{vendor}-review-{n}.json"
-review = json.loads(f.read_text()) if f.exists() else {"verdict": "approve", "findings": []}
+if "member of a council" in prompt:  # ageha council: an independent answer
+    f = d / f"{vendor}-council-{n}.json"
+    review = json.loads(f.read_text()) if f.exists() else {
+        "answer": f"{vendor} answer", "claims": [{"claim": f"{vendor} claim", "evidence": "none",
+                                                  "confidence": 0.5, "how_to_verify": "test"}]}
+else:
+    f = d / f"{vendor}-review-{n}.json"
+    review = json.loads(f.read_text()) if f.exists() else {"verdict": "approve", "findings": []}
 if vendor == "codex":
     Path(args[args.index("-o") + 1]).write_text(json.dumps(review))
 else:

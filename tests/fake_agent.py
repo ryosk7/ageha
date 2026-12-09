@@ -18,7 +18,20 @@ from pathlib import Path
 d = Path(os.environ["FAKE_DIR"])
 role = os.environ["FAKE_ROLE"]
 args = sys.argv[1:]
-kind = "qwen" if role == "qwen" else ("contract" if '"agree"' in args[args.index("--json-schema") + 1] else "review")
+def _kind() -> str:
+    if role == "qwen":
+        return "qwen"
+    schema = args[args.index("--json-schema") + 1]
+    if '"agree"' in schema:
+        return "contract"
+    if '"decision"' in schema:
+        return "judge"
+    if '"claims"' in schema:
+        return "council"
+    return "review"
+
+
+kind = _kind()
 counter = d / f"count-{kind}"
 n = int(counter.read_text()) + 1 if counter.exists() else 1
 counter.write_text(str(n))
@@ -38,6 +51,14 @@ if script.exists():
 if kind == "contract":
     f = d / f"contract-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {"agree": True, "issues": []}
+elif kind == "council":
+    f = d / f"council-{n}.json"
+    structured = json.loads(f.read_text()) if f.exists() else {
+        "answer": "claude answer", "claims": [{"claim": "c", "evidence": "none", "confidence": 0.5, "how_to_verify": "t"}]}
+elif kind == "judge":
+    f = d / f"judge-{n}.json"
+    structured = json.loads(f.read_text()) if f.exists() else {
+        "decision": "do X", "agreed": ["X helps"], "disputed": [], "confidence": 0.7}
 elif kind == "review":
     f = d / f"review-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {"verdict": "approve", "findings": []}

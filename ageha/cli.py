@@ -11,6 +11,7 @@
   ageha import                 load tasks from before the event log into it
   ageha resume ID [--spec S]   continue a stopped task's saved work (optionally with an amended spec)
   ageha setup [--check]        make this machine match the repository (launchers, Qwen proxy, hooks, venv)
+  ageha council "QUESTION"     independent answers from claude / codex / agy, aggregated by evidence
   ageha trace|hygiene|optimize ...   the tracing, hygiene and optimizer tools
 """
 
@@ -132,6 +133,22 @@ def window_of_block(windows_json: str, block: str) -> str | None:
     return None
 
 
+def with_venv(argv: list[str]) -> None:
+    """Re-execute under the `ageha setup` venv when LangGraph is not importable here (only once)."""
+    try:
+        import langgraph  # noqa: F401
+        return
+    except ImportError:
+        pass
+    from .setup import REPO, venv_python
+    py = venv_python()
+    if os.environ.get("AGEHA_IN_VENV") or not py.is_file():
+        raise SystemExit("ageha: LangGraph is not installed; run `ageha setup` first")
+    os.environ["AGEHA_IN_VENV"] = "1"
+    code = "import sys; sys.path.insert(0, sys.argv.pop(1)); from ageha.cli import main; sys.exit(main())"
+    os.execv(str(py), [str(py), "-I", "-c", code, str(REPO), *argv])
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in ("-h", "--help", "help"):
@@ -157,6 +174,10 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(views.history(rest[0]))
         return 0
+    if cmd == "council":
+        with_venv(argv)
+        from . import council
+        return council.main(rest)
     if cmd == "setup":
         from . import setup
         return setup.main(rest)
