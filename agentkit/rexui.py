@@ -37,6 +37,7 @@ AGEHA = str(Path(__file__).resolve().parent.parent / "bin" / "ageha")
 AGENT_TASK = str(Path(__file__).resolve().parent.parent / "bin" / "agent-task")
 IN_TAB = "AGEHA_IN_TAB"      # set in the tab's pipeline process
 REPORT = "AGEHA_REPORT"      # where that process writes its result for the waiting caller
+CALLER = "AGEHA_CALLER_PID"  # the waiting caller; when it is gone, the pipeline closes its own finished tab
 PASSED_ENV = ("AGENTKIT_", "AGEHA_", "AGENTTRACE_", "AGENT_TO_AGENT")  # settings the pipeline must see too
 _laid_out: list[str] = []    # panes this process added around itself (a resumed task in the same tab replaces them)
 DASHBOARD = "ageha"
@@ -82,7 +83,7 @@ def run_in_tab(argv: list[str], cwd: Path) -> int | None:
     report.parent.mkdir(parents=True, exist_ok=True)
     env = [f"--env={k}" for k in sorted(os.environ) if k.startswith(PASSED_ENV)]
     w = _rex("window", "new", "● 準備中", "--focus=false", "--keep-open", "-c", str(cwd), *env,
-             f"--env={IN_TAB}=1", f"--env={REPORT}={report}", "--json", "--", AGENT_TASK, "run", *argv)
+             f"--env={IN_TAB}=1", f"--env={REPORT}={report}", f"--env={CALLER}={os.getpid()}", "--json", "--", AGENT_TASK, "run", *argv)
     if not w or not w.get("block_ids"):
         return None
     ensure_dashboard()
@@ -104,6 +105,17 @@ def write_report(status: str, exit_code: int, text: str) -> None:
     path = os.environ.get(REPORT)
     if path:
         Path(path).write_text(json.dumps({"status": status, "exit": exit_code, "text": text}, ensure_ascii=False))
+
+
+def close_if_orphaned(exit_code: int) -> None:
+    """In the tab, after the pipeline is done: a merged run (exit 0) whose caller is gone closes its own tab
+    (nobody is left to do it). This ends this process, so it is the very last thing it does."""
+    if not os.environ.get(IN_TAB) or exit_code != 0 or store.pid_alive(int(os.environ.get(CALLER) or 0)):
+        return
+    info = _rex("block", "inspect", os.environ.get("REX_BLOCK", ""), "--json") or {}
+    window = (info.get("block") or {}).get("window_id")
+    if window:
+        _rex("window", "close", window)
 
 
 def _beside(progress: str, t: Task) -> list[str]:

@@ -160,7 +160,8 @@ if args[:2] == ["window", "new"] and "--" in args:
     env["REX_BLOCK"] = "block:tab"
     subprocess.run(args[args.index("--") + 1:], env=env)
 if "--json" in args:
-    print(json.dumps({"window_id": "window:tab", "block_ids": ["block:tab"], "windows": []}))
+    print(json.dumps({"window_id": "window:tab", "block_ids": ["block:tab"], "windows": [],
+                      "block": {"window_id": "window:tab"}}))
 """
 
 
@@ -218,6 +219,18 @@ class RunInTabTest(unittest.TestCase):
         with mock.patch("sys.stdout", new_callable=__import__("io").StringIO):
             self.assertEqual(rexui.run_in_tab(["spec.md"], Path("/tmp")), 3)
         self.assertNotIn("close", [c[1] for c in self.calls() if len(c) > 1])
+
+    def test_a_finished_run_whose_caller_is_gone_closes_its_own_tab(self):
+        log = self.log
+        with mock.patch.dict(os.environ, {"AGEHA_IN_TAB": "1", "REX_BLOCK": "block:tab", "AGEHA_CALLER_PID": "999999999"}):
+            rexui.close_if_orphaned(3)  # not merged: kept for reading
+            self.assertFalse(log.exists())
+            rexui.close_if_orphaned(0)
+        self.assertEqual(self.calls()[-1], ["window", "close", "window:tab"])
+        with mock.patch.dict(os.environ, {"AGEHA_IN_TAB": "1", "AGEHA_CALLER_PID": str(os.getpid())}):
+            n = len(self.calls())
+            rexui.close_if_orphaned(0)  # the caller is alive and closes it itself
+            self.assertEqual(len(self.calls()), n)
 
     def test_no_report_means_failure_and_the_tab_stays(self):
         self.pipeline.write_text("#!/bin/sh\nexit 0\n")

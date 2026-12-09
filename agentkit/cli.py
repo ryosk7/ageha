@@ -97,7 +97,9 @@ def main(argv: list[str] | None = None) -> int:
             rc = rexui.run_in_tab(argv[argv.index("run") + 1:], Path.cwd())
             if rc is not None:
                 return rc
-        return task.run(a.dir, s, a.base, a.mode)
+        rc = task.run(a.dir, s, a.base, a.mode)
+        rexui.close_if_orphaned(rc)
+        return rc
     if a.cmd == "approve":
         # Human-in-the-loop: agents run commands without a terminal, so they cannot approve.
         if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("CLAUDECODE"):
