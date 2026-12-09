@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from agentkit.agents import CONTRACT_PROMPT, normalize_contract  # noqa: E402
 AGENT_TASK = HERE.parent / "bin" / "agent-task"
 SPEC = "---\ntitle: Add div\nallowed_paths:\n  - calc.py\n  - test_calc.py\n---\n\nAdd div(a, b).\n"
 FAIL_REVIEW = {"verdict": "request_changes", "findings": [
@@ -126,6 +128,43 @@ class TaskLoopTest(RepoFixture):
         self.assertIn("no acceptance criteria", r["message"])
         self.assertEqual(self.calls("qwen"), 0)
 
+    def test_contract_advice_does_not_block_and_reaches_implementer(self):
+        self.script("contract-1.json", json.dumps({"agree": True, "issues": [
+            {"kind": "advice", "criterion": "AC1", "detail": "consider negative inputs"}]}))
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertGreaterEqual(self.calls("qwen"), 1)
+        prompt = (self.fake / "prompt-qwen-1.txt").read_text()
+        self.assertIn("Reviewer advice (optional, do not widen scope):", prompt)
+        self.assertIn("- advice: AC1: consider negative inputs", prompt)
+        self.assertEqual(self.task_state(r)["contract"]["advice"], ["advice: AC1: consider negative inputs"])
+
+    def test_contract_blocking_issue_still_rejects_and_advice_stays_out_of_message(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [
+            {"kind": "untestable", "criterion": "AC1", "detail": "no command verifies it"},
+            {"kind": "advice", "criterion": "AC2", "detail": "ADVICE-ONLY"}]}))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (5, "contract_rejected"))
+        self.assertIn("AC1", r["message"])
+        self.assertNotIn("ADVICE-ONLY", r["message"])
+        self.assertEqual(self.calls("qwen"), 0)
+
+    def test_contract_schema_sent_to_reviewer_requires_named_issue_fields(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.run_task()
+        argv = json.loads((self.fake / "argv-contract-1.json").read_text())
+        schema = json.loads(argv[argv.index("--json-schema") + 1])
+        self.assertEqual(schema["required"], ["agree", "issues"])
+        self.assertFalse(schema["additionalProperties"])
+        item = schema["properties"]["issues"]["items"]
+        self.assertEqual(item["required"], ["kind", "criterion", "detail"])
+        self.assertFalse(item["additionalProperties"])
+        self.assertEqual(item["properties"]["kind"]["enum"],
+                         ["untestable", "contradictory", "missing_for_goal", "unsafe", "advice"])
+        self.assertEqual(item["properties"]["criterion"]["type"], "string")
+        self.assertEqual(item["properties"]["detail"]["type"], "string")
+
     def test_review_feedback_loop_resumes_qwen_session(self):
         self.script("qwen-1.sh", "echo 'def div(a, b): return a // b' >> calc.py\n")
         self.script("review-1.json", json.dumps(FAIL_REVIEW))
@@ -236,6 +275,68 @@ class TaskLoopTest(RepoFixture):
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 2)
         self.assertEqual(self.calls("contract"), 0)
+
+
+class ContractNormalizationTest(unittest.TestCase):
+    """normalize_contract (pure function): only a named defect in an acceptance criterion blocks."""
+
+    def test_advice_only_agrees_with_advice_listed(self):
+        r = normalize_contract({"agree": True, "issues": [
+            {"kind": "advice", "criterion": "AC1", "detail": "consider negative inputs"}]})
+        self.assertEqual(r, {"agree": True, "issues": [], "advice": ["advice: AC1: consider negative inputs"]})
+
+    def test_untestable_with_criterion_blocks(self):
+        r = normalize_contract({"agree": True, "issues": [
+            {"kind": "untestable", "criterion": "AC1", "detail": "no command verifies it"}]})
+        self.assertEqual(r["agree"], False)
+        self.assertEqual(r["issues"], ["untestable: AC1: no command verifies it"])
+        self.assertEqual(r["advice"], [])
+
+    def test_untestable_with_whitespace_criterion_moves_to_advice(self):
+        r = normalize_contract({"agree": False, "issues": [
+            {"kind": "untestable", "criterion": "  \n", "detail": "unnamed"}]})
+        self.assertEqual(r["agree"], True)
+        self.assertEqual(r["issues"], [])
+        self.assertEqual(r["advice"], ["untestable: : unnamed"])
+
+    def test_unknown_kind_with_criterion_blocks(self):
+        r = normalize_contract({"agree": True, "issues": [
+            {"kind": "style", "criterion": "AC2", "detail": "detail"}]})
+        self.assertEqual(r["agree"], False)
+        self.assertEqual(r["issues"], ["style: AC2: detail"])
+
+    def test_legacy_string_issue_blocks(self):
+        r = normalize_contract({"agree": True, "issues": ["no acceptance criteria"]})
+        self.assertEqual(r, {"agree": False, "issues": ["no acceptance criteria"], "advice": []})
+
+    def test_null_field_renders_as_none_and_blocks(self):
+        # a present key with a null value is read with str(x).strip() -> "None" (spec-literal)
+        r = normalize_contract({"agree": False, "issues": [
+            {"kind": "untestable", "criterion": None, "detail": None}]})
+        self.assertEqual(r["agree"], False)
+        self.assertEqual(r["issues"], ["untestable: None: None"])
+        self.assertEqual(r["advice"], [])
+
+    def test_absent_fields_render_as_empty_strings(self):
+        r = normalize_contract({"agree": True, "issues": [{"kind": "advice"}]})
+        self.assertEqual(r, {"agree": True, "issues": [], "advice": ["advice: : "]})
+
+    def test_absent_issues_agrees(self):
+        self.assertEqual(normalize_contract({"agree": False}), {"agree": True, "issues": [], "advice": []})
+
+    def test_model_agree_false_with_only_advice_agrees(self):
+        r = normalize_contract({"agree": False, "issues": [
+            {"kind": "advice", "criterion": "AC3", "detail": "wording"}]})
+        self.assertEqual(r["agree"], True)
+        self.assertEqual(r["issues"], [])
+        self.assertEqual(r["advice"], ["advice: AC3: wording"])
+
+    def test_non_list_issues_and_other_item_types_are_ignored(self):
+        for result in ({"agree": True, "issues": "nope"}, {"agree": True, "issues": [42, None, ["x"]]}):
+            self.assertEqual(normalize_contract(result), {"agree": True, "issues": [], "advice": []})
+
+    def test_contract_prompt_formats_spec_with_braces(self):
+        CONTRACT_PROMPT.format(spec="x {y}")  # must not raise: the template has no stray braces
 
 
 class ExtraReviewersTest(RepoFixture):

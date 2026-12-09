@@ -116,6 +116,8 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None) -> int:
             return _report(t)
 
         prompt = spec.raw
+        if t.contract["advice"]:
+            prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
         for n in range(1, MAX_ROUNDS + 1):
             rnd: dict = {"round": n}
             t.rounds.append(rnd)
