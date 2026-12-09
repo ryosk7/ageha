@@ -15,6 +15,7 @@
   ageha compete SPEC.md [-n 2] implement a spec n times in parallel, keep the best by evidence
   ageha eval [--real SPEC -k 3]  replay the harness regression suite (or pass^k with real agents)
   ageha deps [try NAME==VER [--apply]]  pinned dependencies; validated upgrades
+  ageha models [observe]       model profiles and the team fit casts; observe: what the records suggest changing
   ageha trace|hygiene|optimize ...   the tracing, hygiene and optimizer tools
 """
 
@@ -143,6 +144,37 @@ def window_of_block(windows_json: str, block: str) -> str | None:
     return None
 
 
+def cmd_models(argv: list[str]) -> int:
+    from agentkit import fit, observe, registry
+    models = registry.load()
+    if argv[:1] == ["observe"]:
+        obs = observe.collect(_tasks())
+        for name, o in sorted(obs.items()):
+            print(f"{name}: レビュー {o.reviews} 回（使えなかった {o.unavailable}）、重大な指摘 {o.blocking} 件"
+                  f"（根拠不足で格下げ {o.downgraded}）、実装 {o.implemented} 件"
+                  + (f"、止まり方 {dict(o.stops)}" if o.stops else ""))
+        suggestions = observe.suggest(models, obs)
+        if not suggestions:
+            print("\n記録から見て、models.json の値を変える根拠はまだありません。")
+            return 0
+        print("\nmodels.json の見直し案（書き換えはレビューを経たコミットで）:")
+        for s in suggestions:
+            print(f"  {s.model}.{s.trait}: {s.current} → {s.proposed}（{s.evidence}）")
+        return 0
+    if argv:
+        print("ageha models [observe]", file=sys.stderr)
+        return 2
+    for m in models.values():
+        print(f"{m.name}: 系統 {m.family}、推論 {m.reasoning}、較正 {m.calibration}、構造化 {m.structured}、"
+              f"ツール {m.tool_use}、費用 {m.cost}、同時 {m.concurrency}" + ("、手元から出ない" if not m.egress else ""))
+    cast = fit.team(models)
+    second = fit.second_opinions(models, cast.reviewer, cast.implementer)
+    print(f"\n今の配役: 実装 {cast.implementer.name}、仕様レビュー {cast.contract.name}、コードレビュー {cast.reviewer.name}"
+          f"、追加のレビュー {', '.join(m.name for m in second) or 'なし'}、"
+          f"合議 {', '.join(m.name for m in fit.council(models))}")
+    return 0
+
+
 def with_venv(argv: list[str]) -> None:
     """Re-execute under the `ageha setup` venv when LangGraph is not importable here (only once)."""
     try:
@@ -184,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(views.history(rest[0]))
         return 0
+    if cmd == "models":
+        return cmd_models(rest)
     if cmd == "deps":
         from . import deps
         return deps.main(rest)

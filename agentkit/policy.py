@@ -31,6 +31,7 @@ JUDGE_GLOBS = (
     ".golangci.y*ml", "rustfmt.toml", "clippy.toml", ".rubocop.yml",
     ".github/**", ".gitlab-ci.yml", ".circleci/**", "scripts/verify*", POLICY_FILE,
     "evals/**",  # the harness regression suite: an implementer or optimizer must not grade itself
+    "models.json",  # model profiles decide who implements and who reviews
 )
 DEPENDENCY_GLOBS = (
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "requirements*.txt", "poetry.lock",
