@@ -26,6 +26,8 @@ def _kind() -> str:
         return "contract"
     if '"decision"' in schema:
         return "judge"
+    if '"proposals"' in schema:
+        return "propose"
     if '"claims"' in schema:
         return "council"
     return "review"
@@ -54,6 +56,9 @@ if script.exists():
 if kind == "contract":
     f = d / f"contract-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {"agree": True, "issues": []}
+elif kind == "propose":
+    f = d / f"propose-{n}.json"
+    structured = json.loads(f.read_text()) if f.exists() else {"proposals": []}
 elif kind == "council":
     f = d / f"council-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {

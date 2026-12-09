@@ -66,3 +66,14 @@ class SetupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DepsTest(unittest.TestCase):
+    def test_drift_is_reported_and_unknown_packages_refused(self):
+        from ageha import deps
+        with mock.patch.object(deps, "installed_python", return_value={"langgraph": "0.1", "langgraph-checkpoint-sqlite": "3.1.3"}), \
+                mock.patch.object(deps, "installed_tool", side_effect=lambda n: deps.setup.deps()["tools"][n]):
+            rows = {n: (p, h) for n, p, h in deps.status()}
+            self.assertNotEqual(*rows["langgraph"])
+            self.assertEqual(deps.main([]), 1)
+        self.assertEqual(deps.try_upgrade("requests==1.0", apply=False), 2)

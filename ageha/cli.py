@@ -14,6 +14,7 @@
   ageha council "QUESTION"     independent answers from claude / codex / agy, aggregated by evidence
   ageha compete SPEC.md [-n 2] implement a spec n times in parallel, keep the best by evidence
   ageha eval [--real SPEC -k 3]  replay the harness regression suite (or pass^k with real agents)
+  ageha deps [try NAME==VER [--apply]]  pinned dependencies; validated upgrades
   ageha trace|hygiene|optimize ...   the tracing, hygiene and optimizer tools
 """
 
@@ -183,6 +184,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(views.history(rest[0]))
         return 0
+    if cmd == "deps":
+        from . import deps
+        return deps.main(rest)
     if cmd == "eval":
         from agentkit import evals
         return evals.main(rest)

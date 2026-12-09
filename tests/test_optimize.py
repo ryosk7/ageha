@@ -192,3 +192,49 @@ class CliAndNoticeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProposeTest(unittest.TestCase):
+    """Proposals become specs only; judge paths, tests and broad globs are rejected."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.fake = base / "fake"
+        self.fake.mkdir()
+        wrapper = base / "claude"
+        wrapper.write_text(f"#!/bin/sh\nFAKE_ROLE=claude exec {sys.executable} {HERE / 'fake_agent.py'} \"$@\"\n")
+        wrapper.chmod(0o755)
+        self.report = base / "report.md"
+        self.report.write_text("# report\nretry rate 40% (+20)\n")
+        self.env = mock.patch.dict(os.environ, {"FAKE_DIR": str(self.fake), "AGENT_OPTIMIZE_STATE_DIR": str(base / "st")})
+        self.env.start()
+        from agentkit import agents
+        self.agents_patch = mock.patch.object(agents, "CLAUDE", str(wrapper))
+        self.agents_patch.start()
+
+    def tearDown(self):
+        self.agents_patch.stop()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_admissible_proposals_become_specs_and_judge_paths_are_rejected(self):
+        from agentoptimize import propose
+        good = {"title": "Shorter follow-up prompt", "problem": "p", "evidence": "retry rate 40%",
+                "change": "trim FOLLOW_UP", "allowed_paths": ["agentkit/agents.py"], "expected_effect": "retry down"}
+        bad = [{**good, "title": "Relax evals", "allowed_paths": ["evals/cases/x.json"]},
+               {**good, "title": "Edit tests", "allowed_paths": ["tests/test_task.py"]},
+               {**good, "title": "Everything", "allowed_paths": ["agentkit/*"]}]
+        (self.fake / "propose-1.json").write_text(json.dumps({"proposals": [good, *bad]}))
+        written, rejected = propose.propose(self.report)
+        self.assertEqual(len(written), 1)
+        self.assertEqual(len(rejected), 2)  # at most MAX_PROPOSALS are considered: the 4th is never read
+        from agentkit.spec import parse
+        spec = parse(written[0].read_text())
+        self.assertEqual(list(spec.allowed_paths), ["agentkit/agents.py"])
+        self.assertIn("retry rate 40%", written[0].read_text())
+        prompt = (self.fake / "prompt-propose-1.txt").read_text()
+        self.assertIn("retry rate 40% (+20)", prompt)
+        argv = json.loads((self.fake / "argv-propose-1.json").read_text())
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")  # read-only
