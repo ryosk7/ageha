@@ -297,5 +297,17 @@ class WorkmuxTest(unittest.TestCase):
                          [["remove", "-f", "-k", "t1"], ["remove", "-f", "t1"]])
 
 
+
+class ModeNameTest(unittest.TestCase):
+    def test_records_from_before_the_rename_read_as_remote(self):
+        from agentkit import store
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(store, "ROOT", Path(tmp)):
+            d = Path(tmp) / "tasks" / "old"
+            d.mkdir(parents=True)
+            (d / "task.json").write_text(json.dumps({"id": "old", "repo": "/r", "base": "main", "base_sha": "0",
+                                                     "mode": "github", "title": "x", "status": "merged"}))
+            self.assertEqual(store.load("old").mode, "remote")
+
+
 if __name__ == "__main__":
     unittest.main()

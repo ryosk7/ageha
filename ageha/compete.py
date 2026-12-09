@@ -1,6 +1,6 @@
 """ageha compete: implement one spec N times in parallel and keep the best candidate.
 
-  ageha compete SPEC.md [-n 2] [-C DIR] [--base B] [--mode local|github]
+  ageha compete SPEC.md [-n 2] [-C DIR] [--base B] [--mode local|remote]
 
 Each attempt is an ordinary task run with AGENTKIT_HOLD=1, so an approved attempt stops as a held candidate
 instead of merging. The winner is chosen by evidence, never by an LLM: approved over not approved, then fewer
@@ -54,7 +54,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("-n", type=int, default=2)
     ap.add_argument("-C", dest="dir", default=".")
     ap.add_argument("--base")
-    ap.add_argument("--mode", choices=["local", "github"])
+    ap.add_argument("--mode", choices=["local", "remote"])
     a = ap.parse_args(argv)
     if not 2 <= a.n <= 4:
         ap.error("-n must be between 2 and 4")

@@ -1,6 +1,6 @@
 """ageha: one command for the harness.
 
-  ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|github]
+  ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|remote]
                                delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
   ageha watch [ID [--feed]] [--once]  live dashboard, one task, or its agents' live actions (Rex opens

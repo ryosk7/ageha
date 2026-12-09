@@ -43,7 +43,7 @@ class Task:
     repo: str
     base: str
     base_sha: str
-    mode: str  # "local" | "github"
+    mode: str  # "local": merge into the local branch | "remote": through a pull request on the remote
     title: str
     status: Status = Status.RUNNING
     branch: str = ""
@@ -121,6 +121,8 @@ def load(task_id: str) -> Task:
     d = json.loads(f.read_text())
     d["status"] = Status(d["status"])
     known = Task.__dataclass_fields__
+    if d.get("mode") == "github":  # the earlier name of "remote"
+        d["mode"] = "remote"
     return Task(**{k: v for k, v in d.items() if k in known})
 
 

@@ -55,7 +55,7 @@ def detect_mode(repo: Path) -> str:
     url = gitutil.remote_url(repo) or ""
     if "github.com" in url and shutil.which("gh"):
         if subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0:
-            return "github"
+            return "remote"
     return "local"
 
 
@@ -162,7 +162,7 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     if not base:
         raise SystemExit("agent-task: repository is on a detached HEAD; pass --base")
     mode = mode or (resume_from.mode if resume_from else None) or detect_mode(repo)
-    if mode == "github" and resume_from:
+    if mode == "remote" and resume_from:
         gitutil.git(repo, "fetch", "-q", "origin", base)
         base_sha = gitutil.rev(repo, "FETCH_HEAD")
     else:
@@ -416,8 +416,8 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
     repo = Path(t.repo)
     _step(t, "merge", f"merge gate: rebase onto {t.base}, verify, policy")
     try:
-        if t.mode == "github":
-            return _finalize_github(t, spec, approved_by_human)
+        if t.mode == "remote":
+            return _finalize_remote(t, spec, approved_by_human)
         onto = gitutil.rev(repo, t.base)
         reasons = _prepare(t, spec, onto) + _unavailable_reasons(t)
         t.human_reasons = reasons
@@ -462,7 +462,8 @@ def _resumed_after_conflict(t: Task) -> bool:
     return bool(t.resumed_from) and store.load(t.resumed_from).stop_reason == "rebase_conflict"
 
 
-def _finalize_github(t: Task, spec: Spec, approved_by_human: bool) -> int:
+def _finalize_remote(t: Task, spec: Spec, approved_by_human: bool) -> int:
+    """Merge through a pull request on the remote (GitHub, via gh): push, open the PR, wait for CI, squash-merge."""
     wt, repo = Path(t.worktree), Path(t.repo)
     gitutil.git(wt, "fetch", "-q", "origin", t.base)
     onto = gitutil.rev(wt, "FETCH_HEAD")
@@ -543,7 +544,7 @@ def discard(task_id: str) -> int:
             t.status.terminal and not (t.status is Status.ERROR and Path(t.worktree).exists())):
         raise SystemExit(f"agent-task: {task_id} is " + ("still running" if t.status is Status.RUNNING
                                                           else f"already {t.status.value}"))
-    if t.mode == "github" and t.pr_url:
+    if t.mode == "remote" and t.pr_url:
         _gh("pr", "close", t.pr_url, "--delete-branch", cwd=Path(t.repo), check=False)
     _save_patch(t)
     _cleanup(t, delete_branch=True)
@@ -562,7 +563,7 @@ def resume(task_id: str, spec: Spec | None) -> int:
     if old.status not in RESUMABLE or not old.branch or gitutil.git(Path(old.repo), "rev-parse", "--verify", "-q",
                                                                   f"refs/heads/{old.branch}", check=False) == "":
         raise SystemExit(f"agent-task: {task_id} ({old.status.value}) has no kept work to resume")
-    if old.mode == "github" and old.pr_url:
+    if old.mode == "remote" and old.pr_url:
         _gh("pr", "close", old.pr_url, cwd=Path(old.repo), check=False)
     from .spec import parse
     return run(Path(old.repo), spec or parse((old.dir / "spec.md").read_text()), None, None, resume_from=old)

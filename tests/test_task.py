@@ -681,7 +681,7 @@ class GithubModeTest(RepoFixture):
 
     def run_gh(self, checks="pass"):
         self.env["FAKE_GH_CHECKS"] = checks
-        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "github", str(self.spec)],
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "remote", str(self.spec)],
                            capture_output=True, text=True, env=self.env)
         return p.returncode, json.loads(p.stdout[p.stdout.index("{\n"):])
 

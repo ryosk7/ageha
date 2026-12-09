@@ -1,6 +1,6 @@
 """agent-task: run a spec through implement -> verify -> adversarial review -> merge gate.
 
-  agent-task run [-C DIR] [--base BRANCH] [--mode local|github] SPEC.md
+  agent-task run [-C DIR] [--base BRANCH] [--mode local|remote] SPEC.md
   agent-task status [ID]           list tasks, or show one
   agent-task approve ID            human approval (interactive terminal only)
   agent-task discard ID            drop the branch/worktree (and close the PR)
@@ -35,7 +35,7 @@ def _stats() -> int:
         if not Path(e["repo"]).is_dir():
             unknown += 1
             continue
-        if e["mode"] == "github":
+        if e["mode"] in ("remote", "github"):  # "github": the earlier name
             subprocess.run(["git", "-C", e["repo"], "fetch", "-q", "--all"], capture_output=True)
         p = subprocess.run(["git", "-C", e["repo"], "log", "--all", "--format=%H",
                             f"--grep=This reverts commit {e['merge_commit']}"], capture_output=True, text=True)
@@ -75,7 +75,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("spec", type=Path)
     r.add_argument("-C", dest="dir", type=Path, default=Path("."))
     r.add_argument("--base")
-    r.add_argument("--mode", choices=["local", "github"])
+    r.add_argument("--mode", choices=["local", "remote"],
+                   help="local: merge into the local branch; remote: through a pull request (default: remote when the repository is on GitHub and gh is signed in)")
     for name in ("approve", "discard"):
         sub.add_parser(name).add_argument("id")
     rs = sub.add_parser("resume")
