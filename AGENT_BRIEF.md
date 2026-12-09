@@ -5,13 +5,13 @@ deterministic checks (`make verify`) are the main evidence; only the user approv
 Full design (Japanese): docs/ARCHITECTURE.md.
 
 What good work looks like here:
-- Small and direct. Plain Python 3.12 standard library (plus PyYAML). No speculative abstractions, no defensive
-  code for inputs the spec declares out of scope.
+- Small and direct. Plain Python 3.12 standard library (plus PyYAML; LangGraph only in ageha/council.py, through
+  the `ageha setup` venv). No speculative abstractions, no defensive code for inputs the spec declares out of scope.
 - Tests are unittest, run from `tests/` and `hooks/`; they never touch the network, the real state dirs
   (~/.local/state/...) or the real Langfuse. Use temp dirs and the existing fixtures/fakes.
 - State files are written atomically (temp file + os.replace). Facts go to the event log (agentkit/events.py).
 - User-facing text is Japanese; code, identifiers, logs and agent-to-agent text are English.
-- Never weaken or skip tests, lint, type checks or the verify entrypoint.
+- Never weaken or skip tests, lint, type checks, the verify entrypoint or the regression cases in evals/.
 
 For reviewers:
 - A blocking finding needs a concrete failing scenario inside the spec's input domain, and how to reproduce it.
