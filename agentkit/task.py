@@ -333,7 +333,7 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
         if checkout is not None:
             if not gitutil.is_clean(checkout):
                 raise GateFailure(f"{t.base} is checked out at {checkout} with uncommitted changes; "
-                                  f"commit or stash them, then `agent-task approve {t.id}`")
+                                  f"commit or stash them, then run `ageha approve {t.id}`")
             gitutil.git(checkout, "merge", "-q", "--ff-only", head)
         else:
             gitutil.git(repo, "update-ref", f"refs/heads/{t.base}", head, onto)

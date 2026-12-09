@@ -35,7 +35,8 @@ class Home(unittest.TestCase):
         self.cfg_path = self.home / "hygiene.json"
         self.write_cfg()
         self.env = {**os.environ, "HOME": str(self.home), "PATH": f"{self.home / 'bin'}:/usr/bin:/bin",
-                    "AGENT_HYGIENE_CONFIG": str(self.cfg_path), "AGENT_HYGIENE_STATE_DIR": str(self.home / "state")}
+                    "AGENT_HYGIENE_CONFIG": str(self.cfg_path), "AGENT_HYGIENE_STATE_DIR": str(self.home / "state"),
+                    "AGENT_OPTIMIZE_STATE_DIR": str(self.home / "optimize")}  # never the real pending report
         self.env.pop("AGENT_TO_AGENT", None)
         self._old = dict(os.environ)
         os.environ.update({k: self.env[k] for k in ("HOME", "PATH", "AGENT_HYGIENE_CONFIG")})

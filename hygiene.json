@@ -25,7 +25,8 @@
     "codex",
     "agy",
     "claude-qwen-automode-off",
-    "agent-trace"
+    "agent-trace",
+    "ageha"
   ],
   "subcommands": {
     "agent-task": [
@@ -45,6 +46,19 @@
       "setup",
       "check",
       "report"
+    ],
+    "ageha": [
+      "run",
+      "status",
+      "watch",
+      "approve",
+      "discard",
+      "history",
+      "stats",
+      "import",
+      "trace",
+      "hygiene",
+      "optimize"
     ]
   },
   "retired": {

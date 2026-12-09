@@ -66,7 +66,7 @@ def write_report(targets: list[Path], findings: list[str], today: dt.date) -> Pa
     report = STATE / f"review-{today.isoformat()}.md"
     prompt = PROMPT.format(targets="\n".join(f"- {t}" for t in targets) or "- （なし）",
                            findings="\n".join(f"- {f}" for f in findings) or "- （なし）")
-    cmd = [CLAUDE, "-p", "--output-format", "text", "--tools", "Bash,Read,Grep,Glob",
+    cmd = [CLAUDE, "-p", "--output-format", "text", "--strict-mcp-config", "--tools", "Bash,Read,Grep,Glob",
            "--allowedTools", "Bash,Read,Grep,Glob", "--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit"]
     if MODEL:
         cmd += ["--model", MODEL]

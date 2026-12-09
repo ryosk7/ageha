@@ -33,6 +33,11 @@ def main() -> int:
         if pending:
             parts.append(f"未確認のメモリ見直し案があります：{pending}。"
                          "最初の応答でユーザーにこのことを伝え、確認するか尋ねてください。")
+        from agentoptimize import core as optimize
+        report = optimize.pending()
+        if report:
+            parts.append(f"未確認のハーネス最適化レポートがあります：{report}。"
+                         "最初の応答でユーザーに伝え、確認後に `ageha optimize ack` を実行します。")
         if not parts:
             return 0
         print(json.dumps({"systemMessage": "agent-hygiene: " + " / ".join(p.splitlines()[0] for p in parts),
