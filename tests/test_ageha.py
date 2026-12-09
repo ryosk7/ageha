@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -134,6 +134,63 @@ class RecheckTest(AgehaFixture):
         self.assertEqual((rc, t.status.value), (0, "merged"), out)
         self.assertNotIn("human-approved", t.message)
         self.assertIn("# x", self.git("show", "main:calc.py"))
+
+
+class DiscardTest(AgehaFixture):
+    """`ageha discard`: one Japanese line instead of the pipeline's JSON, saying where the work was kept."""
+
+    def test_discard_says_where_the_work_went(self):
+        tid = self.waiting_task()
+        rc, out = self.ageha("discard", tid)
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.strip().startswith(f"破棄しました: {tid}"), out)
+        self.assertNotIn("{", out)  # the JSON report is not shown
+        t = self.store.load(tid)
+        self.assertEqual(t.status.value, "discarded")
+        self.assertTrue(t.final_patch and t.final_patch.endswith("final.patch"), out)
+        self.assertTrue(Path(t.final_patch).is_file())
+        self.assertIn(t.final_patch, out)  # stdout says where the work was saved
+        self.assertEqual(len(out.strip().splitlines()), 1)  # one line, not the JSON report
+
+    def test_discard_without_changes_says_there_was_nothing_to_save(self):
+        tid = self.waiting_task()
+        t = self.store.load(tid)
+        self.git("reset", "-q", "--hard", t.base_sha, cwd=Path(t.worktree))  # worktree matches the base
+        rc, out = self.ageha("discard", tid)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"破棄しました: {tid}", out)
+        self.assertIn("保存する変更はありませんでした", out)
+        self.assertNotIn("{", out)
+        self.assertEqual(self.store.load(tid).status.value, "discarded")
+
+    def test_discarding_twice_fails(self):
+        tid = self.waiting_task()
+        rc, _ = self.ageha("discard", tid)
+        self.assertEqual(rc, 0)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc, out = self.ageha("discard", tid)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("破棄できません:", err.getvalue())
+        self.assertEqual(self.store.load(tid).status.value, "discarded")
+
+    def test_discarding_an_unknown_task_fails(self):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc, _ = self.ageha("discard", "no-such-task")
+        self.assertEqual(rc, 2)
+        self.assertIn("破棄できません:", err.getvalue())
+
+    def test_argument_errors_and_help_via_argparse(self):
+        tid = self.waiting_task()
+        p = subprocess.run([str(AGEHA), "discard", tid, "extra"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        p = subprocess.run([str(AGEHA), "discard"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(self.store.load(tid).status.value, "needs_human")  # the task is unchanged
+        p = subprocess.run([str(AGEHA), "discard", "--help"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("usage: ageha discard", p.stdout)
 
 
 class StatusHistoryWatchTest(AgehaFixture):
