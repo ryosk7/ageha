@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Switch claude-qwen from auto mode to default mode once the client-side auto mode classifier ends.
+
+The claude binary carries 2027-01-15 next to its auto mode texts, and it warned that the client-side check
+(CLAUDE_CODE_AUTO_MODE_SERVER=0 with a local classifier model) ends then. The public docs do not state it,
+so the date is a parameter. Run daily-safe and idempotent by the systemd timer
+claude-qwen-automode-off.timer (Persistent=true, so a missed date runs at next boot).
+
+What it does, only when today >= cutoff and defaultMode is still "auto":
+  1. backs up settings.json to settings.json.bak-automode-YYYYMMDD
+  2. sets permissions.defaultMode to "default" (interactive sessions ask before acting)
+  3. removes CLAUDE_CODE_AUTO_MODE_MODEL / CLAUDE_CODE_AUTO_MODE_SERVER (dead after the cutoff)
+agent-task is unaffected: it passes explicit --permission-mode/--allowedTools to the implementer.
+
+  claude-qwen-automode-off [--cutoff YYYY-MM-DD] [--today YYYY-MM-DD] [--settings PATH] [--dry-run]
+Exit 0: switched, already switched, or not yet due. Exit 1: error (settings left untouched).
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+DEFAULT_CUTOFF = "2027-01-15"
+DEAD_ENV = ("CLAUDE_CODE_AUTO_MODE_MODEL", "CLAUDE_CODE_AUTO_MODE_SERVER")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="claude-qwen-automode-off")
+    ap.add_argument("--cutoff", default=os.environ.get("CLAUDE_QWEN_AUTOMODE_CUTOFF", DEFAULT_CUTOFF))
+    ap.add_argument("--today", default=None, help="override today's date (testing)")
+    ap.add_argument("--settings", type=Path, default=Path.home() / ".claude-qwen" / "settings.json")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    today = dt.date.fromisoformat(a.today) if a.today else dt.date.today()
+    cutoff = dt.date.fromisoformat(a.cutoff)
+
+    if today < cutoff:
+        print(f"not yet: today {today} < cutoff {cutoff}; nothing changed")
+        return 0
+    try:
+        settings = json.loads(a.settings.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"error: cannot read {a.settings}: {e}", file=sys.stderr)
+        return 1
+    perms = settings.setdefault("permissions", {})
+    if perms.get("defaultMode") != "auto":
+        print(f"already switched: defaultMode is {perms.get('defaultMode')!r}; nothing changed")
+        return 0
+
+    perms["defaultMode"] = "default"
+    env = settings.get("env") or {}
+    removed = [k for k in DEAD_ENV if env.pop(k, None) is not None]
+    text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    json.loads(text)  # never write something that does not parse
+    if a.dry_run:
+        print(f"dry run: would set defaultMode=default and remove {removed}")
+        return 0
+    backup = a.settings.with_name(f"{a.settings.name}.bak-automode-{today:%Y%m%d}")
+    shutil.copy2(a.settings, backup)
+    tmp = a.settings.with_name(a.settings.name + ".tmp")
+    tmp.write_text(text)
+    tmp.replace(a.settings)
+    print(f"switched {a.settings}: defaultMode auto -> default; removed {removed}; backup {backup}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

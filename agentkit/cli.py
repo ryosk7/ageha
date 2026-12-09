@@ -1,0 +1,112 @@
+"""agent-task: run a spec through implement -> verify -> adversarial review -> merge gate.
+
+  agent-task run [-C DIR] [--base BRANCH] [--mode local|github] SPEC.md
+  agent-task status [ID]           list tasks, or show one
+  agent-task approve ID            human approval (interactive terminal only)
+  agent-task discard ID            drop the branch/worktree (and close the PR)
+  agent-task stats                 outcomes, revert rate, recurring review findings
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from . import spec as specmod
+from . import store, task
+
+
+def _stats() -> int:
+    entries = list({e["id"]: e for e in store.ledger()}.values())  # last record per task wins
+    if not entries:
+        print("no finished tasks yet")
+        return 0
+    by_status = collections.Counter(e["status"] for e in entries)
+    print("outcomes:", dict(by_status))
+    merged = [e for e in entries if e["status"] == "merged" and e.get("merge_commit")]
+    reverted, unknown = 0, 0
+    for e in merged:
+        if not Path(e["repo"]).is_dir():
+            unknown += 1
+            continue
+        if e["mode"] == "github":
+            subprocess.run(["git", "-C", e["repo"], "fetch", "-q", "--all"], capture_output=True)
+        p = subprocess.run(["git", "-C", e["repo"], "log", "--all", "--format=%H",
+                            f"--grep=This reverts commit {e['merge_commit']}"], capture_output=True, text=True)
+        reverted += bool(p.stdout.strip())
+    if merged:
+        measured = len(merged) - unknown
+        print(f"merged: {len(merged)}, reverted: {reverted}" + (f", repo missing for {unknown}" if unknown else "")
+              + (f", revert rate: {reverted / measured:.1%}" if measured else ""))
+        print(f"auto-merged: {sum('human-approved' not in e['message'] for e in merged)}, "
+              f"human-approved: {sum('human-approved' in e['message'] for e in merged)}")
+    rounds = [len(e["rounds"]) for e in entries if e["rounds"]]
+    if rounds:
+        print(f"rounds per task: mean {sum(rounds) / len(rounds):.2f}, max {max(rounds)}")
+    cats = collections.Counter(f["category"] for e in entries for r in e["rounds"]
+                               for f in (r.get("review") or {}).get("findings", []) if f["severity"] == "blocking")
+    recurring = [(c, n) for c, n in cats.most_common() if n >= 3]
+    if recurring:
+        print("recurring blocking findings (candidates for a lint rule, type, or test):")
+        for c, n in recurring:
+            print(f"  {n}x {c}")
+    return 0
+
+
+def _status(task_id: str | None) -> int:
+    if task_id:
+        print((store.ROOT / "tasks" / task_id / "task.json").read_text())
+        return 0
+    for t in store.all_tasks():
+        print(f"{t.id}\t{t.status.value}\t{t.mode}\t{t.repo}\t{t.message[:80]}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="agent-task", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("spec", type=Path)
+    r.add_argument("-C", dest="dir", type=Path, default=Path("."))
+    r.add_argument("--base")
+    r.add_argument("--mode", choices=["local", "github"])
+    for name in ("approve", "discard"):
+        sub.add_parser(name).add_argument("id")
+    sub.add_parser("status").add_argument("id", nargs="?")
+    sub.add_parser("stats")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "run":
+        try:
+            s = specmod.parse(a.spec.read_text())
+        except (OSError, specmod.SpecError) as e:
+            print(f"agent-task: invalid spec: {e}", file=sys.stderr)
+            return 2
+        return task.run(a.dir, s, a.base, a.mode)
+    if a.cmd == "approve":
+        # Human-in-the-loop: agents run commands without a terminal, so they cannot approve.
+        if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("CLAUDECODE"):
+            print("agent-task approve must be run by a human in an interactive terminal "
+                  "(your own shell, e.g. a Rex pane; not from inside an agent)", file=sys.stderr)
+            return 2
+        t = store.load(a.id)
+        print(json.dumps({"task": t.id, "title": t.title, "status": t.status.value,
+                          "human_reasons": t.human_reasons, "worktree": t.worktree, "pr": t.pr_url}, indent=2, ensure_ascii=False))
+        if input(f"Review the diff first (git -C {t.worktree} show). Type the task id to approve: ").strip() != t.id:
+            print("not approved")
+            return 2
+        return task.approve(a.id)
+    if a.cmd == "discard":
+        return task.discard(a.id)
+    if a.cmd == "status":
+        return _status(a.id)
+    return _stats()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

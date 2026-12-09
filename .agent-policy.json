@@ -1,0 +1,19 @@
+{
+  "_comment": "Harness self-change policy. Paths that judge or constrain agents need a human (agent-task approve is user-only). Everything else may auto-merge after verify + adversarial review.",
+  "human_review": [
+    "hooks/**",
+    "agentkit/policy.py",
+    "agentkit/task.py",
+    "agentkit/agents.py",
+    "agentkit/reviewers.py",
+    "agentkit/spec.py",
+    "agentkit/verify.py",
+    "instructions/**",
+    "skills/**",
+    "hygiene.json",
+    "agentkit.json",
+    "bin/**",
+    "tests/fake_*.py",
+    ".gitignore"
+  ]
+}

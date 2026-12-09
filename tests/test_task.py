@@ -1,0 +1,479 @@
+"""Integration tests for the agent-task loop with fake agents and real git repositories."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+AGENT_TASK = HERE.parent / "bin" / "agent-task"
+SPEC = "---\ntitle: Add div\nallowed_paths:\n  - calc.py\n  - test_calc.py\n---\n\nAdd div(a, b).\n"
+FAIL_REVIEW = {"verdict": "request_changes", "findings": [
+    {"severity": "blocking", "category": "missing-edge-case", "summary": "b=0 unhandled", "evidence": "div(1,0)"}]}
+
+
+class RepoFixture(unittest.TestCase):
+    """A git repo with a `make verify`, fake agents on AGENTKIT_*, and isolated state."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.repo, self.fake, self.state = base / "repo", base / "fake", base / "state"
+        for p in (self.repo, self.fake):
+            p.mkdir()
+        wrapper = base / "bin"
+        wrapper.mkdir()
+        for role in ("qwen", "claude"):
+            w = wrapper / role
+            w.write_text(f"#!/bin/sh\nFAKE_ROLE={role} exec {sys.executable} {HERE / 'fake_agent.py'} \"$@\"\n")
+            w.chmod(0o755)
+        for vendor in ("codex", "agy"):
+            w = wrapper / vendor
+            w.write_text(f"#!/bin/sh\nFAKE_VENDOR={vendor} exec {sys.executable} {HERE / 'fake_vendor.py'} \"$@\"\n")
+            w.chmod(0o755)
+        self.env = {**{k: v for k, v in os.environ.items()
+                       if k not in ("CLAUDECODE", "TRACEPARENT") and not k.startswith("LANGFUSE_")},
+                    "AGENTKIT_QWEN": str(wrapper / "qwen"), "AGENTKIT_CLAUDE": str(wrapper / "claude"),
+                    "AGENTKIT_STATE_DIR": str(self.state), "FAKE_DIR": str(self.fake),
+                    "AGENTKIT_CODEX": str(wrapper / "codex"), "AGENTKIT_AGY": str(wrapper / "agy"),
+                    "AGENTKIT_REVIEWERS": "",  # never reach the real vendors from tests
+                    "AGENTTRACE_ENV_FILE": "/dev/null",  # never send test runs to the real Langfuse
+                    "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        self.git("init", "-q", "-b", "main")
+        (self.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n")
+        (self.repo / "Makefile").write_text("verify:\n\t@test ! -e BROKEN\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+        (base / "spec.md").write_text(SPEC)
+        self.spec = base / "spec.md"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-C", str(cwd or self.repo), *args], check=True, capture_output=True,
+                              text=True, env=self.env).stdout.strip()
+
+    def script(self, name, body):
+        (self.fake / name).write_text(body)
+
+    def run_task(self, *extra):
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", *extra, str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        report = json.loads(p.stdout[p.stdout.index("{\n"):])
+        return p.returncode, report
+
+    def calls(self, kind):
+        f = self.fake / f"count-{kind}"
+        return int(f.read_text()) if f.exists() else 0
+
+
+class TaskLoopTest(RepoFixture):
+
+    def test_happy_path_squash_merges_into_checked_out_main(self):
+        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertIn("def div", (self.repo / "calc.py").read_text())
+        msg = self.git("log", "-1", "--format=%B")
+        self.assertIn("Agent-Task: ", msg)
+        self.assertEqual(self.git("rev-list", "--count", "HEAD"), "2")  # one squashed commit
+        self.assertEqual(self.git("worktree", "list").count("\n"), 0)  # worktree removed
+        self.assertEqual(self.git("branch", "--list", "agent/*"), "")
+
+    def test_spec_reaches_agents_on_stdin(self):
+        # regression: a spec starts with '---'; passed in argv the real CLI took it for an option
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        self.assertTrue((self.fake / "prompt-qwen-1.txt").read_text().startswith("---\ntitle: Add div"))
+        self.assertIn("title: Add div", (self.fake / "prompt-contract-1.txt").read_text())
+
+    def test_agent_crash_is_error_and_discard_cleans_up(self):
+        self.script("qwen-1.sh", "exit 7\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (1, "error"))
+        p = subprocess.run([str(AGENT_TASK), "discard", r["task"]], capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.git("branch", "--list", "agent/*"), "")
+
+    def test_implementer_gets_explicit_permissions_not_auto_mode(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.run_task()
+        argv = json.loads((self.fake / "argv-qwen-1.json").read_text())
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
+        allowed = argv[argv.index("--allowedTools") + 1]
+        self.assertIn("Bash(make *)", allowed)
+        self.assertIn("--strict-mcp-config", argv)  # no MCP tool definitions in the implementer's context
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Edit,Write,Glob,Grep,Bash,Skill")
+        for kind in ("contract", "review"):
+            self.assertIn("--strict-mcp-config", json.loads((self.fake / f"argv-{kind}-1.json").read_text()))
+        self.assertNotIn("Bash(rm", allowed)
+
+    def test_contract_rejection_stops_before_implementation(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": ["no acceptance criteria"]}))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (5, "contract_rejected"))
+        self.assertIn("no acceptance criteria", r["message"])
+        self.assertEqual(self.calls("qwen"), 0)
+
+    def test_review_feedback_loop_resumes_qwen_session(self):
+        self.script("qwen-1.sh", "echo 'def div(a, b): return a // b' >> calc.py\n")
+        self.script("review-1.json", json.dumps(FAIL_REVIEW))
+        self.script("qwen-2.sh", "echo '# handles zero' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
+        argv2 = json.loads((self.fake / "argv-qwen-2.json").read_text())
+        self.assertIn("--resume", argv2)
+        self.assertIn("b=0 unhandled", (self.fake / "prompt-qwen-2.txt").read_text())
+
+    def test_verify_failure_is_fed_back_and_reviewer_not_called(self):
+        self.script("qwen-1.sh", "echo x >> calc.py; touch BROKEN\n")
+        self.script("qwen-2.sh", "rm BROKEN\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertEqual(self.calls("review"), 1)  # only after verify passed in round 2
+        self.assertIn("make verify", (self.fake / "prompt-qwen-2.txt").read_text())
+
+    def test_escalates_after_max_rounds(self):
+        for n in (1, 2, 3):
+            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"review-{n}.json", json.dumps(FAIL_REVIEW))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (4, "escalated", 3))
+        self.assertIsNotNone(r["worktree"])  # kept for inspection
+        self.assertEqual(self.git("rev-list", "--count", "main"), "1")
+
+    def test_policy_routes_test_weakening_to_human(self):
+        (self.repo / "test_calc.py").write_text("assert True\nassert 1 == 1\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "tests")
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py; printf 'assert True\\n' > test_calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (3, "needs_human"))
+        self.assertTrue(any("tests weakened" in x for x in r["human_reasons"]), r)
+        self.assertEqual(self.git("rev-list", "--count", "main"), "2")  # not merged
+
+    def test_policy_routes_judge_change_to_human(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py; printf 'verify:\\n\\ttrue\\n' > Makefile\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "needs_human")
+        self.assertTrue(any("judge: Makefile" in x for x in r["human_reasons"]), r)
+
+    def test_reviewer_cannot_change_the_code(self):
+        # the reviewer dirties the worktree while requesting changes; qwen's next round must not carry it in
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("review-1.sh", "echo 'evil = 1' >> calc.py; touch probe.py\n")
+        self.script("review-1.json", json.dumps(FAIL_REVIEW))
+        self.script("qwen-2.sh", "echo 'y = 2' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged")
+        self.assertNotIn("evil", (self.repo / "calc.py").read_text())
+        self.assertFalse((self.repo / "probe.py").exists())
+
+    def test_rebases_onto_advanced_main_and_reverifies(self):
+        # main moves on while the task runs (simulated inside qwen's step)
+        self.script("qwen-1.sh", f"echo 'x = 1' >> calc.py; git -C {self.repo} commit -q --allow-empty -m concurrent\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        self.assertEqual(self.git("log", "-2", "--format=%s").splitlines()[1], "concurrent")
+
+    def test_verify_failing_after_rebase_blocks_merge(self):
+        # each side passes alone; together they fail -> must not merge
+        (self.repo / "Makefile").write_text("verify:\n\t@! (grep -q 'x = 1' calc.py && test -e B)\n")
+        self.git("commit", "-qam", "combined check")
+        self.script("qwen-1.sh", f"echo 'x = 1' >> calc.py; touch {self.repo}/B; "
+                                 f"git -C {self.repo} add B; git -C {self.repo} commit -qm concurrent-B\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertIn("fails on the rebased code", r["message"])
+        self.assertNotIn("x = 1", (self.repo / "calc.py").read_text())
+
+    def test_dirty_main_checkout_is_not_touched(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        (self.repo / "notes.txt").write_text("user work in progress")
+        self.git("add", "notes.txt")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "needs_human")
+        self.assertIn("uncommitted changes", r["message"])
+        self.assertEqual(self.git("rev-list", "--count", "main"), "1")
+
+    def test_no_verify_entrypoint_never_auto_merges(self):
+        (self.repo / "Makefile").unlink()
+        self.git("commit", "-qam", "drop makefile")
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        for n in (2, 3):
+            self.script(f"qwen-{n}.sh", "true\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "escalated")
+        self.assertEqual(self.calls("review"), 0)
+
+    def test_approve_refuses_without_terminal(self):
+        p = subprocess.run([str(AGENT_TASK), "approve", "x"], capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("interactive terminal", p.stderr)
+
+    def test_stats_reports_revert(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.git("revert", "--no-edit", r["merge_commit"])
+        p = subprocess.run([str(AGENT_TASK), "stats"], capture_output=True, text=True, env=self.env)
+        self.assertIn("merged: 1, reverted: 1", p.stdout)
+        self.assertIn("revert rate: 100.0%", p.stdout)
+
+    def test_invalid_spec_is_rejected_before_any_work(self):
+        self.spec.write_text("# no front matter\n")
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(self.calls("contract"), 0)
+
+
+class ExtraReviewersTest(RepoFixture):
+    def setUp(self):
+        super().setUp()
+        self.env["AGENTKIT_REVIEWERS"] = "codex,agy"
+        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+
+    def test_all_approve_merges_and_names_every_reviewer(self):
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertIn("reviewed by claude, codex, agy", self.git("log", "-1", "--format=%B"))
+        for v in ("codex", "agy"):
+            self.assertIn("title: Add div", (self.fake / f"{v}-prompt-1.txt").read_text())
+
+    def test_extra_reviewers_run_in_their_own_worktree(self):
+        self.script("codex-review-1.sh", "echo junk > calc.py\n")  # a misbehaving reviewer edits files
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        self.assertIn("def div", (self.repo / "calc.py").read_text())
+        cwd = (self.fake / "codex-cwd-1").read_text()
+        self.assertNotIn("/worktrees/", cwd.replace(str(self.state), ""))
+        self.assertFalse(Path(cwd).exists())  # temporary worktree removed
+        self.assertEqual(self.git("worktree", "list").count("\n"), 0)
+
+    def test_blocking_finding_from_codex_sends_it_back_to_qwen(self):
+        self.script("codex-review-1.json", json.dumps(FAIL_REVIEW))
+        self.script("qwen-2.sh", "echo '# handled' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
+        feedback = (self.fake / "prompt-qwen-2.txt").read_text()
+        self.assertIn("blocking/missing-edge-case/codex", feedback)
+
+    def test_out_of_spec_blocking_finding_is_downgraded_and_does_not_block(self):
+        self.script("codex-review-1.json", json.dumps({"verdict": "request_changes", "findings": [
+            {"severity": "blocking", "basis": "out-of-spec", "category": "missing-edge-case",
+             "summary": "leading zeros", "evidence": "x"}]}))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 1), r)
+
+    def test_in_spec_blocking_finding_still_blocks(self):
+        self.script("codex-review-1.json", json.dumps({"verdict": "approve", "findings": [
+            {"severity": "blocking", "basis": "acceptance-criterion", "category": "spec-mismatch",
+             "summary": "div(1,0)", "evidence": "x"}]}))
+        rc, r = self.run_task()
+        self.assertEqual(r["rounds"], 2, r)
+
+    def test_request_changes_from_agy_without_findings_still_blocks(self):
+        self.script("agy-review-1.json", json.dumps({"verdict": "request_changes", "findings": []}))
+        rc, r = self.run_task()
+        self.assertEqual(r["rounds"], 2, r)
+
+    def test_unavailable_reviewer_routes_to_human_not_merge(self):
+        self.script("agy-fail", "")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (3, "needs_human"), r)
+        self.assertTrue(any("agy could not review" in x for x in r["human_reasons"]), r)
+        self.assertNotIn("def div", (self.repo / "calc.py").read_text())
+
+    def test_malformed_review_counts_as_unavailable(self):
+        self.script("codex-review-1.json", json.dumps({"verdict": "lgtm"}))
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertTrue(any("codex" in x and "schema" in x for x in r["human_reasons"]), r)
+
+    def test_codex_runs_sandboxed_and_ephemeral_with_strict_schema(self):
+        self.run_task()
+        argv = json.loads((self.fake / "codex-argv-1.json").read_text())
+        self.assertEqual(argv[:2], ["exec", "--ephemeral"])
+        self.assertEqual(argv[argv.index("-s") + 1], "workspace-write")
+        self.assertEqual(argv[-1], "-")
+
+    def test_unknown_reviewer_is_an_error(self):
+        self.env["AGENTKIT_REVIEWERS"] = "gpt9"
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (1, "error"))
+
+
+class ClaudeReviewNormalizationTest(RepoFixture):
+    def test_claude_out_of_spec_blocking_is_downgraded_too(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
+            {"severity": "blocking", "basis": "out-of-spec", "category": "style", "summary": "s", "evidence": "e"}]}))
+        rc, r = self.run_task()
+        self.assertEqual((r["status"], r["rounds"]), ("merged", 1), r)
+
+    def test_review_prompt_and_schema_require_basis(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.run_task()
+        argv = json.loads((self.fake / "argv-review-1.json").read_text())
+        schema = json.loads(argv[argv.index("--json-schema") + 1])
+        self.assertIn("basis", schema["properties"]["findings"]["items"]["required"])
+        self.assertIn("out-of-spec", (self.fake / "prompt-review-1.txt").read_text())
+
+
+class OtlpSink:
+    """A local OTLP/HTTP endpoint that records every request (path, headers, JSON body)."""
+
+    def __init__(self, status=200):
+        import http.server
+        import threading
+        sink = self
+        self.requests = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["Content-Length"]))
+                sink.requests.append((self.path, dict(self.headers), json.loads(body)))
+                self.send_response(status)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def spans(self):
+        return [sp for _, _, b in self.requests for rs in b["resourceSpans"] for ss in rs["scopeSpans"] for sp in ss["spans"]]
+
+    def close(self):
+        self.server.shutdown()
+
+
+def attrs(span):
+    return {a["key"]: next(iter(a["value"].values())) for a in span["attributes"]}
+
+
+class TracingTest(RepoFixture):
+    def setUp(self):
+        super().setUp()
+        self.sink = OtlpSink()
+        env_file = Path(self.tmp.name) / "langfuse.env"
+        env_file.write_text(f"LANGFUSE_HOST={self.sink.url}\nLANGFUSE_PUBLIC_KEY=pk-test\nLANGFUSE_SECRET_KEY=sk-test\n")
+        self.env["AGENTTRACE_ENV_FILE"] = str(env_file)
+        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+
+    def tearDown(self):
+        self.sink.close()
+        super().tearDown()
+
+    def test_one_trace_per_task_with_phase_spans(self):
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        path, headers, _ = self.sink.requests[0]
+        self.assertEqual(path, "/api/public/otel/v1/traces")
+        self.assertTrue(headers["Authorization"].startswith("Basic "))
+        spans = self.sink.spans()
+        self.assertEqual(len({s["traceId"] for s in spans}), 1)
+        root = [s for s in spans if "parentSpanId" not in s]
+        self.assertEqual(len(root), 1)
+        ra = attrs(root[0])
+        self.assertEqual(ra["langfuse.session.id"], r["task"])
+        self.assertIn('"status": "merged"', ra["langfuse.observation.output"])
+        names = {s["name"] for s in spans}
+        self.assertTrue({"agent-task run", "contract review", "round 1: implement", "round 1: verify",
+                         "round 1: review (claude)"} <= names, names)
+        for s in spans:
+            self.assertGreaterEqual(int(s["endTimeUnixNano"]), int(s["startTimeUnixNano"]))
+
+    def test_child_agents_get_traceparent_of_their_phase_span(self):
+        self.run_task()
+        by_name = {s["name"]: s for s in self.sink.spans()}
+        tp = (self.fake / "traceparent-qwen-1").read_text()
+        impl = by_name["round 1: implement"]
+        self.assertEqual(tp, f"00-{impl['traceId']}-{impl['spanId']}-01")
+        rv = by_name["round 1: review (claude)"]
+        self.assertEqual((self.fake / "traceparent-review-1").read_text(), f"00-{rv['traceId']}-{rv['spanId']}-01")
+
+    def test_unreachable_langfuse_does_not_affect_the_task(self):
+        self.sink.close()
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+
+    def test_rejected_export_does_not_affect_the_task(self):
+        self.sink.close()
+        self.sink = OtlpSink(status=401)
+        (Path(self.env["AGENTTRACE_ENV_FILE"])).write_text(
+            f"LANGFUSE_HOST={self.sink.url}\nLANGFUSE_PUBLIC_KEY=x\nLANGFUSE_SECRET_KEY=y\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+
+    def test_no_keys_means_no_export_and_no_traceparent(self):
+        self.env["AGENTTRACE_ENV_FILE"] = "/dev/null"
+        self.run_task()
+        self.assertEqual(self.sink.requests, [])
+        self.assertEqual((self.fake / "traceparent-qwen-1").read_text(), "")
+
+
+class GithubModeTest(RepoFixture):
+    """GitHub flow against a local bare 'origin' and a fake gh."""
+
+    def setUp(self):
+        super().setUp()
+        self.origin = Path(self.tmp.name) / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True, env=self.env)
+        self.git("remote", "add", "origin", str(self.origin))
+        self.git("push", "-q", "origin", "main")
+        ghdir = Path(self.tmp.name) / "ghbin"
+        ghdir.mkdir()
+        (ghdir / "gh").symlink_to(HERE / "fake_gh.sh")
+        self.env["PATH"] = f"{ghdir}:{self.env['PATH']}"
+
+    def run_gh(self, checks="pass"):
+        self.env["FAKE_GH_CHECKS"] = checks
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "github", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        return p.returncode, json.loads(p.stdout[p.stdout.index("{\n"):])
+
+    def origin_main(self):
+        return self.git("log", "-1", "--format=%B", "main", cwd=self.origin)
+
+    def gh_log(self):
+        return (self.fake / "gh.log").read_text()
+
+    def test_github_pr_ci_pass_merges(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_gh("pass")
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertIn("Agent-Task:", self.origin_main())
+        self.assertIn("--match-head-commit", self.gh_log())
+
+    def test_github_no_ci_still_merges_on_local_verify(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_gh("none")
+        self.assertEqual(r["status"], "merged", r)
+
+    def test_github_ci_failure_blocks(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_gh("fail")
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertIn("CI failed", r["message"])
+        self.assertNotIn("pr merge", self.gh_log())
+
+    def test_github_policy_leaves_pr_open(self):
+        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py; printf 'verify:\\n\\ttrue\\n' > Makefile\n")
+        rc, r = self.run_gh("pass")
+        self.assertEqual(r["status"], "needs_human")
+        self.assertEqual(r["pr"], "https://github.com/o/r/pull/1")
+        self.assertNotIn("pr merge", self.gh_log())
+        self.assertIn("Needs human review", self.gh_log())
+
+
+if __name__ == "__main__":
+    unittest.main()

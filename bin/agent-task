@@ -1,0 +1,4 @@
+#!/bin/sh
+# Entry point for agentkit (see ../agentkit/__init__.py). Resolves its own location, so it works from a symlink and with any $HOME.
+ROOT=$(dirname "$(dirname "$(readlink -f "$0")")")
+exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from agentkit.cli import main; sys.exit(main())' "$ROOT" "$@"

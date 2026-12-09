@@ -1,0 +1,6 @@
+# secrets: Langfuse keys live only on this machine
+langfuse.env
+*.env
+__pycache__/
+*.pyc
+*.bak*

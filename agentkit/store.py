@@ -1,0 +1,100 @@
+"""Task state on disk and the append-only ledger used for metrics.
+
+~/.local/state/agent-task/
+  tasks/<id>/task.json      current state of one task (rewritten atomically)
+  tasks/<id>/spec.md        the contract
+  tasks/<id>/logs/          raw agent transcripts (stdout/stderr)
+  tasks/<id>/scratch/       reviewer probe area (outside the repository)
+  worktrees/<id>/           isolated git worktree on branch agent/<id>
+  ledger.jsonl              one line per finished task (terminal status)
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import asdict, dataclass, field
+from enum import Enum
+from pathlib import Path
+
+ROOT = Path(os.environ.get("AGENTKIT_STATE_DIR")
+            or Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "agent-task")
+
+
+class Status(str, Enum):
+    RUNNING = "running"
+    CONTRACT_REJECTED = "contract_rejected"  # spec must be revised by the orchestrator
+    ESCALATED = "escalated"                  # MAX_ROUNDS without a clean review: a human decides
+    NEEDS_HUMAN = "needs_human"              # verified and approved, but the merge policy requires a human
+    MERGED = "merged"
+    DISCARDED = "discarded"
+    ERROR = "error"
+
+    @property
+    def terminal(self) -> bool:
+        return self in (Status.CONTRACT_REJECTED, Status.MERGED, Status.DISCARDED, Status.ERROR)
+
+
+@dataclass
+class Task:
+    id: str
+    repo: str
+    base: str
+    base_sha: str
+    mode: str  # "local" | "github"
+    title: str
+    status: Status = Status.RUNNING
+    branch: str = ""
+    worktree: str = ""
+    qwen_session: str | None = None
+    rounds: list[dict] = field(default_factory=list)
+    contract: dict | None = None
+    human_reasons: list[str] = field(default_factory=list)
+    merge_commit: str | None = None
+    pr_url: str | None = None
+    message: str = ""
+    created: float = field(default_factory=time.time)
+    updated: float = field(default_factory=time.time)
+
+    @property
+    def dir(self) -> Path:
+        return ROOT / "tasks" / self.id
+
+    def save(self) -> None:
+        self.updated = time.time()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.dir / "task.json.tmp"
+        tmp.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False, default=str))
+        tmp.replace(self.dir / "task.json")
+
+    def finish(self, status: Status, message: str = "") -> None:
+        self.status, self.message = status, message
+        self.save()
+        with (ROOT / "ledger.jsonl").open("a") as f:
+            f.write(json.dumps({**asdict(self), "status": status.value}, ensure_ascii=False, default=str) + "\n")
+
+
+def new_id(title: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:32] or "task"
+    return f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
+
+
+def load(task_id: str) -> Task:
+    f = ROOT / "tasks" / task_id / "task.json"
+    if not f.is_file():
+        raise KeyError(f"no such task: {task_id}")
+    d = json.loads(f.read_text())
+    d["status"] = Status(d["status"])
+    return Task(**d)
+
+
+def all_tasks() -> list[Task]:
+    base = ROOT / "tasks"
+    return [load(p.name) for p in sorted(base.iterdir())] if base.is_dir() else []
+
+
+def ledger() -> list[dict]:
+    f = ROOT / "ledger.jsonl"
+    return [json.loads(line) for line in f.read_text().splitlines() if line.strip()] if f.is_file() else []

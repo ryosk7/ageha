@@ -1,0 +1,69 @@
+{
+  "_comment": "agent-hygiene config. Budgets are bytes of always-loaded instructions (CLAUDE.md plus @imports, MEMORY.md index). Raising a budget is a deliberate human decision. Instructions were restructured on 2026-12-08: always-on core + role files, procedures in skills.",
+  "entrypoints": {
+    "~/.claude/CLAUDE.md": 2400,
+    "~/.claude-qwen/CLAUDE.md": 2400
+  },
+  "memory_globs": [
+    "~/.claude/projects/*/memory",
+    "~/.claude-qwen/projects/*/memory"
+  ],
+  "memory_index_budget": 4000,
+  "memory_max_age_days": 30,
+  "commands": [
+    "claude",
+    "claude-qwen",
+    "agent-task",
+    "agent-hygiene",
+    "rex",
+    "gh",
+    "git",
+    "make",
+    "npm",
+    "kubectl",
+    "opencode-local",
+    "codex",
+    "agy",
+    "claude-qwen-automode-off",
+    "agent-trace"
+  ],
+  "subcommands": {
+    "agent-task": [
+      "run",
+      "status",
+      "approve",
+      "discard",
+      "stats"
+    ],
+    "agent-hygiene": [
+      "check",
+      "review",
+      "touch",
+      "ack"
+    ],
+    "agent-trace": [
+      "setup",
+      "check",
+      "report"
+    ]
+  },
+  "retired": {
+    "qwen-impl": "replaced by `agent-task run` on 2026-12-08",
+    "ENGINEERING_PRINCIPLES.md": "dissolved on 2026-12-08 into instructions/core.md (always-on) and skills engineering-workflow / agent-task",
+    "roles/orchestrator.md": "replaced by instructions/role-orchestrator.md + skill agent-task on 2026-12-08",
+    "roles/implementer.md": "replaced by instructions/role-implementer.md on 2026-12-08",
+    "roles/communication.md": "merged into instructions/core.md on 2026-12-08",
+    "sync-olares-claudecode.sh": "retired on 2026-12-08; the Olares claudecode app is unused and runs stock config with the two opt-outs"
+  },
+  "runtime_prefixes": [
+    "~/.local/state/",
+    "~/.cache/",
+    "/tmp/"
+  ],
+  "deadline_horizon_days": 14,
+  "budget_warn_ratio": 0.9,
+  "review_checks": [],
+  "instruction_globs": [
+    "~/.config/agents/skills/*/SKILL.md"
+  ]
+}
