@@ -9,6 +9,8 @@
   ageha history ID             the task's recorded events
   ageha stats                  outcomes, revert rate, recurring findings
   ageha import                 load tasks from before the event log into it
+  ageha resume ID [--spec S]   continue a stopped task's saved work (optionally with an amended spec)
+  ageha setup [--check]        make this machine match the repository (launchers, Qwen proxy, hooks, venv)
   ageha trace|hygiene|optimize ...   the tracing, hygiene and optimizer tools
 """
 
@@ -141,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
             rest.remove("--tab")
             open_watch_tab()
         return agentkit_cli.main(["run", *rest])
-    if cmd in ("discard", "stats"):
+    if cmd in ("discard", "stats", "resume"):
         return agentkit_cli.main([cmd, *rest])
     if cmd == "status":
         return cmd_status(rest[0] if rest else None)
@@ -155,6 +157,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(views.history(rest[0]))
         return 0
+    if cmd == "setup":
+        from . import setup
+        return setup.main(rest)
     if cmd == "import":
         print(f"{events.import_legacy()} 件のタスクを出来事ログに取り込みました。")
         return 0
