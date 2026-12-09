@@ -51,19 +51,21 @@
       "status",
       "watch",
       "approve",
+      "recheck",
       "discard",
       "history",
       "stats",
       "import",
-      "trace",
-      "hygiene",
-      "optimize",
       "resume",
       "setup",
       "council",
       "compete",
       "eval",
-      "deps"
+      "deps",
+      "models",
+      "trace",
+      "hygiene",
+      "optimize"
     ]
   },
   "retired": {
