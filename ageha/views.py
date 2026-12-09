@@ -182,17 +182,20 @@ def phase(t: Task) -> str:
 
 def progress(tasks: list[Task]) -> str:
     lines = [f"ageha 進捗  {time.strftime('%H:%M:%S')}  （Ctrl-C で終了）", ""]
-    running = [t for t in tasks if t.status.value == "running"]
+    running = [t for t in tasks if t.status.value == "running" and assessment(t).state == "running"]
+    stale = [t for t in tasks if t.status.value == "running" and assessment(t).state == "stale"]
     if not running:
         lines.append("実行中のタスクはありません。")
     for t in running:
-        a = assessment(t)
-        lines += [f"■ {t.title}", f"   ID: {t.id}   開始から {ago(t.created)}"]
-        lines.append("   今: " + ("プロセスが消えています（`ageha status` で記録を直します）" if a.state == "stale" else phase(t)))
+        lines += [f"■ {t.title}", f"   ID: {t.id}   開始から {ago(t.created)}", "   今: " + phase(t)]
         act = qwen_activity(t)
         if act:
             lines.append("   " + act)
         lines += [f"   {round_line(r)}" for r in t.rounds if "review" in r or "verify_ok" in r]
+        lines.append("")
+    if stale:
+        lines.append("止まったまま記録が残っているもの（`ageha status` で直ります）:")
+        lines += [f"   {t.id}" for t in stale]
         lines.append("")
     waiting = [t for t in tasks if t.status.value == "needs_human"]
     if waiting:
