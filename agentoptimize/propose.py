@@ -58,8 +58,9 @@ def admissible(p: dict) -> str | None:
 
 
 def to_spec(p: dict, report: Path) -> str:
-    paths = "\n".join(f"  - {x}" for x in p["allowed_paths"])
-    return (f"---\ntitle: {p['title']}\nallowed_paths:\n{paths}\n---\n\n"
+    # JSON strings are valid YAML scalars: titles and paths with ':' or '#' stay intact
+    paths = "\n".join(f"  - {json.dumps(x, ensure_ascii=False)}" for x in p["allowed_paths"])
+    return (f"---\ntitle: {json.dumps(p['title'], ensure_ascii=False)}\nallowed_paths:\n{paths}\n---\n\n"
             f"## Goal\n{p['change']}\n\n## Why\n{p['problem']}\n\nEvidence ({report.name}): {p['evidence']}\n\n"
             f"Expected effect: {p['expected_effect']}\n\n## Out of scope\nTests, evals, the Makefile, policy and CI.\n")
 

@@ -221,7 +221,7 @@ class ProposeTest(unittest.TestCase):
 
     def test_admissible_proposals_become_specs_and_judge_paths_are_rejected(self):
         from agentoptimize import propose
-        good = {"title": "Shorter follow-up prompt", "problem": "p", "evidence": "retry rate 40%",
+        good = {"title": "proxy: shorter follow-up prompt # v2", "problem": "p", "evidence": "retry rate 40%",
                 "change": "trim FOLLOW_UP", "allowed_paths": ["agentkit/agents.py"], "expected_effect": "retry down"}
         bad = [{**good, "title": "Relax evals", "allowed_paths": ["evals/cases/x.json"]},
                {**good, "title": "Edit tests", "allowed_paths": ["tests/test_task.py"]},
@@ -233,6 +233,7 @@ class ProposeTest(unittest.TestCase):
         from agentkit.spec import parse
         spec = parse(written[0].read_text())
         self.assertEqual(list(spec.allowed_paths), ["agentkit/agents.py"])
+        self.assertEqual(spec.title, "proxy: shorter follow-up prompt # v2")  # a ':' in the title stays valid YAML
         self.assertIn("retry rate 40%", written[0].read_text())
         prompt = (self.fake / "prompt-propose-1.txt").read_text()
         self.assertIn("retry rate 40% (+20)", prompt)
