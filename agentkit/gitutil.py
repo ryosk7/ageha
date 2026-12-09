@@ -35,14 +35,35 @@ def is_clean(cwd: Path) -> bool:
     return git(cwd, "status", "--porcelain") == ""
 
 
+AGENT_NAME, AGENT_EMAIL = "agent-task", "agent-task@localhost"
+CO_AUTHOR_TRAILER = f"Co-authored-by: {AGENT_NAME} <{AGENT_EMAIL}>"
+
+
+def identity_args(cwd: Path) -> list[str]:
+    """Commit as the repository's configured user (the agent is credited as co-author in the message);
+    fall back to the agent identity when the repository has no user configured."""
+    if git(cwd, "config", "user.email", check=False) and git(cwd, "config", "user.name", check=False):
+        return []
+    return ["-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}"]
+
+
+def with_trailer(message: str) -> str:
+    return message if CO_AUTHOR_TRAILER in message else f"{message.rstrip()}\n\n{CO_AUTHOR_TRAILER}"
+
+
 def commit_all(cwd: Path, message: str) -> bool:
     """Stage everything and commit. Returns False if there was nothing to commit."""
     git(cwd, "add", "-A")
     if git(cwd, "diff", "--cached", "--name-only") == "":
         return False
-    git(cwd, "-c", "user.name=agent-task", "-c", "user.email=agent-task@localhost",
-        "commit", "-q", "--no-verify", "-m", message)
+    git(cwd, *identity_args(cwd), "commit", "-q", "--no-verify", "-m", with_trailer(message))
     return True
+
+
+def patch(cwd: Path, base: str) -> str:
+    """Everything in the worktree relative to `base`, committed or not, untracked files included."""
+    git(cwd, "add", "-A")
+    return git(cwd, "diff", "--cached", "--binary", base)
 
 
 def discard_changes(cwd: Path) -> None:

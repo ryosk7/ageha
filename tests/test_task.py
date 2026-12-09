@@ -14,7 +14,13 @@ from agentkit.agents import CONTRACT_PROMPT, normalize_contract  # noqa: E402
 AGENT_TASK = HERE.parent / "bin" / "agent-task"
 SPEC = "---\ntitle: Add div\nallowed_paths:\n  - calc.py\n  - test_calc.py\n---\n\nAdd div(a, b).\n"
 FAIL_REVIEW = {"verdict": "request_changes", "findings": [
-    {"severity": "blocking", "category": "missing-edge-case", "summary": "b=0 unhandled", "evidence": "div(1,0)"}]}
+    {"severity": "blocking", "category": "missing-edge-case", "summary": "b=0 unhandled", "evidence": "div(1,0)",
+     "reproduction": "python3 -c 'import calc; calc.div(1, 0)' -> ZeroDivisionError"}]}
+
+
+def fail_review(n_blocking: int) -> dict:
+    return {"verdict": "request_changes", "findings": [{**FAIL_REVIEW["findings"][0], "summary": f"problem {i}"}
+                                                       for i in range(n_blocking)]}
 
 
 class RepoFixture(unittest.TestCase):
@@ -184,13 +190,31 @@ class TaskLoopTest(RepoFixture):
         self.assertIn("make verify", (self.fake / "prompt-qwen-2.txt").read_text())
 
     def test_escalates_after_max_rounds(self):
+        for n, blocking in ((1, 3), (2, 2), (3, 1)):  # converging, so only the round limit stops it
+            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"review-{n}.json", json.dumps(fail_review(blocking)))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"], r["stop_reason"]), (4, "escalated", 3, "max_rounds"))
+        self.assertIsNotNone(r["worktree"])  # kept for inspection
+        self.assertIn("# try 3", Path(r["final_patch"]).read_text())  # the work is also saved as a patch
+        self.assertEqual(self.git("rev-list", "--count", "main"), "1")
+
+    def test_stops_early_when_blocking_findings_do_not_decrease(self):
         for n in (1, 2, 3):
             self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
-            self.script(f"review-{n}.json", json.dumps(FAIL_REVIEW))
+            self.script(f"review-{n}.json", json.dumps(fail_review(2)))
         rc, r = self.run_task()
-        self.assertEqual((rc, r["status"], r["rounds"]), (4, "escalated", 3))
-        self.assertIsNotNone(r["worktree"])  # kept for inspection
-        self.assertEqual(self.git("rev-list", "--count", "main"), "1")
+        self.assertEqual((rc, r["status"], r["rounds"], r["stop_reason"]), (4, "escalated", 2, "no_progress"), r)
+        self.assertEqual(self.calls("qwen"), 2)  # the third round was not spent
+
+    def test_blocking_without_reproduction_does_not_block(self):
+        self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
+            {**FAIL_REVIEW["findings"][0], "basis": "spec", "reproduction": "  "}]}))
+        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 1), r)
+        f = self.task_state(r)["rounds"][0]["review"]["findings"][0]
+        self.assertEqual((f["severity"], f["downgraded"]), ("minor", "blocking needs a reproduction"))
 
     def test_policy_routes_test_weakening_to_human(self):
         (self.repo / "test_calc.py").write_text("assert True\nassert 1 == 1\n")
@@ -336,7 +360,7 @@ class ContractNormalizationTest(unittest.TestCase):
             self.assertEqual(normalize_contract(result), {"agree": True, "issues": [], "advice": []})
 
     def test_contract_prompt_formats_spec_with_braces(self):
-        CONTRACT_PROMPT.format(spec="x {y}")  # must not raise: the template has no stray braces
+        CONTRACT_PROMPT.format(brief="", spec="x {y}")  # must not raise: the template has no stray braces
 
 
 class ExtraReviewersTest(RepoFixture):
@@ -381,6 +405,7 @@ class ExtraReviewersTest(RepoFixture):
     def test_in_spec_blocking_finding_still_blocks(self):
         self.script("codex-review-1.json", json.dumps({"verdict": "approve", "findings": [
             {"severity": "blocking", "basis": "acceptance-criterion", "category": "spec-mismatch",
+             "reproduction": "python3 -c 'import calc; print(calc.div(7, 2))' -> 3, expected 3.5",
              "summary": "div(1,0)", "evidence": "x"}]}))
         rc, r = self.run_task()
         self.assertEqual(r["rounds"], 2, r)

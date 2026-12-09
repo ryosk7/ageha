@@ -17,7 +17,15 @@ TIMEOUT_S = int(os.environ.get("AGENTKIT_AGENT_TIMEOUT", "3600"))
 
 
 class AgentError(RuntimeError):
-    pass
+    """kind: "timeout" | "output_cap" (a single response hit the output-token cap) | "agent_error"."""
+
+    def __init__(self, message: str, kind: str = "agent_error"):
+        super().__init__(message)
+        self.kind = kind
+
+
+BRIEF_FILE = "AGENT_BRIEF.md"   # short, human-written project brief given to every agent (docs/ARCHITECTURE.md)
+BRIEF_MAX_CHARS = 6000
 
 
 # Explicit permissions for the implementer, so it never depends on claude-qwen's interactive defaultMode
@@ -54,7 +62,7 @@ REVIEWER_ROLE = """ROLE OVERRIDE: you are the independent REVIEWER in agent-task
 precedence over any role file in CLAUDE.md. Do not delegate, do not call agent-task or claude-qwen, and do not edit
 files in the repository. You have no stake in the work; your job is to find what is wrong with it."""
 
-CONTRACT_PROMPT = """Review this task spec BEFORE implementation (a "sprint contract"). Approve only if an implementer with no
+CONTRACT_PROMPT = """{brief}Review this task spec BEFORE implementation (a "sprint contract"). Approve only if an implementer with no
 other context could build it and a reviewer could objectively verify it:
 - goal and expected behaviour are unambiguous
 - acceptance criteria are concrete and checkable (inputs -> outputs, commands to run)
@@ -71,7 +79,7 @@ implementer, which may ignore it).
 SPEC:
 {spec}"""
 
-REVIEW_PROMPT = """Adversarially review the implementation of the spec below. Assume it is wrong until evidence says otherwise.
+REVIEW_PROMPT = """{brief}Adversarially review the implementation of the spec below. Assume it is wrong until evidence says otherwise.
 The deterministic checks (`{verify}`) already pass; look for what they miss.
 - Read the full diff (`git diff {base}...HEAD`) and the surrounding code.
 - Check every acceptance criterion against actual behaviour: run the code, try boundary and hostile inputs, and run
@@ -84,6 +92,11 @@ basis: what the finding violates - "acceptance-criterion", "spec" (behaviour the
 severity: "blocking" = must be fixed before merge; "minor" = worth noting, does not block. Only a violation of
 the spec, a regression or a security problem may block; an "out-of-spec" finding is always minor (suggest a
 spec change instead), because demanding unspecified behaviour pushes the implementer into scope creep.
+A blocking finding needs a realistic failure: an input inside the spec's input domain (as a real caller would
+send it) and the wrong result it produces. Put that in "reproduction" (a command or a call and its observed
+output). Inputs the spec declares out of scope, pathological values no real caller produces (huge ints,
+overridden __eq__, NaN where the source cannot produce it), style and taste are minor; leave "reproduction"
+empty for minor findings. Without a reproduction a blocking finding is downgraded to minor automatically.
 category: a short kebab-case class of the problem (e.g. missing-edge-case, weak-test, scope-creep) used to find
 recurring problems that should become lint rules or tests.
 verdict: "approve" only if there are no blocking findings.
@@ -92,11 +105,12 @@ SPEC:
 {spec}"""
 
 FINDING = {"type": "object", "additionalProperties": False,
-           "required": ["severity", "basis", "category", "summary", "evidence"],
+           "required": ["severity", "basis", "category", "summary", "evidence", "reproduction"],
            "properties": {"severity": {"enum": ["blocking", "minor"]},
                           "basis": {"enum": ["acceptance-criterion", "spec", "regression", "security", "out-of-spec"]},
                           "category": {"type": "string"},
-                          "summary": {"type": "string"}, "evidence": {"type": "string"}}}
+                          "summary": {"type": "string"}, "evidence": {"type": "string"},
+                          "reproduction": {"type": "string"}}}
 CONTRACT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["agree", "issues"],
                    "properties": {"agree": {"type": "boolean"},
                                   "issues": {"type": "array", "items": {
@@ -136,7 +150,7 @@ def _run(cmd: list[str], prompt: str, cwd: Path, log_path: Path) -> Reply:
         p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, input=prompt, timeout=TIMEOUT_S,
                            env=child_env())
     except subprocess.TimeoutExpired as e:
-        raise AgentError(f"{cmd[0]} timed out after {TIMEOUT_S}s") from e
+        raise AgentError(f"{cmd[0]} timed out after {TIMEOUT_S}s", "timeout") from e
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(f"$ {' '.join(cmd[:2])} ... (prompt on stdin)\n--- prompt\n{prompt}\n--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}")
     lines = [line for line in p.stdout.strip().splitlines() if line.startswith("{")]
@@ -147,7 +161,9 @@ def _run(cmd: list[str], prompt: str, cwd: Path, log_path: Path) -> Reply:
     except json.JSONDecodeError as e:
         raise AgentError(f"{cmd[0]} printed invalid JSON; see {log_path}") from e
     if d.get("is_error"):
-        raise AgentError(f"{cmd[0]} reported an error: {str(d.get('result'))[:500]}; see {log_path}")
+        text = str(d.get("result"))
+        kind = "output_cap" if "output token maximum" in text or "max_output_tokens" in text else "agent_error"
+        raise AgentError(f"{cmd[0]} reported an error: {text[:500]}; see {log_path}", kind)
     usage = {k: d.get(k) for k in ("usage", "total_cost_usd", "duration_ms", "duration_api_ms", "num_turns")}
     tracing.annotate(**tracing.usage_attrs(usage), **tracing.metadata(agent_session=d.get("session_id")))
     return Reply(d.get("session_id"), d.get("result") or "", d.get("structured_output"), str(log_path), usage)
@@ -174,16 +190,27 @@ def _review(worktree: Path, prompt: str, schema: dict, log_path: Path, scratch: 
     return reply.structured
 
 
-def review_contract(worktree: Path, spec_text: str, log_path: Path, scratch: Path) -> dict:
-    return normalize_contract(_review(worktree, CONTRACT_PROMPT.format(spec=spec_text), CONTRACT_SCHEMA, log_path, scratch))
+def brief_section(brief: str | None) -> str:
+    """The project brief as a prompt preamble ("" when the repository has none)."""
+    if not brief or not brief.strip():
+        return ""
+    text = brief.strip()[:BRIEF_MAX_CHARS]
+    return f"PROJECT BRIEF (what this project values; from {BRIEF_FILE}):\n{text}\n\n"
 
 
-def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Path) -> str:
-    return REVIEW_PROMPT.format(spec=spec_text, base=base, verify=verify_label, scratch=scratch)
+def review_contract(worktree: Path, spec_text: str, log_path: Path, scratch: Path, brief: str | None = None) -> dict:
+    prompt = CONTRACT_PROMPT.format(brief=brief_section(brief), spec=spec_text)
+    return normalize_contract(_review(worktree, prompt, CONTRACT_SCHEMA, log_path, scratch))
 
 
-def review_code(worktree: Path, spec_text: str, base: str, verify_label: str, log_path: Path, scratch: Path) -> dict:
-    prompt = code_review_prompt(spec_text, base, verify_label, scratch)
+def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Path, brief: str | None = None) -> str:
+    return REVIEW_PROMPT.format(brief=brief_section(brief), spec=spec_text, base=base, verify=verify_label,
+                                scratch=scratch)
+
+
+def review_code(worktree: Path, spec_text: str, base: str, verify_label: str, log_path: Path, scratch: Path,
+                brief: str | None = None) -> dict:
+    prompt = code_review_prompt(spec_text, base, verify_label, scratch, brief)
     return normalize_review(_review(worktree, prompt, REVIEW_SCHEMA, log_path, scratch))
 
 
@@ -209,10 +236,17 @@ def normalize_contract(result: dict) -> dict:
 
 def normalize_review(result: dict) -> dict:
     """Enforce what the schema cannot express, identically for every reviewer:
-    an out-of-spec finding never blocks; a blocking finding forces request_changes."""
-    findings = [{**f, "severity": "minor", "downgraded": "out-of-spec cannot block"}
-                if f.get("severity") == "blocking" and f.get("basis") == "out-of-spec" else f
-                for f in result["findings"]]
+    an out-of-spec finding never blocks, a blocking finding needs a reproduction, and a blocking finding
+    forces request_changes."""
+    def calibrated(f: dict) -> dict:
+        if f.get("severity") != "blocking":
+            return f
+        if f.get("basis") == "out-of-spec":
+            return {**f, "severity": "minor", "downgraded": "out-of-spec cannot block"}
+        if not str(f.get("reproduction") or "").strip():
+            return {**f, "severity": "minor", "downgraded": "blocking needs a reproduction"}
+        return f
+    findings = [calibrated(f) for f in result["findings"]]
     verdict = result["verdict"]
     if any(f["severity"] == "blocking" for f in findings):
         verdict = "request_changes"

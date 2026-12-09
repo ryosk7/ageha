@@ -7,11 +7,13 @@ Exit codes of `run` / `approve`: 0 merged, 3 needs a human (verified, policy say
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 
-from . import agents, gitutil, policy, reviewers, store, tracing, verify
+from . import agents, decide, events, gitutil, pins, policy, reviewers, store, tracing, verify
 from .spec import Spec
 from .store import Status, Task
 
@@ -83,6 +85,47 @@ def _cleanup(t: Task, delete_branch: bool) -> None:
 
 # ---------------------------------------------------------------- loop
 
+def _brief(repo: Path, sha: str) -> str | None:
+    """The project brief as of the base commit (never the worktree's copy, which the implementer can edit)."""
+    p = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{agents.BRIEF_FILE}"], capture_output=True, text=True)
+    return p.stdout if p.returncode == 0 else None
+
+
+class Interrupted(BaseException):
+    """SIGTERM / SIGHUP during a run (e.g. an outer `timeout`): stop cleanly and keep the work."""
+
+
+def _on_signal(signum, _frame):
+    raise Interrupted(signal.Signals(signum).name)
+
+
+def _save_patch(t: Task) -> None:
+    wt = Path(t.worktree)
+    if not wt.is_dir():
+        return
+    try:
+        text = gitutil.patch(wt, t.base_sha)
+    except gitutil.GitError:
+        return
+    if text:
+        f = t.dir / "final.patch"
+        f.write_text(text + "\n")
+        t.final_patch = str(f)
+
+
+def _stop(t: Task, reason: str, status: Status, message: str) -> int:
+    """Every non-merge ending goes through here: typed reason, work saved as a patch, event recorded."""
+    _save_patch(t)
+    t.stop_reason = reason
+    if status.terminal:
+        t.finish(status, message)
+    else:
+        t.status, t.message = status, message
+        t.save()
+    events.append(t.id, "stopped", reason=reason, status=status.value, message=message, final_patch=t.final_patch)
+    return _report(t)
+
+
 def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None) -> int:
     repo = gitutil.toplevel(repo_dir)
     base = base or gitutil.current_branch(repo)
@@ -92,108 +135,160 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None) -> int:
     mode = mode or detect_mode(repo)
     t = Task(id=store.new_id(spec.title), repo=str(repo), base=base, base_sha=base_sha, mode=mode, title=spec.title)
     t.branch, t.worktree = f"agent/{t.id}", str(store.ROOT / "worktrees" / t.id)
+    t.pid = os.getpid()
     t.dir.mkdir(parents=True, exist_ok=True)
     (t.dir / "spec.md").write_text(spec.raw)
     scratch = t.dir / "scratch"
     scratch.mkdir(exist_ok=True)
     t.save()
+    events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
+                  spec_digest=pins.digest(spec.raw), pid=t.pid)
     _say(f"task {t.id} ({mode}) on {base}@{base_sha[:8]}; state: {t.dir}")
     tracing.begin(t.id, spec.title, mode).open_root("agent-task run", "agent", input=spec.raw,
                                                    **tracing.metadata(repo=str(repo), base=base))
-
+    previous = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        gitutil.git(repo, "worktree", "add", "-q", "-b", t.branch, t.worktree, base_sha)
-        wt = Path(t.worktree)
+        return _loop(t, spec, repo, base_sha, scratch)
+    except Interrupted as e:
+        return _stop(t, "interrupted", Status.ERROR, f"interrupted by {e}; work saved, worktree kept")
+    except agents.AgentError as e:
+        return _stop(t, e.kind, Status.ERROR, f"AgentError: {e}")
+    except (gitutil.GitError, GateFailure, OSError) as e:
+        return _stop(t, "gate_failure" if isinstance(e, GateFailure) else "error", Status.ERROR,
+                     f"{type(e).__name__}: {e}")
+    finally:
+        for s, h in previous.items():
+            signal.signal(s, h)
 
+
+def _loop(t: Task, spec: Spec, repo: Path, base_sha: str, scratch: Path) -> int:
+    gitutil.git(repo, "worktree", "add", "-q", "-b", t.branch, t.worktree, base_sha)
+    wt = Path(t.worktree)
+    brief = _brief(repo, base_sha)
+
+    pinned_by = pins.lookup(spec.raw)
+    if pinned_by:
+        _say(f"contract review skipped (accepted earlier in {pinned_by})")
+        t.contract = {"agree": True, "issues": [], "advice": [], "pinned_by": pinned_by}
+        events.append(t.id, "contract_pinned", pinned_by=pinned_by)
+    else:
         _say("contract review (independent claude)...")
         with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer="claude")):
-            t.contract = agents.review_contract(wt, spec.raw, t.dir / "logs" / "contract.txt", scratch)
+            t.contract = agents.review_contract(wt, spec.raw, t.dir / "logs" / "contract.txt", scratch, brief)
             tracing.annotate(output=t.contract)
-        t.save()
-        if not t.contract["agree"]:
-            _cleanup(t, delete_branch=True)
-            t.finish(Status.CONTRACT_REJECTED, "revise the spec: " + "; ".join(t.contract["issues"]))
-            return _report(t)
+        events.append(t.id, "contract_reviewed", **t.contract)
+        if t.contract["agree"]:
+            pins.record(spec.raw, t.id)
+    t.save()
+    if not t.contract["agree"]:
+        _cleanup(t, delete_branch=True)
+        t.stop_reason = "contract_rejected"
+        t.finish(Status.CONTRACT_REJECTED, "revise the spec: " + "; ".join(t.contract["issues"]))
+        events.append(t.id, "stopped", reason="contract_rejected", status=t.status.value, message=t.message)
+        return _report(t)
 
-        prompt = spec.raw
-        if t.contract["advice"]:
-            prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
-        for n in range(1, MAX_ROUNDS + 1):
-            rnd: dict = {"round": n}
-            t.rounds.append(rnd)
-            _say(f"round {n}/{MAX_ROUNDS}: implementing (claude-qwen)...")
-            with tracing.phase(f"round {n}: implement", "agent", input=prompt, **tracing.metadata(agent="claude-qwen", round=n)):
+    prompt = agents.brief_section(brief) + spec.raw
+    if t.contract["advice"]:
+        prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
+    for n in range(1, MAX_ROUNDS + 1):
+        rnd: dict = {"round": n}
+        t.rounds.append(rnd)
+        _say(f"round {n}/{MAX_ROUNDS}: implementing (claude-qwen)...")
+        with tracing.phase(f"round {n}: implement", "agent", input=prompt, **tracing.metadata(agent="claude-qwen", round=n)):
+            try:
                 reply = agents.implement(wt, prompt, t.dir / "logs" / f"qwen-{n}.txt", resume=t.qwen_session)
-                tracing.annotate(output=reply.text[-4000:])
-            t.qwen_session = reply.session_id or t.qwen_session
-            rnd["qwen_report"] = reply.text[-4000:]
-            gitutil.commit_all(wt, f"agent-task {t.id} round {n}")
-            t.save()
-            if gitutil.rev(wt, "HEAD") == base_sha:
-                rnd["outcome"] = "no changes"
-                prompt = "You made no changes to the repository. Implement the spec now."
-                continue
-
-            with tracing.phase(f"round {n}: verify", "tool", **tracing.metadata(round=n)):
-                v = verify.run(wt)
-                tracing.annotate(output=v.summary, **tracing.metadata(ok=v.ok, command=v.label),
-                                 level=None if v.ok else "WARNING")
-            rnd.update(verify_ok=v.ok, verify_label=v.label, verify_summary=v.summary)
-            if not v.ok:
-                rnd["outcome"] = "verify failed"
-                t.save()
-                _say(f"round {n}: {v.label} failed ({v.summary})")
-                prompt = (f"Deterministic verification `{v.label}` failed ({v.summary}). Fix the cause; do not "
-                          f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}")
-                continue
-
-            when_ = reviewers.review_when()
-            extra = reviewers.configured()
-            ch = gitutil.changes(wt, base_sha)
-            extra_globs = policy.parse_extra_globs(_base_policy_text(repo, base_sha))
-            risks = policy.risk_reasons(ch, gitutil.diff(wt, base_sha), spec.allowed_paths, extra_globs)
-            ran_before = any(r.get("extra_review", {}).get("ran") for r in t.rounds if r is not rnd)
-            run_extra = bool(extra) and (when_ == "always" or bool(risks) or ran_before)
-            if run_extra:
-                run_reasons = risks or (["ran in an earlier round"] if ran_before else ["extra_review_when=always"])
-            else:
-                run_reasons = []
-            rnd["extra_review"] = {"ran": run_extra, "reasons": run_reasons}
-            _say(f"round {n}: adversarial review (independent claude{''.join(', ' + e for e in extra if run_extra)})...")
-            with tracing.phase(f"round {n}: review (claude)", "evaluator", **tracing.metadata(reviewer="claude", round=n)):
-                review = agents.review_code(wt, spec.raw, base_sha, v.label, t.dir / "logs" / f"review-{n}.txt", scratch)
-                tracing.annotate(output=review)
-            if run_extra:
-                review_prompt = agents.code_review_prompt(spec.raw, base_sha, v.label, scratch)
-                with tracing.phase(f"round {n}: review ({', '.join(extra)})", "evaluator",
-                                   **tracing.metadata(reviewers=extra, round=n)):
-                    results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch)
-                    tracing.annotate(output=results, level="WARNING" if any(isinstance(r, str) for r in results.values()) else None)
-                review = reviewers.merge(review, results)
-                for name, why in review.get("unavailable", {}).items():
-                    _say(f"round {n}: reviewer {name} unavailable: {why}")
-            elif extra:
-                _say(f"round {n}: extra reviewers skipped (low risk)")
-            if not gitutil.is_clean(wt):
-                gitutil.discard_changes(wt)
-                rnd["note"] = "reviewer modified the worktree; its changes were discarded"
-            rnd["review"] = review
-            rnd["outcome"] = review["verdict"]
-            tracing.annotate_round(n, review)
-            t.save()
-            if review["verdict"] == "approve":
-                return _finalize(t, spec, approved_by_human=False)
-            _say(f"round {n}: changes requested ({sum(f['severity'] == 'blocking' for f in review['findings'])} blocking)")
-            prompt = _feedback_from_review(review)
-
-        t.status, t.message = Status.ESCALATED, (
-            f"no clean review after {MAX_ROUNDS} rounds; inspect {t.worktree}, then revise the spec "
-            f"(new task) or `agent-task discard {t.id}`")
+            finally:
+                gitutil.commit_all(wt, f"agent-task {t.id} round {n}")  # keep partial work even when the agent fails
+            tracing.annotate(output=reply.text[-4000:])
+        t.qwen_session = reply.session_id or t.qwen_session
+        rnd["qwen_report"] = reply.text[-4000:]
         t.save()
-        return _report(t)
-    except (agents.AgentError, gitutil.GitError, GateFailure, OSError) as e:
-        t.finish(Status.ERROR, f"{type(e).__name__}: {e}")
-        return _report(t)
+        events.append(t.id, "implemented", round=n, session=reply.session_id, usage=reply.usage,
+                      head=gitutil.rev(wt, "HEAD"))
+        if gitutil.rev(wt, "HEAD") == t.base_sha:
+            rnd["outcome"] = "no changes"
+            d = decide.after_round(t.rounds, MAX_ROUNDS)
+            events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
+            if d.action == decide.STOP:
+                return _stop(t, d.reason, Status.ESCALATED, d.detail)
+            prompt = "You made no changes to the repository. Implement the spec now."
+            continue
+
+        with tracing.phase(f"round {n}: verify", "tool", **tracing.metadata(round=n)):
+            v = verify.run(wt)
+            tracing.annotate(output=v.summary, **tracing.metadata(ok=v.ok, command=v.label),
+                             level=None if v.ok else "WARNING")
+        rnd.update(verify_ok=v.ok, verify_label=v.label, verify_summary=v.summary)
+        events.append(t.id, "verified", round=n, ok=v.ok, label=v.label, summary=v.summary)
+        if not v.ok:
+            rnd["outcome"] = "verify failed"
+            t.save()
+            _say(f"round {n}: {v.label} failed ({v.summary})")
+            d = decide.after_round(t.rounds, MAX_ROUNDS)
+            events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
+            if d.action == decide.STOP:
+                return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; last verify failed ({v.summary})")
+            prompt = (f"Deterministic verification `{v.label}` failed ({v.summary}). Fix the cause; do not "
+                      f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}")
+            continue
+
+        review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief)
+        rnd["review"] = review
+        rnd["outcome"] = review["verdict"]
+        tracing.annotate_round(n, review)
+        t.save()
+        events.append(t.id, "reviewed", round=n, verdict=review["verdict"], reviewers=review.get("reviewers"),
+                      blocking=decide.blocking_count(rnd), findings=review["findings"],
+                      unavailable=review.get("unavailable"))
+        d = decide.after_round(t.rounds, MAX_ROUNDS)
+        events.append(t.id, "decided", round=n, action=d.action, reason=d.reason, detail=d.detail)
+        if d.action == decide.MERGE:
+            return _finalize(t, spec, approved_by_human=False)
+        if d.action == decide.STOP:
+            _say(f"round {n}: stopping ({d.reason}): {d.detail}")
+            return _stop(t, d.reason, Status.ESCALATED,
+                         f"{d.detail}; inspect {t.worktree} or {t.dir / 'final.patch'}, then revise the spec "
+                         f"(new task) or `agent-task discard {t.id}`")
+        _say(f"round {n}: changes requested ({decide.blocking_count(rnd)} blocking)")
+        prompt = _feedback_from_review(review)
+    raise AssertionError("decide.after_round always stops at MAX_ROUNDS")  # pragma: no cover
+
+
+def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, v, scratch: Path,
+                  brief: str | None) -> dict:
+    when_ = reviewers.review_when()
+    extra = reviewers.configured()
+    ch = gitutil.changes(wt, t.base_sha)
+    extra_globs = policy.parse_extra_globs(_base_policy_text(repo, t.base_sha))
+    risks = policy.risk_reasons(ch, gitutil.diff(wt, t.base_sha), spec.allowed_paths, extra_globs)
+    ran_before = any(r.get("extra_review", {}).get("ran") for r in t.rounds if r is not rnd)
+    run_extra = bool(extra) and (when_ == "always" or bool(risks) or ran_before)
+    if run_extra:
+        run_reasons = risks or (["ran in an earlier round"] if ran_before else ["extra_review_when=always"])
+    else:
+        run_reasons = []
+    rnd["extra_review"] = {"ran": run_extra, "reasons": run_reasons}
+    _say(f"round {n}: adversarial review (independent claude{''.join(', ' + e for e in extra if run_extra)})...")
+    with tracing.phase(f"round {n}: review (claude)", "evaluator", **tracing.metadata(reviewer="claude", round=n)):
+        review = agents.review_code(wt, spec.raw, t.base_sha, v.label, t.dir / "logs" / f"review-{n}.txt", scratch,
+                                    brief)
+        tracing.annotate(output=review)
+    if run_extra:
+        review_prompt = agents.code_review_prompt(spec.raw, t.base_sha, v.label, scratch, brief)
+        with tracing.phase(f"round {n}: review ({', '.join(extra)})", "evaluator",
+                           **tracing.metadata(reviewers=extra, round=n)):
+            results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch)
+            tracing.annotate(output=results, level="WARNING" if any(isinstance(r, str) for r in results.values()) else None)
+        review = reviewers.merge(review, results)
+        for name, why in review.get("unavailable", {}).items():
+            _say(f"round {n}: reviewer {name} unavailable: {why}")
+    elif extra:
+        _say(f"round {n}: extra reviewers skipped (low risk)")
+    if not gitutil.is_clean(wt):
+        gitutil.discard_changes(wt)
+        rnd["note"] = "reviewer modified the worktree; its changes were discarded"
+    return review
+
 
 
 # ---------------------------------------------------------------- merge gate
@@ -202,8 +297,8 @@ def _prepare(t: Task, spec: Spec, onto: str) -> list[str]:
     """Rebase onto `onto`, re-verify, squash. Returns the policy reasons (empty = may auto-merge)."""
     wt = Path(t.worktree)
     if subprocess.run(["git", "-C", str(wt), "merge-base", "--is-ancestor", onto, "HEAD"]).returncode != 0:
-        p = subprocess.run(["git", "-C", str(wt), "-c", "user.name=agent-task", "-c", "user.email=agent-task@localhost",
-                            "rebase", "-q", onto], capture_output=True, text=True)
+        p = subprocess.run(["git", "-C", str(wt), *gitutil.identity_args(wt), "rebase", "-q", onto],
+                           capture_output=True, text=True)
         if p.returncode != 0:
             subprocess.run(["git", "-C", str(wt), "rebase", "--abort"], capture_output=True)
             raise GateFailure(f"rebase onto {onto[:8]} conflicts: {p.stderr.strip()[:300]}")
@@ -211,8 +306,8 @@ def _prepare(t: Task, spec: Spec, onto: str) -> list[str]:
     if not v.ok:
         raise GateFailure(f"{v.label} fails on the rebased code ({v.summary}):\n{v.tail[-2000:]}")
     gitutil.git(wt, "reset", "-q", "--soft", onto)
-    gitutil.git(wt, "-c", "user.name=agent-task", "-c", "user.email=agent-task@localhost",
-                "commit", "-q", "--no-verify", "-m", _squash_message(t, spec))
+    gitutil.git(wt, *gitutil.identity_args(wt), "commit", "-q", "--no-verify", "-m",
+                gitutil.with_trailer(_squash_message(t, spec)))
     ch = gitutil.changes(wt, onto)
     extra = policy.parse_extra_globs(_base_policy_text(Path(t.repo), onto))
     return policy.human_review_reasons(ch, gitutil.diff(wt, onto), spec.allowed_paths, extra)
@@ -229,6 +324,7 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
         if reasons and not approved_by_human:
             t.status, t.message = Status.NEEDS_HUMAN, "verified and approved by the reviewer; policy requires a human"
             t.save()
+            events.append(t.id, "needs_human", reasons=reasons)
             return _report(t)
         head = gitutil.rev(Path(t.worktree), "HEAD")
         checkout = gitutil.worktree_for_branch(repo, t.base)
@@ -242,9 +338,11 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
         t.merge_commit = head
         _cleanup(t, delete_branch=True)
         t.finish(Status.MERGED, f"fast-forwarded {t.base} to {head[:8]}" + (" (human-approved)" if approved_by_human else ""))
+        events.append(t.id, "merged", commit=head, human=approved_by_human)
     except GateFailure as e:
-        t.status, t.message = Status.NEEDS_HUMAN, str(e)
+        t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, str(e), "gate_failure"
         t.save()
+        events.append(t.id, "needs_human", reasons=[str(e)], gate_failure=True)
     return _report(t)
 
 
@@ -263,6 +361,7 @@ def _finalize_github(t: Task, spec: Spec, approved_by_human: bool) -> int:
     if t.human_reasons and not approved_by_human:
         t.status, t.message = Status.NEEDS_HUMAN, f"PR open, policy requires a human: {t.pr_url}"
         t.save()
+        events.append(t.id, "needs_human", reasons=t.human_reasons, pr=t.pr_url)
         return _report(t)
     _say(f"waiting for CI on {t.pr_url} ...")
     checks = _gh("pr", "checks", t.pr_url, "--watch", "--interval", "20", cwd=wt, check=False)
@@ -274,7 +373,28 @@ def _finalize_github(t: Task, spec: Spec, approved_by_human: bool) -> int:
     gitutil.git(wt, "push", "-q", "origin", "--delete", t.branch, check=False)
     _cleanup(t, delete_branch=True)
     t.finish(Status.MERGED, f"merged {t.pr_url}" + (" (human-approved)" if approved_by_human else ""))
+    events.append(t.id, "merged", commit=t.merge_commit, pr=t.pr_url, human=approved_by_human)
+    _sync_local(t)
     return _report(t)
+
+
+def _sync_local(t: Task) -> None:
+    """After a GitHub merge, fast-forward the local checkout of the base branch, so the merged change is live
+    locally (otherwise the next task starts from stale code). Never touches a dirty or diverged checkout."""
+    repo = Path(t.repo)
+    checkout = gitutil.worktree_for_branch(repo, t.base)
+    if checkout is None:
+        outcome = "base branch not checked out; nothing to sync"
+    elif not gitutil.is_clean(checkout):
+        outcome = f"{checkout} has uncommitted changes; run `git pull --ff-only` there yourself"
+    else:
+        try:
+            gitutil.git(checkout, "pull", "-q", "--ff-only", "origin", t.base)
+            outcome = f"fast-forwarded {checkout} to {gitutil.rev(checkout, 'HEAD')[:8]}"
+        except gitutil.GitError as e:
+            outcome = f"could not fast-forward {checkout}: {e}"
+    _say(f"local sync: {outcome}")
+    events.append(t.id, "synced", outcome=outcome)
 
 
 def _pr_body(t: Task) -> str:
@@ -296,18 +416,38 @@ def approve(task_id: str) -> int:
         raise SystemExit(f"agent-task: {task_id} is {t.status.value}; only needs_human or escalated tasks can be approved")
     from .spec import parse
     tracing.begin(t.id, t.title, t.mode).open_root("agent-task approve", "chain")
+    events.append(t.id, "approved")
     return _finalize(t, parse((t.dir / "spec.md").read_text()), approved_by_human=True)
 
 
 def discard(task_id: str) -> int:
     t = store.load(task_id)
-    if t.status.terminal and not (t.status is Status.ERROR and Path(t.worktree).exists()):
-        raise SystemExit(f"agent-task: {task_id} is already {t.status.value}")
+    stale = t.status is Status.RUNNING and not store.pid_alive(t.pid)
+    if (t.status is Status.RUNNING and not stale) or (
+            t.status.terminal and not (t.status is Status.ERROR and Path(t.worktree).exists())):
+        raise SystemExit(f"agent-task: {task_id} is " + ("still running" if t.status is Status.RUNNING
+                                                          else f"already {t.status.value}"))
     if t.mode == "github" and t.pr_url:
         _gh("pr", "close", t.pr_url, "--delete-branch", cwd=Path(t.repo), check=False)
+    _save_patch(t)
     _cleanup(t, delete_branch=True)
     t.finish(Status.DISCARDED, "discarded by user")
+    events.append(t.id, "discarded", final_patch=t.final_patch)
     return _report(t)
+
+
+def reconcile_stale() -> list[str]:
+    """Running tasks whose process is gone (killed without a chance to record it) become typed stops."""
+    fixed = []
+    for t in store.all_tasks():
+        if t.status is Status.RUNNING and t.pid and not store.pid_alive(t.pid):
+            _save_patch(t)
+            t.stop_reason = "interrupted"
+            t.finish(Status.ERROR, "the run process disappeared without recording a result; work saved")
+            events.append(t.id, "stopped", reason="interrupted", status="error", message=t.message,
+                          final_patch=t.final_patch, reconciled=True)
+            fixed.append(t.id)
+    return fixed
 
 
 def _report(t: Task) -> int:
@@ -318,5 +458,6 @@ def _report(t: Task) -> int:
     print(json.dumps({"task": t.id, "status": t.status.value, "message": t.message, "rounds": len(t.rounds),
                       "human_reasons": t.human_reasons, "merge_commit": t.merge_commit, "pr": t.pr_url,
                       "worktree": t.worktree if Path(t.worktree).exists() else None,
+                      "stop_reason": t.stop_reason, "final_patch": t.final_patch,
                       "state": str(t.dir / "task.json")}, indent=2, ensure_ascii=False))
     return EXIT[t.status]

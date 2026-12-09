@@ -55,6 +55,9 @@ class Task:
     merge_commit: str | None = None
     pr_url: str | None = None
     message: str = ""
+    stop_reason: str | None = None   # typed stop (docs/ARCHITECTURE.md): no_progress, max_rounds, timeout, ...
+    final_patch: str | None = None   # the work as a patch, saved on every stop so nothing is lost
+    pid: int | None = None           # the `run` process; a running task whose pid is gone was killed
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
 
@@ -77,8 +80,26 @@ class Task:
 
 
 def new_id(title: str) -> str:
+    """Unique even for two runs of the same spec within one second (a suffix is added)."""
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:32] or "task"
-    return f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
+    base = f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}"
+    candidate, n = base, 1
+    while (ROOT / "tasks" / candidate).exists():
+        n += 1
+        candidate = f"{base}-{n}"
+    return candidate
+
+
+def pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def load(task_id: str) -> Task:
@@ -87,12 +108,13 @@ def load(task_id: str) -> Task:
         raise KeyError(f"no such task: {task_id}")
     d = json.loads(f.read_text())
     d["status"] = Status(d["status"])
-    return Task(**d)
+    known = Task.__dataclass_fields__
+    return Task(**{k: v for k, v in d.items() if k in known})
 
 
 def all_tasks() -> list[Task]:
     base = ROOT / "tasks"
-    return [load(p.name) for p in sorted(base.iterdir())] if base.is_dir() else []
+    return [load(p.name) for p in sorted(base.iterdir()) if (p / "task.json").is_file()] if base.is_dir() else []
 
 
 def ledger() -> list[dict]:

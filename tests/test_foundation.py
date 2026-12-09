@@ -1,0 +1,223 @@
+"""Foundation pieces: decision function, event log, contract pins, typed stops, project brief, commit identity."""
+
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from agentkit import decide  # noqa: E402
+from test_task import FAIL_REVIEW, AGENT_TASK, RepoFixture, fail_review  # noqa: E402
+
+
+def rnd(outcome, blocking=None):
+    r = {"outcome": outcome}
+    if blocking is not None:
+        r["review"] = {"findings": [{"severity": "blocking"}] * blocking + [{"severity": "minor"}]}
+    return r
+
+
+class DecideTest(unittest.TestCase):
+    def test_approve_merges(self):
+        self.assertEqual(decide.after_round([rnd("approve", 0)], 3), decide.Decision("merge", "approved"))
+
+    def test_first_rejection_goes_to_next_round(self):
+        self.assertEqual(decide.after_round([rnd("request_changes", 5)], 3).action, "next_round")
+
+    def test_no_progress_stops(self):
+        for counts in ((3, 3), (3, 4)):
+            d = decide.after_round([rnd("request_changes", c) for c in counts], 3)
+            self.assertEqual((d.action, d.reason), ("stop", "no_progress"), counts)
+
+    def test_decreasing_continues(self):
+        self.assertEqual(decide.after_round([rnd("request_changes", 3), rnd("request_changes", 2)], 3).action,
+                         "next_round")
+
+    def test_unreviewed_rounds_are_skipped_when_comparing(self):
+        rounds = [rnd("request_changes", 2), rnd("verify failed"), rnd("request_changes", 2)]
+        self.assertEqual(decide.after_round(rounds, 5).reason, "no_progress")
+        self.assertEqual(decide.after_round(rounds[:2], 5), decide.Decision("next_round", "verify_failed"))
+
+    def test_round_limit(self):
+        d = decide.after_round([rnd("request_changes", 3), rnd("request_changes", 2), rnd("request_changes", 1)], 3)
+        self.assertEqual((d.action, d.reason), ("stop", "max_rounds"))
+
+    def test_empty_is_an_error(self):
+        with self.assertRaises(ValueError):
+            decide.after_round([], 3)
+
+    def test_assess(self):
+        a = decide.assess("running", None, [], pid_alive=False)
+        self.assertEqual(a.state, "stale")
+        a = decide.assess("escalated", "no_progress", [rnd("request_changes", 3), rnd("request_changes", 3)], True)
+        self.assertEqual((a.state, a.blocking_trend), ("no_progress", (3, 3)))
+        self.assertIn("分割", a.next_step_ja)
+        self.assertEqual(decide.assess("weird", None, [], True).state, "error")
+        for state in decide.NEXT_STEP_JA:
+            self.assertTrue(decide.NEXT_STEP_JA[state])
+
+
+class InProcessState(unittest.TestCase):
+    """Imports agentkit modules with AGENTKIT_STATE_DIR pointing at a temp dir."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        from agentkit import store
+        self.store = store
+        self._root = store.ROOT
+        store.ROOT = Path(self.tmp.name) / "state"
+
+    def tearDown(self):
+        self.store.ROOT = self._root
+        self.tmp.cleanup()
+
+
+class PinsTest(InProcessState):
+    def test_record_and_lookup(self):
+        from agentkit import pins
+        self.assertIsNone(pins.lookup("spec A"))
+        pins.record("spec A", "t1")
+        pins.record("spec A", "t2")  # never overwritten
+        self.assertEqual(pins.lookup("spec A"), "t1")
+        self.assertIsNone(pins.lookup("spec A."))
+
+    def test_corrupt_store_is_empty(self):
+        from agentkit import pins
+        for bad in ("{bad", "[1]", '{"x": 1}'):
+            pins.path().parent.mkdir(parents=True, exist_ok=True)
+            pins.path().write_text(bad)
+            self.assertIsNone(pins.lookup("spec"))
+            pins.record("spec", "t")
+            self.assertEqual(pins.lookup("spec"), "t")
+            pins.path().unlink()
+
+
+class EventsTest(InProcessState):
+    def test_append_and_read_in_order(self):
+        from agentkit import events
+        events.append("a", "task_started", title="x")
+        events.append("a", "verified", ok=True)
+        events.append("b", "task_started")
+        got = events.for_task("a")
+        self.assertEqual([(e.seq, e.type) for e in got], [(1, "task_started"), (2, "verified")])
+        self.assertEqual(got[1].payload, {"ok": True})
+        self.assertEqual(events.task_ids(), ["a", "b"])
+
+    def test_unknown_type_is_rejected(self):
+        from agentkit import events
+        with self.assertRaises(ValueError):
+            events.append("a", "typo")
+
+    def test_write_failure_does_not_raise(self):
+        from agentkit import events
+        self.store.ROOT.mkdir(parents=True)
+        events.db_path().mkdir()  # a directory where the db should be: sqlite cannot open it
+        events.append("a", "task_started")  # warns on stderr, does not raise
+
+    def test_import_legacy_is_idempotent(self):
+        from agentkit import events, store
+        t = store.Task(id="old", repo="/r", base="main", base_sha="x", mode="local", title="t",
+                       status=store.Status.MERGED)
+        t.save()
+        self.assertEqual(events.import_legacy(), 1)
+        self.assertEqual(events.import_legacy(), 0)
+        self.assertEqual(events.for_task("old")[0].payload["status"], "merged")
+
+    def test_new_id_is_unique_within_a_second(self):
+        a = self.store.new_id("Same title")
+        (self.store.ROOT / "tasks" / a).mkdir(parents=True)
+        b = self.store.new_id("Same title")
+        self.assertNotEqual(a, b)
+        self.assertTrue(b.startswith(a))
+
+
+class PipelineFoundationTest(RepoFixture):
+    def events(self, task_id):
+        con = sqlite3.connect(self.state / "events.db")
+        return [r[0] for r in con.execute("SELECT type FROM events WHERE task_id = ? ORDER BY seq", (task_id,))]
+
+    def test_merged_task_records_the_event_sequence(self):
+        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(rc, 0, r)
+        self.assertEqual(self.events(r["task"]), ["task_started", "contract_reviewed", "implemented", "verified",
+                                                  "reviewed", "decided", "merged"])
+
+    def test_accepted_spec_is_not_reviewed_again(self):
+        rc1, r1 = self.run_task()  # qwen does nothing: no_changes, but the contract was accepted
+        rc2, r2 = self.run_task()
+        self.assertEqual(self.calls("contract"), 1)
+        self.assertEqual(self.task_state(r2)["contract"]["pinned_by"], r1["task"])
+        self.assertIn("contract_pinned", self.events(r2["task"]))
+        self.spec.write_text(self.spec.read_text() + "More.\n")
+        self.run_task()
+        self.assertEqual(self.calls("contract"), 2)
+
+    def test_rejected_spec_is_not_pinned(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": ["no acceptance criteria"]}))
+        self.run_task()
+        self.run_task()
+        self.assertEqual(self.calls("contract"), 2)
+
+    def test_brief_from_the_base_commit_reaches_every_agent(self):
+        (self.repo / "AGENT_BRIEF.md").write_text("BRIEF-MARKER: keep it small.\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "brief")
+        # the implementer rewrites the brief; reviewers must still see the base version
+        self.script("qwen-1.sh", "echo 'TAMPERED' > AGENT_BRIEF.md; echo '# x' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(rc, 3, r)  # changing the brief is not in allowed_paths: routed to a human
+        for kind in ("contract", "qwen", "review"):
+            prompt = (self.fake / f"prompt-{kind}-1.txt").read_text()
+            self.assertIn("BRIEF-MARKER", prompt, kind)
+            self.assertNotIn("TAMPERED", prompt, kind)
+
+    def test_commits_use_repo_identity_with_agent_co_author(self):
+        self.git("config", "user.name", "Repo Owner")
+        self.git("config", "user.email", "owner@example.com")
+        for k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+            self.env.pop(k)
+        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(rc, 0, r)
+        self.assertEqual(self.git("log", "-1", "--format=%an <%ae>"), "Repo Owner <owner@example.com>")
+        self.assertIn("Co-authored-by: agent-task <agent-task@localhost>", self.git("log", "-1", "--format=%B"))
+
+    def test_sigterm_stops_cleanly_and_keeps_the_work(self):
+        self.script("qwen-1.sh", "echo '# partial' >> calc.py; touch \"$FAKE_DIR/started\"; sleep 30\n")
+        p = subprocess.Popen([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
+        deadline = time.time() + 20
+        while not (self.fake / "started").exists() and time.time() < deadline:
+            time.sleep(0.1)
+        p.send_signal(signal.SIGTERM)
+        out, _ = p.communicate(timeout=30)
+        r = json.loads(out[out.index("{\n"):])
+        self.assertEqual((p.returncode, r["status"], r["stop_reason"]), (1, "error", "interrupted"), r)
+        self.assertIn("# partial", Path(r["final_patch"]).read_text())
+        self.assertEqual(self.events(r["task"])[-1], "stopped")
+
+    def test_stale_running_task_is_reconciled(self):
+        rc, r = self.run_task()
+        f = self.state / "tasks" / r["task"] / "task.json"
+        d = json.loads(f.read_text())
+        d.update(status="running", pid=2 ** 22 + 12345, stop_reason=None)  # a pid that does not exist
+        f.write_text(json.dumps(d))
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from agentkit import task; "
+                "print(task.reconcile_stale())")
+        out = subprocess.run([sys.executable, "-c", code, str(HERE.parent)], capture_output=True, text=True,
+                             env=self.env, check=True).stdout
+        self.assertIn(r["task"], out)
+        d = json.loads(f.read_text())
+        self.assertEqual((d["status"], d["stop_reason"]), ("error", "interrupted"))
+
+
+if __name__ == "__main__":
+    unittest.main()
