@@ -34,3 +34,18 @@ def run(root: Path) -> Result:
     except subprocess.TimeoutExpired:
         out, ok, summary = "", False, f"timed out after {TIMEOUT_S}s"
     return Result(ok, entry.label, summary, "\n".join(out.rstrip().splitlines()[-TAIL:]))
+
+
+def acceptance(root: Path, commands: tuple[str, ...]) -> Result | None:
+    """Run the orchestrator's hidden acceptance commands in the worktree; the first failure, or None."""
+    for i, cmd in enumerate(commands, 1):  # summaries name the check by number: the command stays hidden
+        try:
+            p = subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True, timeout=TIMEOUT_S,
+                               stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return Result(False, f"acceptance #{i}", f"acceptance check #{i} timed out after {TIMEOUT_S}s", "")
+        if p.returncode != 0:
+            out = p.stdout + p.stderr
+            return Result(False, f"acceptance #{i}", f"acceptance check #{i} exit {p.returncode}",
+                          "\n".join(out.rstrip().splitlines()[-TAIL:]))
+    return None

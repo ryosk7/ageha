@@ -151,7 +151,7 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
                   spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start)
     _say(f"task {t.id} ({mode}) on {base}@{base_sha[:8]}; state: {t.dir}")
-    tracing.begin(t.id, spec.title, mode).open_root("agent-task run", "agent", input=spec.raw,
+    tracing.begin(t.id, spec.title, mode).open_root("agent-task run", "agent", input=spec.visible,
                                                    **tracing.metadata(repo=str(repo), base=base))
     previous = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
@@ -185,7 +185,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     else:
         _say("contract review (independent claude)...")
         with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer="claude")):
-            t.contract = agents.review_contract(wt, spec.raw, t.dir / "logs" / "contract.txt", scratch, brief)
+            t.contract = agents.review_contract(wt, spec.visible, t.dir / "logs" / "contract.txt", scratch, brief)
             tracing.annotate(output=t.contract)
         events.append(t.id, "contract_reviewed", **t.contract)
         if t.contract["agree"]:
@@ -198,7 +198,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         events.append(t.id, "stopped", reason="contract_rejected", status=t.status.value, message=t.message)
         return _report(t)
 
-    prompt = agents.brief_section(brief) + spec.raw
+    prompt = agents.brief_section(brief) + spec.visible
     if resume_from:
         prompt += ("\n\nRESUMED TASK: the repository already contains your earlier work on this spec (an earlier "
                    "run stopped: " + (resume_from.stop_reason or "stopped") + "). The spec above may have been "
@@ -252,6 +252,22 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
                       f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}")
             continue
 
+        failed = verify.acceptance(wt, spec.acceptance)
+        if failed is not None:
+            rnd.update(verify_ok=False, verify_label="acceptance", verify_summary=failed.summary, outcome="verify failed")
+            t.save()
+            events.append(t.id, "verified", round=n, ok=False, label="acceptance", summary=failed.summary)
+            _say(f"round {n}: hidden acceptance check failed ({failed.summary})")
+            d = decide.after_round(t.rounds, MAX_ROUNDS)
+            events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
+            if d.action == decide.STOP:
+                return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; acceptance failed ({failed.summary})")
+            prompt = (f"An acceptance check written by the orchestrator failed ({failed.summary}). It tests the "
+                      f"spec's behaviour; fix the implementation, not the check.\n\n--- output tail ---\n{failed.tail}")
+            continue
+        if spec.acceptance:
+            events.append(t.id, "verified", round=n, ok=True, label="acceptance", summary=f"{len(spec.acceptance)} passed")
+
         review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief)
         rnd["review"] = review
         rnd["outcome"] = review["verdict"]
@@ -296,11 +312,11 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
     _say(f"round {n}: {'follow-up' if follow_up else 'adversarial'} review "
          f"(independent claude{''.join(', ' + e for e in extra if run_extra)})...")
     with tracing.phase(f"round {n}: review (claude)", "evaluator", **tracing.metadata(reviewer="claude", round=n)):
-        review = agents.review_code(wt, spec.raw, t.base_sha, v.label, t.dir / "logs" / f"review-{n}.txt", scratch,
+        review = agents.review_code(wt, spec.visible, t.base_sha, v.label, t.dir / "logs" / f"review-{n}.txt", scratch,
                                     brief, follow_up)
         tracing.annotate(output=review)
     if run_extra:
-        review_prompt = agents.code_review_prompt(spec.raw, t.base_sha, v.label, scratch, brief, follow_up)
+        review_prompt = agents.code_review_prompt(spec.visible, t.base_sha, v.label, scratch, brief, follow_up)
         with tracing.phase(f"round {n}: review ({', '.join(extra)})", "evaluator",
                            **tracing.metadata(reviewers=extra, round=n)):
             results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch)

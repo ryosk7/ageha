@@ -263,6 +263,21 @@ class PipelineFoundationTest(RepoFixture):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("no kept work", p.stderr)
 
+    def test_hidden_acceptance_check_gates_and_stays_hidden(self):
+        check = self.spec.parent / "accept_check.sh"  # outside the repository
+        check.write_text("grep -q 'def div' calc.py || { echo 'div missing'; exit 1; }\n")
+        self.spec.write_text(self.spec.read_text().replace(
+            "---\n\nAdd", f"acceptance:\n  - sh {check}\n---\n\nAdd"))
+        self.script("qwen-1.sh", "echo '# not yet' >> calc.py\n")
+        self.script("qwen-2.sh", "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
+        self.assertIn("div missing", (self.fake / "prompt-qwen-2.txt").read_text())
+        self.assertEqual(self.calls("review"), 1)  # no review of a round that failed the hidden check
+        for f in self.fake.glob("prompt-*.txt"):
+            self.assertNotIn(str(check), f.read_text(), f.name)
+            self.assertNotIn("acceptance:", f.read_text(), f.name)
+
     def test_stale_running_task_is_reconciled(self):
         rc, r = self.run_task()
         f = self.state / "tasks" / r["task"] / "task.json"
