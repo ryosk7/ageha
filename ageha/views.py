@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 
 from agentkit import decide, events, store
@@ -44,8 +45,18 @@ def status_label(t: Task) -> str:
     return label
 
 
+def display_width(text: str) -> int:
+    """Terminal columns the text takes: a full-width (W/F) character counts as 2, everything else as 1."""
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def pad(text: str, width: int) -> str:
+    """text followed by spaces up to width display columns; unchanged when it is already that wide or wider."""
+    return text + " " * max(0, width - display_width(text))
+
+
 def one_line(t: Task) -> str:
-    return f"{status_label(t):<16} {t.id}  {t.title[:60]}"
+    return f"{pad(status_label(t), 32)}  {t.id}  {t.title[:60]}"
 
 
 def _blocking(r: dict) -> int | None:

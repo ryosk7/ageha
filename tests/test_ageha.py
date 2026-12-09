@@ -148,5 +148,42 @@ class StatusHistoryWatchTest(AgehaFixture):
         self.assertEqual(p.returncode, 2)
 
 
+class ColumnAlignTest(unittest.TestCase):
+    """`one_line` pads the status label by terminal display width, so ids line up under Japanese labels."""
+
+    def _task(self, status, stop_reason=None, pid=None):
+        from agentkit.store import Task
+        return Task(id="task-1", repo="/r", base="main", base_sha="s", mode="local", title="t",
+                    status=status, stop_reason=stop_reason, pid=pid)
+
+    def test_display_width_counts_full_width_chars_as_two(self):
+        from ageha import views
+        self.assertEqual(views.display_width("abc"), 3)
+        self.assertEqual(views.display_width("エラー"), 6)
+        self.assertEqual(views.display_width("merge 済み"), 10)
+        self.assertEqual(views.display_width("（）"), 4)
+
+    def test_pad_fills_to_display_width(self):
+        from ageha import views
+        self.assertEqual(views.display_width(views.pad("エラー", 10)), 10)
+        self.assertEqual(views.pad("abcdef", 3), "abcdef")
+
+    def test_one_line_puts_the_id_at_the_same_display_column(self):
+        from ageha import views
+        from agentkit.store import Status
+        labels = [("エラー", Status.ERROR, None, None),
+                  ("merge 済み", Status.MERGED, None, None),
+                  ("実行中（プロセスなし）", Status.RUNNING, None, 2 ** 22 + 4321),
+                  ("打ち切り（指摘が減らない）", Status.ESCALATED, "no_progress", None)]
+        columns = []
+        for label, status, stop_reason, pid in labels:
+            t = self._task(status, stop_reason, pid)
+            self.assertEqual(views.status_label(t), label)
+            line = views.one_line(t)
+            columns.append(views.display_width(line[:line.index(t.id)]))
+        self.assertEqual(len(set(columns)), 1, columns)
+        self.assertEqual(columns[0], 34)  # 32 display columns of padded label + 2 spaces
+
+
 if __name__ == "__main__":
     unittest.main()
