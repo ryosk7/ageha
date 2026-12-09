@@ -22,6 +22,9 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -115,6 +118,25 @@ def cmd_approve(task_id: str | None, ask=input) -> int:
     return rc
 
 
+def cmd_discard(task_id: str) -> int:
+    """Drop the task. The pipeline's JSON report is suppressed; one line says where the work was saved."""
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):  # the JSON report is not for humans
+            task.discard(task_id)
+    except SystemExit as exc:
+        print(f"破棄できません: {exc.code}", file=sys.stderr)
+        return 2
+    except KeyError as exc:
+        print(f"破棄できません: {exc}", file=sys.stderr)
+        return 2
+    t = store.load(task_id)
+    if t.final_patch:
+        print(f"破棄しました: {t.id}（作業は {t.final_patch} に保存しました）")
+    else:
+        print(f"破棄しました: {t.id}（保存する変更はありませんでした）")
+    return 0
+
+
 def open_watch_tab() -> None:
     """Show progress in its own Rex tab (once): only inside Rex, and only if the tab is not open yet."""
     rex = shutil.which("rex")
@@ -203,7 +225,11 @@ def main(argv: list[str] | None = None) -> int:
             rest.remove("--tab")
             open_watch_tab()
         return agentkit_cli.main(["run", *rest])
-    if cmd in ("discard", "stats", "resume"):
+    if cmd == "discard":
+        ap = argparse.ArgumentParser(prog="ageha discard")
+        ap.add_argument("id")
+        return cmd_discard(ap.parse_args(rest).id)
+    if cmd in ("stats", "resume"):
         return agentkit_cli.main([cmd, *rest])
     if cmd == "status":
         return cmd_status(rest[0] if rest else None)
