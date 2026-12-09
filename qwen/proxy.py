@@ -157,6 +157,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    if not UPSTREAM_HOST:
+        sys.exit("claude-qwen proxy: CLAUDE_QWEN_UPSTREAM_HOST is not set (machine-local: ~/.config/claude-qwen/env)")
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     srv.daemon_threads = True
     sys.stderr.write("claude-qwen proxy %s:%s -> http://%s:%s\n" % (LISTEN_HOST, LISTEN_PORT, UPSTREAM_HOST, UPSTREAM_PORT))

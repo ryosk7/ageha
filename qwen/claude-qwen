@@ -12,6 +12,10 @@ port_open() {
   python3 -c "import socket,sys;s=socket.socket();s.settimeout(1.0);sys.exit(0 if s.connect_ex(('127.0.0.1',$PORT))==0 else 1)" 2>/dev/null
 }
 
+# The llama.cpp address is machine-local and stays out of the repository.
+ENV_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/claude-qwen/env"
+if [ -f "$ENV_FILE" ]; then set -a; . "$ENV_FILE"; set +a; fi
+
 if ! port_open; then
   CLAUDE_QWEN_PORT="$PORT" CLAUDE_QWEN_THINKING_BUDGET="${CLAUDE_QWEN_THINKING_BUDGET:-4096}" nohup python3 -I "$HERE/proxy.py" >> "$D/proxy.log" 2>&1 &
   i=0

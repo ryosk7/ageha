@@ -113,8 +113,19 @@ def _workmux() -> Step:
     return Step("workmux", off and pinned in v, detail)
 
 
+QWEN_ENV = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "claude-qwen/env"
+
+
+def _qwen_env() -> Step:
+    """The llama.cpp address is machine-local: it lives in this file, never in the (public) repository."""
+    if QWEN_ENV.is_file() and "CLAUDE_QWEN_UPSTREAM_HOST=" in QWEN_ENV.read_text():
+        return Step("qwen upstream", True, str(QWEN_ENV))
+    return Step("qwen upstream", False, f"write CLAUDE_QWEN_UPSTREAM_HOST=<llama.cpp address> to {QWEN_ENV}")
+
+
 def run(apply: bool) -> list[Step]:
     steps = [_link(n, t, apply) for n, t in LINKS.items()]
+    steps.append(_qwen_env())
     steps.append(_edit_hook(apply))
     try:
         steps.append(_venv(apply))
