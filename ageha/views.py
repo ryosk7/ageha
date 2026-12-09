@@ -16,7 +16,7 @@ from agentkit.store import Task
 
 STATUS_JA = {"running": "実行中", "merged": "merge 済み", "needs_human": "承認待ち", "contract_rejected": "仕様の差し戻し",
              "escalated": "打ち切り", "error": "エラー", "discarded": "破棄"}
-STOP_JA = {"no_progress": "指摘が減らない", "max_rounds": "ラウンドの上限", "timeout": "時間切れ",
+STOP_JA = {"not_fixed": "指摘が直らない", "no_progress": "指摘が減らない", "max_rounds": "ラウンドの上限", "timeout": "時間切れ",
            "output_cap": "出力の上限", "interrupted": "中断", "agent_error": "エージェントのエラー",
            "gate_failure": "merge の前提が崩れた", "contract_rejected": "仕様の差し戻し", "error": "エラー"}
 EVENT_JA = {"task_started": "開始", "contract_reviewed": "仕様のレビュー", "contract_pinned": "仕様のレビューを省略（通過済み）",

@@ -204,6 +204,7 @@ def _loop(t: Task, spec: Spec, repo: Path, base_sha: str, scratch: Path) -> int:
             tracing.annotate(output=reply.text[-4000:])
         t.qwen_session = reply.session_id or t.qwen_session
         rnd["qwen_report"] = reply.text[-4000:]
+        rnd["head"] = gitutil.rev(wt, "HEAD")
         t.save()
         events.append(t.id, "implemented", round=n, session=reply.session_id, usage=reply.usage,
                       head=gitutil.rev(wt, "HEAD"))
@@ -270,13 +271,19 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
     else:
         run_reasons = []
     rnd["extra_review"] = {"ran": run_extra, "reasons": run_reasons}
-    _say(f"round {n}: adversarial review (independent claude{''.join(', ' + e for e in extra if run_extra)})...")
+    reviewed = [r for r in t.rounds if r is not rnd and r.get("review")]
+    follow_up = ""
+    if reviewed and decide.open_blocking(reviewed[-1]):
+        follow_up = agents.follow_up_section(n, decide.open_blocking(reviewed[-1]),
+                                             reviewed[-1].get("head") or t.base_sha)
+    _say(f"round {n}: {'follow-up' if follow_up else 'adversarial'} review "
+         f"(independent claude{''.join(', ' + e for e in extra if run_extra)})...")
     with tracing.phase(f"round {n}: review (claude)", "evaluator", **tracing.metadata(reviewer="claude", round=n)):
         review = agents.review_code(wt, spec.raw, t.base_sha, v.label, t.dir / "logs" / f"review-{n}.txt", scratch,
-                                    brief)
+                                    brief, follow_up)
         tracing.annotate(output=review)
     if run_extra:
-        review_prompt = agents.code_review_prompt(spec.raw, t.base_sha, v.label, scratch, brief)
+        review_prompt = agents.code_review_prompt(spec.raw, t.base_sha, v.label, scratch, brief, follow_up)
         with tracing.phase(f"round {n}: review ({', '.join(extra)})", "evaluator",
                            **tracing.metadata(reviewers=extra, round=n)):
             results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch)

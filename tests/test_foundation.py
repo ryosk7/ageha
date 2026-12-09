@@ -49,6 +49,17 @@ class DecideTest(unittest.TestCase):
         d = decide.after_round([rnd("request_changes", 3), rnd("request_changes", 2), rnd("request_changes", 1)], 3)
         self.assertEqual((d.action, d.reason), ("stop", "max_rounds"))
 
+    def test_fixed_previous_finding_is_progress_even_with_a_new_one(self):
+        r2 = rnd("request_changes", 1)
+        r2["review"]["previous"] = [{"number": 1, "status": "fixed", "reviewer": "codex"}]
+        self.assertEqual(decide.after_round([rnd("request_changes", 1), r2], 3).action, "next_round")
+
+    def test_nothing_fixed_stops(self):
+        r2 = rnd("request_changes", 1)
+        r2["review"]["previous"] = [{"number": 1, "status": "not_fixed"}]
+        d = decide.after_round([rnd("request_changes", 1), r2], 3)
+        self.assertEqual((d.action, d.reason), ("stop", "not_fixed"))
+
     def test_empty_is_an_error(self):
         with self.assertRaises(ValueError):
             decide.after_round([], 3)
@@ -203,6 +214,23 @@ class PipelineFoundationTest(RepoFixture):
         self.assertEqual((p.returncode, r["status"], r["stop_reason"]), (1, "error", "interrupted"), r)
         self.assertIn("# partial", Path(r["final_patch"]).read_text())
         self.assertEqual(self.events(r["task"])[-1], "stopped")
+
+    def test_follow_up_review_is_narrowed_and_fixes_count_as_progress(self):
+        for n in (1, 2, 3):
+            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+        self.script("review-1.json", json.dumps(fail_review(1)))
+        r2 = fail_review(1)
+        r2["findings"][0]["summary"] = "a new regression from the fix"
+        r2["previous"] = [{"number": 1, "status": "fixed", "evidence": "rerun: ok"}]
+        self.script("review-2.json", json.dumps(r2))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 3), r)  # not stopped at 1 -> 1
+        prompt2 = (self.fake / "prompt-review-2.txt").read_text()
+        self.assertIn("FOLLOW-UP REVIEW (round 2)", prompt2)
+        self.assertIn("1. [claude] problem 0", prompt2)
+        head1 = self.task_state(r)["rounds"][0]["head"]
+        self.assertIn(f"git diff {head1}..HEAD", prompt2)
+        self.assertNotIn("FOLLOW-UP", (self.fake / "prompt-review-1.txt").read_text())
 
     def test_stale_running_task_is_reconciled(self):
         rc, r = self.run_task()

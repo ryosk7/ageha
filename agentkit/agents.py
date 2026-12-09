@@ -120,9 +120,33 @@ CONTRACT_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
                                                                         "unsafe", "advice"]},
                                                       "criterion": {"type": "string"},
                                                       "detail": {"type": "string"}}}}}}
-REVIEW_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["verdict", "findings"],
+PREVIOUS = {"type": "object", "additionalProperties": False, "required": ["number", "status", "evidence"],
+            "properties": {"number": {"type": "integer"}, "status": {"enum": ["fixed", "not_fixed"]},
+                           "evidence": {"type": "string"}}}
+REVIEW_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["verdict", "findings", "previous"],
                  "properties": {"verdict": {"enum": ["approve", "request_changes"]},
-                                "findings": {"type": "array", "items": FINDING}}}
+                                "findings": {"type": "array", "items": FINDING},
+                                "previous": {"type": "array", "items": PREVIOUS}}}
+
+FOLLOW_UP = """
+
+THIS IS A FOLLOW-UP REVIEW (round {round}). The implementer was asked to fix these blocking findings from the
+previous round:
+{previous}
+1. For each numbered finding, report in "previous" whether it is now fixed (run the reproduction again; cite the
+   result as evidence).
+2. New blocking findings are allowed only for (a) a regression introduced by the changes since the previous round
+   (`git diff {prev_head}..HEAD`), or (b) an acceptance criterion that is still not met. Do not re-explore code
+   that did not change for fresh edge cases: the review has to converge, not restart."""
+
+
+def follow_up_section(round_no: int, previous: list[dict], prev_head: str) -> str:
+    """Narrowing for rounds >= 2: check the previous blocking findings and the new diff, nothing else."""
+    if not previous:
+        return ""
+    listed = "\n".join(f"{i}. [{f.get('reviewer', 'claude')}] {f.get('summary', '')} (reproduction: "
+                       f"{f.get('reproduction', '')})" for i, f in enumerate(previous, 1))
+    return FOLLOW_UP.format(round=round_no, previous=listed, prev_head=prev_head)
 
 
 @dataclass(frozen=True)
@@ -203,14 +227,15 @@ def review_contract(worktree: Path, spec_text: str, log_path: Path, scratch: Pat
     return normalize_contract(_review(worktree, prompt, CONTRACT_SCHEMA, log_path, scratch))
 
 
-def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Path, brief: str | None = None) -> str:
+def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Path, brief: str | None = None,
+                       follow_up: str = "") -> str:
     return REVIEW_PROMPT.format(brief=brief_section(brief), spec=spec_text, base=base, verify=verify_label,
-                                scratch=scratch)
+                                scratch=scratch) + follow_up
 
 
 def review_code(worktree: Path, spec_text: str, base: str, verify_label: str, log_path: Path, scratch: Path,
-                brief: str | None = None) -> dict:
-    prompt = code_review_prompt(spec_text, base, verify_label, scratch, brief)
+                brief: str | None = None, follow_up: str = "") -> dict:
+    prompt = code_review_prompt(spec_text, base, verify_label, scratch, brief, follow_up)
     return normalize_review(_review(worktree, prompt, REVIEW_SCHEMA, log_path, scratch))
 
 
@@ -247,9 +272,10 @@ def normalize_review(result: dict) -> dict:
             return {**f, "severity": "minor", "downgraded": "blocking needs a reproduction"}
         return f
     findings = [calibrated(f) for f in result["findings"]]
+    previous = [p for p in result.get("previous") or [] if isinstance(p, dict) and p.get("status") in ("fixed", "not_fixed")]
     verdict = result["verdict"]
     if any(f["severity"] == "blocking" for f in findings):
         verdict = "request_changes"
     elif verdict == "request_changes" and any(f.get("downgraded") for f in findings):
         verdict = "approve"  # its only blocking objections were out-of-spec
-    return {**result, "verdict": verdict, "findings": findings}
+    return {**result, "verdict": verdict, "findings": findings, "previous": previous}

@@ -150,7 +150,7 @@ RUNNERS = {"codex": _codex, "agy": _agy}
 
 def _valid(result: dict) -> bool:
     return (isinstance(result, dict) and result.get("verdict") in ("approve", "request_changes")
-            and isinstance(result.get("findings"), list)
+            and isinstance(result.get("findings"), list) and isinstance(result.get("previous", []), list)
             and all(isinstance(f, dict) and f.get("severity") in ("blocking", "minor") for f in result["findings"]))
 
 
@@ -190,8 +190,13 @@ def merge(primary: dict, extra: dict[str, dict | str]) -> dict:
             findings += [{**f, "reviewer": name} for f in r["findings"]]
     verdicts = [primary["verdict"]] + [r["verdict"] for r in extra.values() if isinstance(r, dict)]
     blocking = any(f["severity"] == "blocking" for f in findings)
+    previous = [{**x, "reviewer": "claude"} for x in primary.get("previous", [])]
+    for name, r in extra.items():
+        if isinstance(r, dict):
+            previous += [{**x, "reviewer": name} for x in r.get("previous", [])]
     merged = {"verdict": "request_changes" if blocking or "request_changes" in verdicts else "approve",
-              "findings": findings, "reviewers": ["claude"] + [k for k in extra if k not in unavailable]}
+              "findings": findings, "previous": previous,
+              "reviewers": ["claude"] + [k for k in extra if k not in unavailable]}
     if unavailable:
         merged["unavailable"] = unavailable
     return merged
