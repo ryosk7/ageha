@@ -112,6 +112,30 @@ class ApproveTest(AgehaFixture):
         self.assertIn("エージェントからは承認できません", p.stderr)
 
 
+class RecheckTest(AgehaFixture):
+    def test_still_needing_a_human_keeps_waiting_and_nothing_merges(self):
+        tid = self.waiting_task()
+        rc, out = self.ageha("recheck")
+        self.assertEqual(self.store.load(tid).status.value, "needs_human")
+        self.assertIn("other.py", " ".join(self.store.load(tid).human_reasons))
+        self.assertEqual(self.git("rev-list", "--count", "main"), "1")
+
+    def test_a_reason_the_current_policy_dropped_lets_it_merge_without_approval(self):
+        (self.repo / ".agent-policy.json").write_text('{"human_review": ["calc.py"]}')
+        self.git("add", "-A")
+        self.git("commit", "-qm", "policy: calc.py needs a human")
+        self.script("implement-1.sh", "echo '# x' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "needs_human", r)
+        self.git("rm", "-q", ".agent-policy.json")
+        self.git("commit", "-qm", "policy relaxed")
+        rc, out = self.ageha("recheck", r["task"])
+        t = self.store.load(r["task"])
+        self.assertEqual((rc, t.status.value), (0, "merged"), out)
+        self.assertNotIn("human-approved", t.message)
+        self.assertIn("# x", self.git("show", "main:calc.py"))
+
+
 class StatusHistoryWatchTest(AgehaFixture):
     def test_status_lists_tasks_and_points_to_approve(self):
         tid = self.waiting_task()

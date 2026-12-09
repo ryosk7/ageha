@@ -5,6 +5,7 @@
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
   ageha watch [--once]         live progress (open it in its own Rex tab)
   ageha approve [ID]           review and approve waiting tasks: a Japanese summary, then y / N / q
+  ageha recheck [ID]           put tasks waiting for a human through the current gate again (no approval implied)
   ageha discard ID             drop a task (its work is kept as a patch)
   ageha history ID             the task's recorded events
   ageha stats                  outcomes, revert rate, recurring findings
@@ -210,6 +211,14 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_watch("--once" in rest)
     if cmd == "approve":
         return cmd_approve(rest[0] if rest else None)
+    if cmd == "recheck":
+        ids = rest or [t.id for t in _tasks() if t.status.value == "needs_human" and t.worktree and Path(t.worktree).is_dir()]
+        if not ids:
+            print("承認待ちの変更はありません。")
+        rc = 0
+        for tid in ids:
+            rc = max(rc, task.recheck(tid))
+        return rc
     if cmd == "history":
         if not rest:
             print("ageha history ID", file=sys.stderr)

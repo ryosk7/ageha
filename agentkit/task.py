@@ -510,11 +510,13 @@ def resume(task_id: str, spec: Spec | None) -> int:
     return run(Path(old.repo), spec or parse((old.dir / "spec.md").read_text()), None, None, resume_from=old)
 
 
-def finalize_held(task_id: str) -> int:
-    """Merge a held candidate through the normal gate (the policy still applies; no human approval implied)."""
+def recheck(task_id: str) -> int:
+    """Put a task waiting for a human through the gate again, under the current policy and on the current base:
+    a held candidate (compete), or one the policy of its time routed to a human. No human approval is implied,
+    so it merges only if nothing needs a human any more; otherwise it waits again with fresh reasons."""
     t = store.load(task_id)
-    if t.stop_reason != "held" or t.status is not Status.NEEDS_HUMAN:
-        raise SystemExit(f"agent-task: {task_id} is not a held candidate")
+    if t.status is not Status.NEEDS_HUMAN or not t.worktree or not Path(t.worktree).is_dir():
+        raise SystemExit(f"agent-task: {task_id} is not waiting for a human with its work in place")
     from .spec import parse
     t.stop_reason = None
     tracing.begin(t.id, t.title, t.mode).open_root("agent-task finalize", "chain")

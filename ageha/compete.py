@@ -88,6 +88,6 @@ def main(argv: list[str]) -> int:
         print("承認された試行がありませんでした。最良の試行を残しています: "
               f"`ageha status {winner.id}`（`ageha resume {winner.id}` で続けられます）")
         return 4
-    rc = T.finalize_held(winner.id)
+    rc = T.recheck(winner.id)
     print(f"採用: {winner.id}（終了コード {rc}）")
     return rc
