@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Claude Code PreToolUse hook for the orchestrator (host `claude` only, never claude-qwen).
+"""Claude Code PreToolUse hook for the orchestrator (host `claude` only, never an implementer agent).
 
 Denies Edit / Write / MultiEdit / NotebookEdit on files inside a git repository,
-except documentation (DOC_SUFFIXES), so implementation goes to Qwen via
-`agent-task`. Files outside git repositories (machine config, scratch) are allowed.
+except documentation (DOC_SUFFIXES), so implementation goes to the implementer agent via
+`ageha run`. Files outside git repositories (machine config, scratch) are allowed.
 
 The user can lift the rule for one session by launching `CLAUDE_DIRECT_EDIT=1 claude`;
 the agent cannot set that variable for its own process.
@@ -21,9 +21,9 @@ GATED_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 DOC_SUFFIXES = {".md", ".mdx", ".rst", ".txt", ".adoc"}
 
 REASON = (
-    "Orchestrator rule: Claude designs, Qwen implements. {path} is inside the git repository {root}, "
+    "Orchestrator rule: Claude designs, the implementer agent implements. {path} is inside the git repository {root}, "
     "so do not edit it yourself. Write a spec (front matter: title, allowed_paths) and run "
-    "`agent-task run -C {root} spec.md` in the background: it gets the contract reviewed, has Qwen implement in a "
+    "`agent-task run -C {root} spec.md` in the background: it gets the contract reviewed, has the implementer agent (agents.json) implement in a "
     "worktree, verifies, runs an independent adversarial review, and merges only if the policy allows. "
     "Docs ({docs}) and files outside git repositories may be edited directly. "
     "Do not work around this with shell redirection or sed. If the pipeline cannot do the task, tell the user; "

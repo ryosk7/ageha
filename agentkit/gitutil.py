@@ -51,9 +51,21 @@ def with_trailer(message: str) -> str:
     return message if CO_AUTHOR_TRAILER in message else f"{message.rstrip()}\n\n{CO_AUTHOR_TRAILER}"
 
 
+# Build and test byproducts the harness itself creates by running `make verify` between rounds. They are never the
+# implementer's change: committing them put __pycache__/*.pyc outside allowed_paths in every round, and the
+# reviewers blocked on files the implementer could not keep out (2026-12-09, a 2-way compete on clamp()).
+# Pathspec excludes add to the repository's own .gitignore instead of replacing anything.
+ARTIFACT_EXCLUDES = tuple(f":(exclude,glob){g}" for g in (
+    "**/__pycache__/**", "**/*.py[co]", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**"))
+
+
+def stage_all(cwd: Path) -> None:
+    git(cwd, "add", "-A", "--", ".", *ARTIFACT_EXCLUDES)
+
+
 def commit_all(cwd: Path, message: str) -> bool:
-    """Stage everything and commit. Returns False if there was nothing to commit."""
-    git(cwd, "add", "-A")
+    """Stage everything except build byproducts and commit. Returns False if there was nothing to commit."""
+    stage_all(cwd)
     if git(cwd, "diff", "--cached", "--name-only") == "":
         return False
     git(cwd, *identity_args(cwd), "commit", "-q", "--no-verify", "-m", with_trailer(message))
@@ -61,8 +73,8 @@ def commit_all(cwd: Path, message: str) -> bool:
 
 
 def patch(cwd: Path, base: str) -> str:
-    """Everything in the worktree relative to `base`, committed or not, untracked files included."""
-    git(cwd, "add", "-A")
+    """Everything in the worktree relative to `base`, committed or not, untracked files included (no byproducts)."""
+    stage_all(cwd)
     return git(cwd, "diff", "--cached", "--binary", base)
 
 

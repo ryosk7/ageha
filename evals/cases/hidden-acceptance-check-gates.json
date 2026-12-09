@@ -2,8 +2,8 @@
  "incident": "Design: an evaluator the implementer can see gets optimized against; acceptance checks stay hidden.",
  "spec": "---\ntitle: Add div\nallowed_paths:\n  - calc.py\nacceptance:\n  - grep -q 'def div' calc.py\n---\n\nAdd div(a, b).\n",
  "files": {
-  "qwen-1.sh": "echo '# try 1' >> calc.py\n",
-  "qwen-2.sh": "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n"
+  "implement-1.sh": "echo '# try 1' >> calc.py\n",
+  "implement-2.sh": "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n"
  },
  "expect": {
   "status": "merged",

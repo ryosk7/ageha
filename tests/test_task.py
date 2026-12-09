@@ -34,7 +34,7 @@ class RepoFixture(unittest.TestCase):
             p.mkdir()
         wrapper = base / "bin"
         wrapper.mkdir()
-        for role in ("qwen", "claude"):
+        for role in ("implement", "claude"):
             w = wrapper / role
             w.write_text(f"#!/bin/sh\nFAKE_ROLE={role} exec {sys.executable} {HERE / 'fake_agent.py'} \"$@\"\n")
             w.chmod(0o755)
@@ -45,7 +45,7 @@ class RepoFixture(unittest.TestCase):
         self.env = {**{k: v for k, v in os.environ.items()
                        if k not in ("CLAUDECODE", "TRACEPARENT", "AGENTKIT_EXTRA_REVIEW_WHEN")
                        and not k.startswith("LANGFUSE_")},
-                    "AGENTKIT_QWEN": str(wrapper / "qwen"), "AGENTKIT_CLAUDE": str(wrapper / "claude"),
+                    "AGENTKIT_IMPLEMENTER": str(wrapper / "implement"), "AGENTKIT_CLAUDE": str(wrapper / "claude"),
                     "AGENTKIT_STATE_DIR": str(self.state), "FAKE_DIR": str(self.fake),
                     "AGENTKIT_CODEX": str(wrapper / "codex"), "AGENTKIT_AGY": str(wrapper / "agy"),
                     "AGENTKIT_REVIEWERS": "",  # never reach the real vendors from tests
@@ -88,7 +88,7 @@ class RepoFixture(unittest.TestCase):
 class TaskLoopTest(RepoFixture):
 
     def test_happy_path_squash_merges_into_checked_out_main(self):
-        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (0, "merged"), r)
         self.assertIn("def div", (self.repo / "calc.py").read_text())
@@ -100,14 +100,14 @@ class TaskLoopTest(RepoFixture):
 
     def test_spec_reaches_agents_on_stdin(self):
         # regression: a spec starts with '---'; passed in argv the real CLI took it for an option
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual(r["status"], "merged", r)
-        self.assertTrue((self.fake / "prompt-qwen-1.txt").read_text().startswith("---\ntitle: Add div"))
+        self.assertTrue((self.fake / "prompt-implement-1.txt").read_text().startswith("---\ntitle: Add div"))
         self.assertIn("title: Add div", (self.fake / "prompt-contract-1.txt").read_text())
 
     def test_agent_crash_is_error_and_discard_cleans_up(self):
-        self.script("qwen-1.sh", "exit 7\n")
+        self.script("implement-1.sh", "exit 7\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (1, "error"))
         p = subprocess.run([str(AGENT_TASK), "discard", r["task"]], capture_output=True, text=True, env=self.env)
@@ -115,9 +115,9 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual(self.git("branch", "--list", "agent/*"), "")
 
     def test_implementer_gets_explicit_permissions_not_auto_mode(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         self.run_task()
-        argv = json.loads((self.fake / "argv-qwen-1.json").read_text())
+        argv = json.loads((self.fake / "argv-implement-1.json").read_text())
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
         allowed = argv[argv.index("--allowedTools") + 1]
         self.assertIn("Bash(make *)", allowed)
@@ -132,16 +132,16 @@ class TaskLoopTest(RepoFixture):
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (5, "contract_rejected"))
         self.assertIn("no acceptance criteria", r["message"])
-        self.assertEqual(self.calls("qwen"), 0)
+        self.assertEqual(self.calls("implement"), 0)
 
     def test_contract_advice_does_not_block_and_reaches_implementer(self):
         self.script("contract-1.json", json.dumps({"agree": True, "issues": [
             {"kind": "advice", "criterion": "AC1", "detail": "consider negative inputs"}]}))
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (0, "merged"), r)
-        self.assertGreaterEqual(self.calls("qwen"), 1)
-        prompt = (self.fake / "prompt-qwen-1.txt").read_text()
+        self.assertGreaterEqual(self.calls("implement"), 1)
+        prompt = (self.fake / "prompt-implement-1.txt").read_text()
         self.assertIn("Reviewer advice (optional, do not widen scope):", prompt)
         self.assertIn("- advice: AC1: consider negative inputs", prompt)
         self.assertEqual(self.task_state(r)["contract"]["advice"], ["advice: AC1: consider negative inputs"])
@@ -154,10 +154,10 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual((rc, r["status"]), (5, "contract_rejected"))
         self.assertIn("AC1", r["message"])
         self.assertNotIn("ADVICE-ONLY", r["message"])
-        self.assertEqual(self.calls("qwen"), 0)
+        self.assertEqual(self.calls("implement"), 0)
 
     def test_contract_schema_sent_to_reviewer_requires_named_issue_fields(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         self.run_task()
         argv = json.loads((self.fake / "argv-contract-1.json").read_text())
         schema = json.loads(argv[argv.index("--json-schema") + 1])
@@ -171,27 +171,27 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual(item["properties"]["criterion"]["type"], "string")
         self.assertEqual(item["properties"]["detail"]["type"], "string")
 
-    def test_review_feedback_loop_resumes_qwen_session(self):
-        self.script("qwen-1.sh", "echo 'def div(a, b): return a // b' >> calc.py\n")
+    def test_review_feedback_loop_resumes_implementer_session(self):
+        self.script("implement-1.sh", "echo 'def div(a, b): return a // b' >> calc.py\n")
         self.script("review-1.json", json.dumps(FAIL_REVIEW))
-        self.script("qwen-2.sh", "echo '# handles zero' >> calc.py\n")
+        self.script("implement-2.sh", "echo '# handles zero' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
-        argv2 = json.loads((self.fake / "argv-qwen-2.json").read_text())
+        argv2 = json.loads((self.fake / "argv-implement-2.json").read_text())
         self.assertIn("--resume", argv2)
-        self.assertIn("b=0 unhandled", (self.fake / "prompt-qwen-2.txt").read_text())
+        self.assertIn("b=0 unhandled", (self.fake / "prompt-implement-2.txt").read_text())
 
     def test_verify_failure_is_fed_back_and_reviewer_not_called(self):
-        self.script("qwen-1.sh", "echo x >> calc.py; touch BROKEN\n")
-        self.script("qwen-2.sh", "rm BROKEN\n")
+        self.script("implement-1.sh", "echo x >> calc.py; touch BROKEN\n")
+        self.script("implement-2.sh", "rm BROKEN\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (0, "merged"), r)
         self.assertEqual(self.calls("review"), 1)  # only after verify passed in round 2
-        self.assertIn("make verify", (self.fake / "prompt-qwen-2.txt").read_text())
+        self.assertIn("make verify", (self.fake / "prompt-implement-2.txt").read_text())
 
     def test_escalates_after_max_rounds(self):
         for n, blocking in ((1, 3), (2, 2), (3, 1)):  # converging, so only the round limit stops it
-            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"implement-{n}.sh", f"echo '# try {n}' >> calc.py\n")
             self.script(f"review-{n}.json", json.dumps(fail_review(blocking)))
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"], r["rounds"], r["stop_reason"]), (4, "escalated", 3, "max_rounds"))
@@ -201,16 +201,16 @@ class TaskLoopTest(RepoFixture):
 
     def test_stops_early_when_blocking_findings_do_not_decrease(self):
         for n in (1, 2, 3):
-            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"implement-{n}.sh", f"echo '# try {n}' >> calc.py\n")
             self.script(f"review-{n}.json", json.dumps(fail_review(2)))
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"], r["rounds"], r["stop_reason"]), (4, "escalated", 2, "no_progress"), r)
-        self.assertEqual(self.calls("qwen"), 2)  # the third round was not spent
+        self.assertEqual(self.calls("implement"), 2)  # the third round was not spent
 
     def test_blocking_without_reproduction_does_not_block(self):
         self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
             {**FAIL_REVIEW["findings"][0], "basis": "spec", "reproduction": "  "}]}))
-        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        self.script("implement-1.sh", "echo '# x' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 1), r)
         f = self.task_state(r)["rounds"][0]["review"]["findings"][0]
@@ -220,32 +220,32 @@ class TaskLoopTest(RepoFixture):
         (self.repo / "test_calc.py").write_text("assert True\nassert 1 == 1\n")
         self.git("add", "-A")
         self.git("commit", "-qm", "tests")
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py; printf 'assert True\\n' > test_calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py; printf 'assert True\\n' > test_calc.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (3, "needs_human"))
         self.assertTrue(any("tests weakened" in x for x in r["human_reasons"]), r)
         self.assertEqual(self.git("rev-list", "--count", "main"), "2")  # not merged
 
     def test_policy_routes_judge_change_to_human(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py; printf 'verify:\\n\\ttrue\\n' > Makefile\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py; printf 'verify:\\n\\ttrue\\n' > Makefile\n")
         rc, r = self.run_task()
         self.assertEqual(r["status"], "needs_human")
         self.assertTrue(any("judge: Makefile" in x for x in r["human_reasons"]), r)
 
     def test_reviewer_cannot_change_the_code(self):
-        # the reviewer dirties the worktree while requesting changes; qwen's next round must not carry it in
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        # the reviewer dirties the worktree while requesting changes; implement's next round must not carry it in
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         self.script("review-1.sh", "echo 'evil = 1' >> calc.py; touch probe.py\n")
         self.script("review-1.json", json.dumps(FAIL_REVIEW))
-        self.script("qwen-2.sh", "echo 'y = 2' >> calc.py\n")
+        self.script("implement-2.sh", "echo 'y = 2' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual(r["status"], "merged")
         self.assertNotIn("evil", (self.repo / "calc.py").read_text())
         self.assertFalse((self.repo / "probe.py").exists())
 
     def test_rebases_onto_advanced_main_and_reverifies(self):
-        # main moves on while the task runs (simulated inside qwen's step)
-        self.script("qwen-1.sh", f"echo 'x = 1' >> calc.py; git -C {self.repo} commit -q --allow-empty -m concurrent\n")
+        # main moves on while the task runs (simulated inside implement's step)
+        self.script("implement-1.sh", f"echo 'x = 1' >> calc.py; git -C {self.repo} commit -q --allow-empty -m concurrent\n")
         rc, r = self.run_task()
         self.assertEqual(r["status"], "merged", r)
         self.assertEqual(self.git("log", "-2", "--format=%s").splitlines()[1], "concurrent")
@@ -254,7 +254,7 @@ class TaskLoopTest(RepoFixture):
         # each side passes alone; together they fail -> must not merge
         (self.repo / "Makefile").write_text("verify:\n\t@! (grep -q 'x = 1' calc.py && test -e B)\n")
         self.git("commit", "-qam", "combined check")
-        self.script("qwen-1.sh", f"echo 'x = 1' >> calc.py; touch {self.repo}/B; "
+        self.script("implement-1.sh", f"echo 'x = 1' >> calc.py; touch {self.repo}/B; "
                                  f"git -C {self.repo} add B; git -C {self.repo} commit -qm concurrent-B\n")
         rc, r = self.run_task()
         self.assertEqual(r["status"], "needs_human", r)
@@ -262,7 +262,7 @@ class TaskLoopTest(RepoFixture):
         self.assertNotIn("x = 1", (self.repo / "calc.py").read_text())
 
     def test_dirty_main_checkout_is_not_touched(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         (self.repo / "notes.txt").write_text("user work in progress")
         self.git("add", "notes.txt")
         rc, r = self.run_task()
@@ -273,9 +273,9 @@ class TaskLoopTest(RepoFixture):
     def test_no_verify_entrypoint_never_auto_merges(self):
         (self.repo / "Makefile").unlink()
         self.git("commit", "-qam", "drop makefile")
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         for n in (2, 3):
-            self.script(f"qwen-{n}.sh", "true\n")
+            self.script(f"implement-{n}.sh", "true\n")
         rc, r = self.run_task()
         self.assertEqual(r["status"], "escalated")
         self.assertEqual(self.calls("review"), 0)
@@ -286,7 +286,7 @@ class TaskLoopTest(RepoFixture):
         self.assertIn("interactive terminal", p.stderr)
 
     def test_stats_reports_revert(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         rc, r = self.run_task()
         self.git("revert", "--no-edit", r["merge_commit"])
         p = subprocess.run([str(AGENT_TASK), "stats"], capture_output=True, text=True, env=self.env)
@@ -368,7 +368,7 @@ class ExtraReviewersTest(RepoFixture):
         super().setUp()
         self.env["AGENTKIT_REVIEWERS"] = "codex,agy"
         self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "always"  # these tests exercise the extras, not the risk gate
-        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
 
     def test_all_approve_merges_and_names_every_reviewer(self):
         rc, r = self.run_task()
@@ -387,12 +387,12 @@ class ExtraReviewersTest(RepoFixture):
         self.assertFalse(Path(cwd).exists())  # temporary worktree removed
         self.assertEqual(self.git("worktree", "list").count("\n"), 0)
 
-    def test_blocking_finding_from_codex_sends_it_back_to_qwen(self):
+    def test_blocking_finding_from_codex_sends_it_back_to_implement(self):
         self.script("codex-review-1.json", json.dumps(FAIL_REVIEW))
-        self.script("qwen-2.sh", "echo '# handled' >> calc.py\n")
+        self.script("implement-2.sh", "echo '# handled' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
-        feedback = (self.fake / "prompt-qwen-2.txt").read_text()
+        feedback = (self.fake / "prompt-implement-2.txt").read_text()
         self.assertIn("blocking/missing-edge-case/codex", feedback)
 
     def test_out_of_spec_blocking_finding_is_downgraded_and_does_not_block(self):
@@ -447,7 +447,7 @@ class RiskGatedReviewersTest(RepoFixture):
     def setUp(self):
         super().setUp()
         self.env["AGENTKIT_REVIEWERS"] = "codex,agy"
-        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
 
     def test_small_change_merges_on_claude_alone(self):
         rc, r = self.run_task()
@@ -457,7 +457,7 @@ class RiskGatedReviewersTest(RepoFixture):
         self.assertEqual(self.task_state(r)["rounds"][0]["extra_review"], {"ran": False, "reasons": []})
 
     def test_large_diff_runs_both_extras_and_records_the_line_count(self):
-        self.script("qwen-1.sh", "seq 1 250 | sed 's/^/x = /' >> calc.py\n")
+        self.script("implement-1.sh", "seq 1 250 | sed 's/^/x = /' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (0, "merged"), r)
         self.assertEqual((self.calls("codex"), self.calls("agy")), (1, 1))
@@ -468,7 +468,7 @@ class RiskGatedReviewersTest(RepoFixture):
     def test_new_sensitive_file_runs_both_extras_and_names_the_path(self):
         self.spec.write_text("---\ntitle: Add auth utils\nallowed_paths:\n  - calc.py\n  - auth_utils.py\n---\n\n"
                              "Add auth_utils.py.\n")
-        self.script("qwen-1.sh", "printf 'def check_token(t):\\n    return t == \"ok\"\\n' > auth_utils.py\n")
+        self.script("implement-1.sh", "printf 'def check_token(t):\\n    return t == \"ok\"\\n' > auth_utils.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (0, "merged"), r)
         self.assertEqual((self.calls("codex"), self.calls("agy")), (1, 1))
@@ -476,10 +476,10 @@ class RiskGatedReviewersTest(RepoFixture):
         self.assertTrue(any("auth_utils.py" in x for x in rnd["extra_review"]["reasons"]), rnd)
 
     def test_sticky_after_a_large_blocking_round(self):
-        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py; "
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py; "
                                  "seq 1 250 | sed 's/^/x = /' >> calc.py\n")
         self.script("codex-review-1.json", json.dumps(FAIL_REVIEW))
-        self.script("qwen-2.sh", "head -10 calc.py > calc.tmp && mv calc.tmp calc.py\n")
+        self.script("implement-2.sh", "head -10 calc.py > calc.tmp && mv calc.tmp calc.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
         self.assertEqual((self.calls("codex"), self.calls("agy")), (2, 2))
@@ -516,7 +516,7 @@ class ReviewWhenPrecedenceTest(RepoFixture):
         (Path(self.tmp.name) / "agentkit.json").write_text(
             json.dumps({"extra_reviewers": ["codex", "agy"], "extra_review_when": "always"}))
         del self.env["AGENTKIT_REVIEWERS"]  # so the config file's list applies
-        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
 
     def test_config_file_always_runs_the_extras(self):
         rc, r = self.run_task()
@@ -534,14 +534,14 @@ class ReviewWhenPrecedenceTest(RepoFixture):
 
 class ClaudeReviewNormalizationTest(RepoFixture):
     def test_claude_out_of_spec_blocking_is_downgraded_too(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
             {"severity": "blocking", "basis": "out-of-spec", "category": "style", "summary": "s", "evidence": "e"}]}))
         rc, r = self.run_task()
         self.assertEqual((r["status"], r["rounds"]), ("merged", 1), r)
 
     def test_review_prompt_and_schema_require_basis(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         self.run_task()
         argv = json.loads((self.fake / "argv-review-1.json").read_text())
         schema = json.loads(argv[argv.index("--json-schema") + 1])
@@ -590,7 +590,7 @@ class TracingTest(RepoFixture):
         env_file = Path(self.tmp.name) / "langfuse.env"
         env_file.write_text(f"LANGFUSE_HOST={self.sink.url}\nLANGFUSE_PUBLIC_KEY=pk-test\nLANGFUSE_SECRET_KEY=sk-test\n")
         self.env["AGENTTRACE_ENV_FILE"] = str(env_file)
-        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
 
     def tearDown(self):
         self.sink.close()
@@ -618,7 +618,7 @@ class TracingTest(RepoFixture):
     def test_child_agents_get_traceparent_of_their_phase_span(self):
         self.run_task()
         by_name = {s["name"]: s for s in self.sink.spans()}
-        tp = (self.fake / "traceparent-qwen-1").read_text()
+        tp = (self.fake / "traceparent-implement-1").read_text()
         impl = by_name["round 1: implement"]
         self.assertEqual(tp, f"00-{impl['traceId']}-{impl['spanId']}-01")
         rv = by_name["round 1: review (claude)"]
@@ -641,7 +641,7 @@ class TracingTest(RepoFixture):
         self.env["AGENTTRACE_ENV_FILE"] = "/dev/null"
         self.run_task()
         self.assertEqual(self.sink.requests, [])
-        self.assertEqual((self.fake / "traceparent-qwen-1").read_text(), "")
+        self.assertEqual((self.fake / "traceparent-implement-1").read_text(), "")
 
 
 class GithubModeTest(RepoFixture):
@@ -671,26 +671,26 @@ class GithubModeTest(RepoFixture):
         return (self.fake / "gh.log").read_text()
 
     def test_github_pr_ci_pass_merges(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         rc, r = self.run_gh("pass")
         self.assertEqual((rc, r["status"]), (0, "merged"), r)
         self.assertIn("Agent-Task:", self.origin_main())
         self.assertIn("--match-head-commit", self.gh_log())
 
     def test_github_no_ci_still_merges_on_local_verify(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         rc, r = self.run_gh("none")
         self.assertEqual(r["status"], "merged", r)
 
     def test_github_ci_failure_blocks(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         rc, r = self.run_gh("fail")
         self.assertEqual(r["status"], "needs_human", r)
         self.assertIn("CI failed", r["message"])
         self.assertNotIn("pr merge", self.gh_log())
 
     def test_github_policy_leaves_pr_open(self):
-        self.script("qwen-1.sh", "echo 'x = 1' >> calc.py; printf 'verify:\\n\\ttrue\\n' > Makefile\n")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py; printf 'verify:\\n\\ttrue\\n' > Makefile\n")
         rc, r = self.run_gh("pass")
         self.assertEqual(r["status"], "needs_human")
         self.assertEqual(r["pr"], "https://github.com/o/r/pull/1")

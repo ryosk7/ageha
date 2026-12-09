@@ -5,7 +5,7 @@
 
 A case (evals/cases/<name>.json) records an incident and what the harness must do now:
   {"incident": "...", "spec": optional text, "runs": 1, "env": {...},
-   "files": {"qwen-1.sh": "...", "review-1.json": {...}, ...},   # scripted agent behaviour (tests/fake_agent.py)
+   "files": {"implement-1.sh": "...", "review-1.json": {...}, ...},   # scripted agent behaviour (tests/fake_agent.py)
    "expect": {"status": "merged", "stop_reason": null, "rounds": 1, "contract_calls": 1}}
 evals/** is a judge path in the merge policy: changes to it always need a human, so whatever optimizes the
 harness cannot rewrite its own grading (docs/ARCHITECTURE.md).
@@ -38,7 +38,7 @@ def _env(base: Path, wrapper: Path, extra: dict) -> dict:
     env = {k: v for k, v in os.environ.items()
            if k not in ("CLAUDECODE", "TRACEPARENT", "AGENTKIT_EXTRA_REVIEW_WHEN", "AGENTKIT_HOLD")
            and not k.startswith("LANGFUSE_")}
-    env.update({"AGENTKIT_QWEN": str(wrapper / "qwen"), "AGENTKIT_CLAUDE": str(wrapper / "claude"),
+    env.update({"AGENTKIT_IMPLEMENTER": str(wrapper / "implement"), "AGENTKIT_CLAUDE": str(wrapper / "claude"),
                 "AGENTKIT_CODEX": str(wrapper / "codex"), "AGENTKIT_AGY": str(wrapper / "agy"),
                 "AGENTKIT_STATE_DIR": str(base / "state"), "FAKE_DIR": str(base / "fake"),
                 "AGENTKIT_REVIEWERS": "", "AGENTKIT_CONFIG": str(base / "agentkit.json"),
@@ -55,7 +55,7 @@ def replay(case_file: Path) -> Outcome:
         repo, fake, wrapper = base / "repo", base / "fake", base / "bin"
         for d in (repo, fake, wrapper):
             d.mkdir()
-        for role in ("qwen", "claude"):
+        for role in ("implement", "claude"):
             (wrapper / role).write_text(f"#!/bin/sh\nFAKE_ROLE={role} exec {sys.executable} {FAKES / 'fake_agent.py'} \"$@\"\n")
         for vendor in ("codex", "agy"):
             (wrapper / vendor).write_text(
@@ -83,9 +83,9 @@ def replay(case_file: Path) -> Outcome:
             except ValueError:
                 return Outcome(case_file.stem, False, f"no report: {(p.stderr or p.stdout)[-300:]}")
         counts = {k: int((fake / f"count-{k}").read_text()) if (fake / f"count-{k}").exists() else 0
-                  for k in ("contract", "qwen", "review")}
+                  for k in ("contract", "implement", "review")}
         got = {"status": report.get("status"), "stop_reason": report.get("stop_reason"), "rounds": report.get("rounds"),
-               "contract_calls": counts["contract"], "qwen_calls": counts["qwen"],
+               "contract_calls": counts["contract"], "implement_calls": counts["implement"],
                "patch_saved": bool(report.get("final_patch") and Path(report["final_patch"]).is_file())}
         wrong = {k: (v, got.get(k)) for k, v in case["expect"].items() if got.get(k) != v}
     if wrong:

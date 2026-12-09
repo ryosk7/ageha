@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""claude-qwen proxy: shim between Claude Code (host) and Olares llama.cpp (Qwen3.8).
+"""Anthropic Messages API adapter between Claude Code and a local llama.cpp server (the local agent).
 
-Adapted from the Olares claudecode app's cc-proxy (/opt/data/cc-proxy/proxy.py).
-Differences: upstream is plain HTTP straight to llama.cpp inside the cluster
-(no router.<user>.olares.com, which resolves to the public FRP relay from the
-host), and Authorization / x-api-key headers are not forwarded.
+Which model llama.cpp serves is machine-local configuration (~/.config/ageha/local.env), not part of this code.
+Upstream is plain HTTP straight to llama.cpp; Authorization / x-api-key headers are not forwarded.
 
-Claude Code 2.1.x sends a mid-conversation `system` message. The Qwen3.8 chat
-template requires system messages to come first, so llama.cpp rejects it.
-This proxy folds any mid-conversation system/developer messages into the
+Claude Code sends mid-conversation `system` messages. Many local chat templates require system messages to come
+first, so llama.cpp rejects them. This adapter folds mid-conversation system/developer messages into the
 top-level `system` array and forwards everything else unchanged.
 """
 import http.client
@@ -17,18 +14,18 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-UPSTREAM_HOST = os.environ.get("CLAUDE_QWEN_UPSTREAM_HOST", "")
-UPSTREAM_PORT = int(os.environ.get("CLAUDE_QWEN_UPSTREAM_PORT", "8081"))
+UPSTREAM_HOST = os.environ.get("AGEHA_LOCAL_UPSTREAM_HOST", "")
+UPSTREAM_PORT = int(os.environ.get("AGEHA_LOCAL_UPSTREAM_PORT", "8081"))
 LISTEN_HOST = "127.0.0.1"
-LISTEN_PORT = int(os.environ.get("CLAUDE_QWEN_PORT", "8898"))
+LISTEN_PORT = int(os.environ.get("AGEHA_LOCAL_PORT", "8898"))
 TIMEOUT = 1800
 DROP_HEADERS = {"host", "content-length", "connection", "authorization", "x-api-key"}
 
 
-# Qwen3.8 can think for 16k+ tokens in one turn and hit the output cap before any tool call (measured
-# 2026-12-09: 5 x 16384-token turns, no Write; llama.cpp honours thinking.budget_tokens, 24k -> 2k chars).
-# CLAUDE_QWEN_THINKING_BUDGET caps the thinking budget of every request (unset = forward unchanged).
-THINKING_BUDGET = int(os.environ.get("CLAUDE_QWEN_THINKING_BUDGET") or 0)
+# A local reasoning model can spend its whole output cap on thinking before any tool call (measured 2026-12-09:
+# 5 x 16384-token turns, no Write; llama.cpp honours thinking.budget_tokens, 24k -> 2k chars).
+# AGEHA_LOCAL_THINKING_BUDGET caps the thinking budget of every request (unset = forward unchanged).
+THINKING_BUDGET = int(os.environ.get("AGEHA_LOCAL_THINKING_BUDGET") or 0)
 
 
 def clamp_thinking(d: dict) -> bool:
@@ -135,7 +132,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.request(method, self.path, body=body if method == "POST" else None, headers=headers)
             resp = conn.getresponse()
         except Exception as e:
-            self._send_simple(502, ("claude-qwen proxy upstream error: %s" % e).encode())
+            self._send_simple(502, ("ageha local adapter upstream error: %s" % e).encode())
             return
         if resp.status >= 400 and "/v1/messages" in self.path:
             sys.stderr.write("upstream %s; content shape: %s\n" % (resp.status, content_shape(body)))
@@ -158,10 +155,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     if not UPSTREAM_HOST:
-        sys.exit("claude-qwen proxy: CLAUDE_QWEN_UPSTREAM_HOST is not set (machine-local: ~/.config/claude-qwen/env)")
+        sys.exit("ageha local adapter: AGEHA_LOCAL_UPSTREAM_HOST is not set (machine-local: ~/.config/ageha/local.env)")
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     srv.daemon_threads = True
-    sys.stderr.write("claude-qwen proxy %s:%s -> http://%s:%s\n" % (LISTEN_HOST, LISTEN_PORT, UPSTREAM_HOST, UPSTREAM_PORT))
+    sys.stderr.write("ageha local adapter %s:%s -> http://%s:%s\n" % (LISTEN_HOST, LISTEN_PORT, UPSTREAM_HOST, UPSTREAM_PORT))
     sys.stderr.flush()
     srv.serve_forever()
 

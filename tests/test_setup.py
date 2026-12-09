@@ -19,8 +19,13 @@ class SetupTest(unittest.TestCase):
         (base / "settings.json").write_text(json.dumps({"hooks": {"Stop": []}}))
         from ageha import setup
         self.setup = setup
+        (base / "ageha").mkdir()
+        (base / "ageha" / "local.env").write_text("AGEHA_LOCAL_MODEL=some-model\nAGEHA_LOCAL_UPSTREAM_HOST=127.0.0.2\n"
+                                                  f"AGEHA_LOCAL_CONFIG_DIR={base}\nAGEHA_LOCAL_ALIASES=my-local\n")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AGEHA_LOCAL_")}
+        env.update({"XDG_CONFIG_HOME": str(base), "AGEHA_IMPLEMENTER_SETTINGS": str(base / "settings.json")})
         self.patches = [mock.patch.object(setup, "BIN", base / "bin"),
-                        mock.patch.object(setup, "QWEN_SETTINGS", base / "settings.json"),
+                        mock.patch.dict(os.environ, env, clear=True),
                         mock.patch.object(setup, "VENV", base / "venv")]
         for p in self.patches:
             p.start()
@@ -39,13 +44,14 @@ class SetupTest(unittest.TestCase):
 
     def test_apply_links_and_registers_once_and_keeps_a_backup(self):
         (self.base / "bin").mkdir()
-        (self.base / "bin" / "claude-qwen").write_text("old launcher")
+        (self.base / "bin" / "my-local").write_text("old launcher")
         with mock.patch.object(self.setup, "_venv", return_value=self.setup.Step("venv", True, "skipped")):
             self.setup.run(apply=True)
             self.setup.run(apply=True)  # idempotent
         link = self.base / "bin" / "ageha"
         self.assertEqual(link.resolve(), (HERE.parent / "bin" / "ageha").resolve())
-        self.assertEqual((self.base / "bin" / "claude-qwen.bak-ageha").read_text(), "old launcher")
+        self.assertEqual((self.base / "bin" / "my-local.bak-ageha").read_text(), "old launcher")
+        self.assertEqual((self.base / "bin" / "my-local").resolve(), self.setup.LOCAL_LAUNCHER.resolve())  # alias
         hooks = json.loads((self.base / "settings.json").read_text())["hooks"]
         self.assertEqual(len(hooks["PostToolUse"]), 1)
         self.assertIn("edit_check.py", hooks["PostToolUse"][0]["hooks"][0]["command"])
@@ -82,3 +88,12 @@ class DepsTest(unittest.TestCase):
             self.assertIn("NG  langgraph", out.getvalue())
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(deps.try_upgrade("requests==1.0", apply=False), 2)
+
+
+class LocalSettingsTest(SetupTest):
+    def test_missing_local_settings_are_reported_by_name(self):
+        (self.base / "ageha" / "local.env").write_text("AGEHA_LOCAL_MODEL=m\n")
+        step = self.setup._local_env()
+        self.assertFalse(step.ok)
+        self.assertIn("AGEHA_LOCAL_UPSTREAM_HOST", step.detail)
+        self.assertIn("AGEHA_LOCAL_CONFIG_DIR", step.detail)

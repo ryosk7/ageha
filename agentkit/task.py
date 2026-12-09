@@ -20,7 +20,11 @@ from .store import Status, Task
 
 MAX_ROUNDS = 3
 LEGACY_STALE_S = 3 * 3600  # a pre-`pid` running task untouched this long is treated as dead
-CO_AUTHOR = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+# Extra trailer for squash commits (e.g. crediting the orchestrator): machine-local, AGEHA_SQUASH_TRAILER in
+# local.env, because it names whoever orchestrates on this machine.
+def _extra_trailer() -> str:
+    from . import registry
+    return registry.local_env().get("AGEHA_SQUASH_TRAILER", "")
 EXIT = {Status.MERGED: 0, Status.NEEDS_HUMAN: 3, Status.ESCALATED: 4, Status.CONTRACT_REJECTED: 5,
         Status.ERROR: 1, Status.DISCARDED: 0}
 
@@ -61,9 +65,9 @@ def _feedback_from_review(review: dict) -> str:
 def _squash_message(t: Task, spec: Spec) -> str:
     last = t.rounds[-1] if t.rounds else {}
     who = ", ".join((last.get("review") or {}).get("reviewers", ["claude"]))
-    return (f"{spec.title}\n\nImplemented by claude-qwen, adversarially reviewed by {who} "
+    return (f"{spec.title}\n\nImplemented by {t.implementer}, adversarially reviewed by {who} "
             f"({len(t.rounds)} round(s)), verified with {last.get('verify_label', '?')}.\n\n"
-            f"Agent-Task: {t.id}\n{CO_AUTHOR}")
+            f"Agent-Task: {t.id}\n{_extra_trailer()}").rstrip()
 
 
 def _unavailable_reasons(t: Task) -> list[str]:
@@ -215,15 +219,16 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     for n in range(1, MAX_ROUNDS + 1):
         rnd: dict = {"round": n}
         t.rounds.append(rnd)
-        _say(f"round {n}/{MAX_ROUNDS}: implementing (claude-qwen)...")
-        with tracing.phase(f"round {n}: implement", "agent", input=prompt, **tracing.metadata(agent="claude-qwen", round=n)):
+        implementer = t.implementer = agents.implementer().name
+        _say(f"round {n}/{MAX_ROUNDS}: implementing ({implementer})...")
+        with tracing.phase(f"round {n}: implement", "agent", input=prompt, **tracing.metadata(agent=implementer, round=n)):
             try:
-                reply = agents.implement(wt, prompt, t.dir / "logs" / f"qwen-{n}.txt", resume=t.qwen_session)
+                reply = agents.implement(wt, prompt, t.dir / "logs" / f"implement-{n}.txt", resume=t.implementer_session)
             finally:
                 gitutil.commit_all(wt, f"agent-task {t.id} round {n}")  # keep partial work even when the agent fails
             tracing.annotate(output=reply.text[-4000:])
-        t.qwen_session = reply.session_id or t.qwen_session
-        rnd["qwen_report"] = reply.text[-4000:]
+        t.implementer_session = reply.session_id or t.implementer_session
+        rnd["implementer_report"] = reply.text[-4000:]
         rnd["head"] = gitutil.rev(wt, "HEAD")
         t.save()
         events.append(t.id, "implemented", round=n, session=reply.session_id, usage=reply.usage,
@@ -449,7 +454,7 @@ def _sync_local(t: Task) -> None:
 
 
 def _pr_body(t: Task) -> str:
-    lines = [f"Automated by `agent-task` ({t.id}). Implemented by claude-qwen; independent adversarial review by claude.", ""]
+    lines = [f"Automated by `agent-task` ({t.id}). Implemented by {t.implementer}; independent adversarial review by claude.", ""]
     for r in t.rounds:
         lines.append(f"- round {r['round']}: {r.get('outcome')} (verify: {r.get('verify_summary', '-')})")
         for f in (r.get("review") or {}).get("findings", []):

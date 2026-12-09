@@ -10,7 +10,7 @@ Japanese replies scored 0.56-1.00, English replies 0.00. Texts with fewer than M
 not judged (e.g. a bare command or a number).
 
 Not judged: agent-to-agent traffic (AGENT_TO_AGENT=1), which the user allows in English. agent-task sets
-it for Qwen and the reviewer; an agent calling another directly sets it on the command line. Stop blocks at most once per turn (stop_hook_active) so it can never loop.
+it for the implementer and the reviewers; an agent calling another directly sets it on the command line. Stop blocks at most once per turn (stop_hook_active) so it can never loop.
 """
 
 from __future__ import annotations

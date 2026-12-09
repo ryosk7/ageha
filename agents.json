@@ -1,13 +1,18 @@
 {
-  "_comment": "Agent registry: who can do what, where the data goes, and which model weakness each one covers. The router (agentkit/registry.py) picks members by role. Cloud members receive only non-secret material.",
+  "_comment": "Agent registry: who does what, where the data goes, and which weakness each one covers. Harness code names roles (implement, contract, review, council, judge, propose), never models; the router (agentkit/registry.py) maps a role to an agent here. Which model a local agent runs is machine-local (~/.config/ageha/local.env). Cloud agents receive only non-secret material.",
   "agents": {
-    "qwen":   {"kind": "local", "vendor": "local llama.cpp (Qwen3.8-27B)", "roles": ["implement"], "cost": 0,
-               "covers": "cheap, private implementation; needs small tasks and a thinking cap"},
-    "claude": {"kind": "cloud", "vendor": "Anthropic", "roles": ["contract", "review", "council", "judge", "propose"], "cost": 2,
+    "local":  {"kind": "local", "runtime": "claude-code", "command": "ageha-local", "command_env": "AGENTKIT_IMPLEMENTER",
+               "config_dir_env": "AGEHA_LOCAL_CONFIG_DIR", "vendor": "local llama.cpp (model in local.env)",
+               "roles": ["implement"], "cost": 0,
+               "covers": "cheap, private implementation; needs small tasks and a thinking cap (local/anthropic_proxy.py)"},
+    "claude": {"kind": "cloud", "runtime": "claude-code", "command": "claude", "command_env": "AGENTKIT_CLAUDE",
+               "vendor": "Anthropic", "roles": ["contract", "review", "council", "judge", "propose"], "cost": 2,
                "covers": "strong reasoning and spec reading; same family as the orchestrator, so correlated blind spots"},
-    "codex":  {"kind": "cloud", "vendor": "OpenAI", "roles": ["review", "council"], "cost": 2,
+    "codex":  {"kind": "cloud", "runtime": "codex-cli", "command": "codex", "command_env": "AGENTKIT_CODEX",
+               "vendor": "OpenAI", "roles": ["review", "council"], "cost": 2,
                "covers": "a different model family: finds edge cases and regressions claude misses; tends to over-block"},
-    "agy":    {"kind": "cloud", "vendor": "Google", "roles": ["review", "council"], "cost": 2,
+    "agy":    {"kind": "cloud", "runtime": "agy-cli", "command": "agy", "command_env": "AGENTKIT_AGY",
+               "vendor": "Google", "roles": ["review", "council"], "cost": 2,
                "covers": "a third model family for independent answers; weaker structured output"}
   }
 }

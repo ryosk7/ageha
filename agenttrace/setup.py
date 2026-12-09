@@ -1,6 +1,6 @@
 """Point every agent's native tracing at Langfuse, from ~/.config/agents/langfuse.env (the single source of keys).
 
-- claude / claude-qwen: Claude Code OTel traces (beta) via "env" in settings.json. Spans per turn
+- claude and every other Claude Code agent in agents.json (e.g. the local one): Claude Code OTel traces (beta) via "env" in settings.json. Spans per turn
   (claude_code.interaction), per API request (claude_code.llm_request: model, tokens, ttft) and per tool call.
   Prompt and tool content are included (OTEL_LOG_*): the data stays on the Olares box.
   OTel metrics/logs exporters stay "none" (Langfuse ingests traces only).
@@ -22,7 +22,20 @@ from pathlib import Path
 from .otlp import Config
 
 HOME = Path(os.environ.get("AGENTTRACE_HOME", Path.home()))
-CLAUDE_SETTINGS = (HOME / ".claude/settings.json", HOME / ".claude-qwen/settings.json")
+
+
+def claude_settings() -> list[Path]:
+    """settings.json of the orchestrator's Claude Code and of every claude-code agent with its own config dir."""
+    from agentkit import registry
+    paths = [HOME / ".claude/settings.json"]
+    for agent in registry.load().values():
+        if agent.runtime == "claude-code" and agent.config_dir_env:
+            d = agent.config_dir()
+            if d and d / "settings.json" not in paths:
+                paths.append(d / "settings.json")
+    return paths
+
+
 CODEX_CONFIG = HOME / ".codex/config.toml"
 BEGIN, END = "# >>> agenttrace (managed by agent-trace setup) >>>", "# <<< agenttrace <<<"
 
@@ -106,4 +119,4 @@ CODEX_TRACING = False  # 2026-12-09: ~2,900 internal spans (receiving, handle_re
 
 
 def apply(cfg: Config | None) -> list[str]:
-    return [apply_claude(p, cfg) for p in CLAUDE_SETTINGS] + [apply_codex(CODEX_CONFIG, cfg if CODEX_TRACING else None)]
+    return [apply_claude(p, cfg) for p in claude_settings()] + [apply_codex(CODEX_CONFIG, cfg if CODEX_TRACING else None)]

@@ -156,14 +156,14 @@ class PipelineFoundationTest(RepoFixture):
         return [r[0] for r in con.execute("SELECT type FROM events WHERE task_id = ? ORDER BY seq", (task_id,))]
 
     def test_merged_task_records_the_event_sequence(self):
-        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        self.script("implement-1.sh", "echo '# x' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual(rc, 0, r)
         self.assertEqual(self.events(r["task"]), ["task_started", "contract_reviewed", "implemented", "verified",
                                                   "reviewed", "decided", "merged"])
 
     def test_accepted_spec_is_not_reviewed_again(self):
-        rc1, r1 = self.run_task()  # qwen does nothing: no_changes, but the contract was accepted
+        rc1, r1 = self.run_task()  # implement does nothing: no_changes, but the contract was accepted
         rc2, r2 = self.run_task()
         self.assertEqual(self.calls("contract"), 1)
         self.assertEqual(self.task_state(r2)["contract"]["pinned_by"], r1["task"])
@@ -183,10 +183,10 @@ class PipelineFoundationTest(RepoFixture):
         self.git("add", "-A")
         self.git("commit", "-qm", "brief")
         # the implementer rewrites the brief; reviewers must still see the base version
-        self.script("qwen-1.sh", "echo 'TAMPERED' > AGENT_BRIEF.md; echo '# x' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'TAMPERED' > AGENT_BRIEF.md; echo '# x' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual(rc, 3, r)  # changing the brief is not in allowed_paths: routed to a human
-        for kind in ("contract", "qwen", "review"):
+        for kind in ("contract", "implement", "review"):
             prompt = (self.fake / f"prompt-{kind}-1.txt").read_text()
             self.assertIn("BRIEF-MARKER", prompt, kind)
             self.assertNotIn("TAMPERED", prompt, kind)
@@ -196,14 +196,14 @@ class PipelineFoundationTest(RepoFixture):
         self.git("config", "user.email", "owner@example.com")
         for k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
             self.env.pop(k)
-        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        self.script("implement-1.sh", "echo '# x' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual(rc, 0, r)
         self.assertEqual(self.git("log", "-1", "--format=%an <%ae>"), "Repo Owner <owner@example.com>")
         self.assertIn("Co-authored-by: agent-task <agent-task@localhost>", self.git("log", "-1", "--format=%B"))
 
     def test_sigterm_stops_cleanly_and_keeps_the_work(self):
-        self.script("qwen-1.sh", "echo '# partial' >> calc.py; touch \"$FAKE_DIR/started\"; sleep 30\n")
+        self.script("implement-1.sh", "echo '# partial' >> calc.py; touch \"$FAKE_DIR/started\"; sleep 30\n")
         p = subprocess.Popen([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env)
         deadline = time.time() + 20
@@ -218,7 +218,7 @@ class PipelineFoundationTest(RepoFixture):
 
     def test_follow_up_review_is_narrowed_and_fixes_count_as_progress(self):
         for n in (1, 2, 3):
-            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"implement-{n}.sh", f"echo '# try {n}' >> calc.py\n")
         self.script("review-1.json", json.dumps(fail_review(1)))
         r2 = fail_review(1)
         r2["findings"][0]["summary"] = "a new regression from the fix"
@@ -235,13 +235,13 @@ class PipelineFoundationTest(RepoFixture):
 
     def test_resume_continues_the_saved_work_with_an_amended_spec(self):
         for n in (1, 2):
-            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"implement-{n}.sh", f"echo '# try {n}' >> calc.py\n")
             self.script(f"review-{n}.json", json.dumps(fail_review(2)))
         rc, r1 = self.run_task()
         self.assertEqual(r1["stop_reason"], "no_progress")
         amended = self.spec.parent / "amended.md"
         amended.write_text(self.spec.read_text() + "Input domain: ints only.\n")
-        self.script("qwen-3.sh", "echo '# resumed' >> calc.py\n")
+        self.script("implement-3.sh", "echo '# resumed' >> calc.py\n")
         p = subprocess.run([str(AGENT_TASK), "resume", r1["task"], "--spec", str(amended)],
                            capture_output=True, text=True, env=self.env)
         r2 = json.loads(p.stdout[p.stdout.index("{\n"):])
@@ -249,7 +249,7 @@ class PipelineFoundationTest(RepoFixture):
         calc = self.git("show", "main:calc.py")
         self.assertIn("# try 2", calc)   # earlier work kept
         self.assertIn("# resumed", calc)
-        prompt = (self.fake / "prompt-qwen-3.txt").read_text()
+        prompt = (self.fake / "prompt-implement-3.txt").read_text()
         self.assertIn("RESUMED TASK", prompt)
         self.assertIn("Input domain: ints only.", prompt)
         old = json.loads((self.state / "tasks" / r1["task"] / "task.json").read_text())
@@ -258,7 +258,7 @@ class PipelineFoundationTest(RepoFixture):
         self.assertEqual(self.task_state(r2)["resumed_from"], r1["task"])
 
     def test_resume_refuses_a_task_without_kept_work(self):
-        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        self.script("implement-1.sh", "echo '# x' >> calc.py\n")
         rc, r = self.run_task()
         p = subprocess.run([str(AGENT_TASK), "resume", r["task"]], capture_output=True, text=True, env=self.env)
         self.assertNotEqual(p.returncode, 0)
@@ -269,11 +269,11 @@ class PipelineFoundationTest(RepoFixture):
         check.write_text("grep -q 'def div' calc.py || { echo 'div missing'; exit 1; }\n")
         self.spec.write_text(self.spec.read_text().replace(
             "---\n\nAdd", f"acceptance:\n  - sh {check}\n---\n\nAdd"))
-        self.script("qwen-1.sh", "echo '# not yet' >> calc.py\n")
-        self.script("qwen-2.sh", "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n")
+        self.script("implement-1.sh", "echo '# not yet' >> calc.py\n")
+        self.script("implement-2.sh", "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
-        self.assertIn("div missing", (self.fake / "prompt-qwen-2.txt").read_text())
+        self.assertIn("div missing", (self.fake / "prompt-implement-2.txt").read_text())
         self.assertEqual(self.calls("review"), 1)  # no review of a round that failed the hidden check
         for f in self.fake.glob("prompt-*.txt"):
             self.assertNotIn(str(check), f.read_text(), f.name)
@@ -301,8 +301,8 @@ if __name__ == "__main__":
 class CompeteTest(RepoFixture):
     def test_best_candidate_by_evidence_is_merged_and_the_other_discarded(self):
         # call 1 writes a small change, call 2 a larger one; both are approved
-        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n")
-        self.script("qwen-2.sh", "printf 'def div(a, b):\\n    x = a\\n    y = b\\n    return x / y\\n' >> calc.py\n")
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n")
+        self.script("implement-2.sh", "printf 'def div(a, b):\\n    x = a\\n    y = b\\n    return x / y\\n' >> calc.py\n")
         p = subprocess.run([str(HERE.parent / "bin" / "ageha"), "compete", "-n", "2", "-C", str(self.repo),
                             "--mode", "local", str(self.spec)], capture_output=True, text=True, env=self.env,
                            timeout=120)
@@ -315,7 +315,7 @@ class CompeteTest(RepoFixture):
         self.assertEqual(statuses, ["discarded", "merged"])
 
     def test_held_run_does_not_merge(self):
-        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        self.script("implement-1.sh", "echo '# x' >> calc.py\n")
         env = {**self.env, "AGENTKIT_HOLD": "1"}
         p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
                            capture_output=True, text=True, env=env)

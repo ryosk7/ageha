@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Switch claude-qwen from auto mode to default mode once the client-side auto mode classifier ends.
+"""Switch the local agent (ageha-local) from auto mode to default mode once the client-side auto mode classifier ends.
 
 The claude binary carries 2027-01-15 next to its auto mode texts, and it warned that the client-side check
 (CLAUDE_CODE_AUTO_MODE_SERVER=0 with a local classifier model) ends then. The public docs do not state it,
 so the date is a parameter. Run daily-safe and idempotent by the systemd timer
-claude-qwen-automode-off.timer (Persistent=true, so a missed date runs at next boot).
+ageha-local-automode-off.timer (Persistent=true, so a missed date runs at next boot).
 
 What it does, only when today >= cutoff and defaultMode is still "auto":
   1. backs up settings.json to settings.json.bak-automode-YYYYMMDD
@@ -12,7 +12,8 @@ What it does, only when today >= cutoff and defaultMode is still "auto":
   3. removes CLAUDE_CODE_AUTO_MODE_MODEL / CLAUDE_CODE_AUTO_MODE_SERVER (dead after the cutoff)
 agent-task is unaffected: it passes explicit --permission-mode/--allowedTools to the implementer.
 
-  claude-qwen-automode-off [--cutoff YYYY-MM-DD] [--today YYYY-MM-DD] [--settings PATH] [--dry-run]
+  ageha-local-automode-off [--cutoff YYYY-MM-DD] [--today YYYY-MM-DD] [--settings PATH] [--dry-run]
+The settings file defaults to the local agent's Claude Code config dir (AGEHA_LOCAL_CONFIG_DIR in local.env).
 Exit 0: switched, already switched, or not yet due. Exit 1: error (settings left untouched).
 """
 
@@ -26,17 +27,26 @@ import shutil
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from agentkit import registry  # noqa: E402
+
 DEFAULT_CUTOFF = "2027-01-15"
 DEAD_ENV = ("CLAUDE_CODE_AUTO_MODE_MODEL", "CLAUDE_CODE_AUTO_MODE_SERVER")
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="claude-qwen-automode-off")
-    ap.add_argument("--cutoff", default=os.environ.get("CLAUDE_QWEN_AUTOMODE_CUTOFF", DEFAULT_CUTOFF))
+    ap = argparse.ArgumentParser(prog="ageha-local-automode-off")
+    ap.add_argument("--cutoff", default=os.environ.get("AGEHA_LOCAL_AUTOMODE_CUTOFF", DEFAULT_CUTOFF))
     ap.add_argument("--today", default=None, help="override today's date (testing)")
-    ap.add_argument("--settings", type=Path, default=Path.home() / ".claude-qwen" / "settings.json")
+    ap.add_argument("--settings", type=Path, default=None)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
+    if a.settings is None:
+        config_dir = registry.local_env().get("AGEHA_LOCAL_CONFIG_DIR")
+        if not config_dir:
+            print(f"AGEHA_LOCAL_CONFIG_DIR is not set in {registry.local_env_path()}; pass --settings", file=sys.stderr)
+            return 1
+        a.settings = Path(config_dir).expanduser() / "settings.json"
     today = dt.date.fromisoformat(a.today) if a.today else dt.date.today()
     cutoff = dt.date.fromisoformat(a.cutoff)
 

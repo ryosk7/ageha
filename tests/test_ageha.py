@@ -35,8 +35,8 @@ class AgehaFixture(RepoFixture):
         super().tearDown()
 
     def waiting_task(self):
-        n = self.calls("qwen") + 1  # fake scripts are numbered per call
-        self.script(f"qwen-{n}.sh", "echo '# x' >> calc.py; echo 'x = 1' > other.py\n")  # other.py: not allowed
+        n = self.calls("implement") + 1  # fake scripts are numbered per call
+        self.script(f"implement-{n}.sh", "echo '# x' >> calc.py; echo 'x = 1' > other.py\n")  # other.py: not allowed
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (3, "needs_human"), r)
         return r["task"]
@@ -56,7 +56,7 @@ class ApproveTest(AgehaFixture):
     def test_escalated_task_is_offered_with_a_warning_and_can_be_merged(self):
         from test_task import fail_review
         for n in (1, 2, 3):
-            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"implement-{n}.sh", f"echo '# try {n}' >> calc.py\n")
             self.script(f"review-{n}.json", json.dumps(fail_review(1)))
         rc, r = self.run_task()
         self.assertEqual(r["status"], "escalated", r)
@@ -150,11 +150,11 @@ class StatusHistoryWatchTest(AgehaFixture):
         t = Task(id="x", repo="/r", base="main", base_sha="s", mode="local", title="t")
         self.assertIn("仕様のレビュー中", views.phase(t))
         t.contract = {"agree": True}
-        self.assertIn("ラウンド1: Qwen が実装中", views.phase(t))
-        t.rounds = [{"round": 1, "qwen_report": "r"}]
+        self.assertIn("ラウンド1: 実装担当（local）が実装中", views.phase(t))
+        t.rounds = [{"round": 1, "implementer_report": "r"}]
         self.assertIn("ラウンド1: 検証とレビュー中", views.phase(t))
         t.rounds[0]["outcome"] = "request_changes"
-        self.assertIn("ラウンド2: Qwen が実装中", views.phase(t))
+        self.assertIn("ラウンド2: 実装担当（local）が実装中", views.phase(t))
 
     def test_window_of_block(self):
         from ageha.cli import window_of_block

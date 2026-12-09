@@ -1,9 +1,12 @@
 """ageha setup: make this machine match the repository (idempotent). `ageha setup --check` only reports.
 
 What it manages, and why each piece exists:
-- launchers in ~/.local/bin -> bin/ and qwen/ of this repository (one source of truth, updated by git pull)
-- the Qwen proxy (qwen/proxy.py): caps Qwen's thinking budget, which otherwise eats the whole output cap
-- the per-edit check hook (hooks/edit_check.py) in claude-qwen's settings: syntax errors reach the implementer at once
+- launchers in ~/.local/bin -> bin/ and local/ of this repository (one source of truth, updated by git pull), plus
+  the extra names listed in AGEHA_LOCAL_ALIASES (local.env) for the local agent's launcher
+- the machine-local settings of the local agent (~/.config/ageha/local.env: model, llama.cpp address, config dir);
+  they never go into the repository
+- the per-edit check hook (hooks/edit_check.py) in the implementer's Claude Code settings: syntax errors reach the
+  implementer at once
 - a uv virtualenv with the pinned LangGraph (deps.json) for multi-agent flows (`ageha council`)
 - workmux's update check stays off (updates go through `ageha deps`)
 It never touches credentials, never upgrades anything that is not pinned in deps.json, and reports every change.
@@ -18,15 +21,32 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from agentkit import registry
+
 REPO = Path(__file__).resolve().parent.parent
 HOME = Path.home()
 BIN = Path(os.environ.get("AGEHA_BIN_DIR") or HOME / ".local/bin")
-QWEN_SETTINGS = Path(os.environ.get("AGEHA_QWEN_SETTINGS") or HOME / ".claude-qwen/settings.json")
 VENV = Path(os.environ.get("AGEHA_VENV") or HOME / ".local/share/ageha/venv")
 WORKMUX_CONFIG = HOME / ".config/workmux/config.yaml"
 
+LOCAL_LAUNCHER = REPO / "local/ageha-local"
 LINKS = {"ageha": REPO / "bin/ageha", "agent-task": REPO / "bin/agent-task", "agent-trace": REPO / "bin/agent-trace",
-         "agent-hygiene": REPO / "bin/agent-hygiene", "claude-qwen": REPO / "qwen/claude-qwen"}
+         "agent-hygiene": REPO / "bin/agent-hygiene", "ageha-local": LOCAL_LAUNCHER,
+         "ageha-local-automode-off": REPO / "bin/ageha-local-automode-off"}
+LOCAL_REQUIRED = ("AGEHA_LOCAL_MODEL", "AGEHA_LOCAL_UPSTREAM_HOST", "AGEHA_LOCAL_CONFIG_DIR")
+
+
+def links() -> dict[str, Path]:
+    aliases = registry.local_env().get("AGEHA_LOCAL_ALIASES", "").split()
+    return {**LINKS, **{a: LOCAL_LAUNCHER for a in aliases}}
+
+
+def implementer_settings() -> Path | None:
+    """settings.json of the implementer's Claude Code config dir (AGEHA_IMPLEMENTER_SETTINGS overrides)."""
+    if os.environ.get("AGEHA_IMPLEMENTER_SETTINGS"):
+        return Path(os.environ["AGEHA_IMPLEMENTER_SETTINGS"])
+    config_dir = registry.primary("implement").config_dir()
+    return config_dir / "settings.json" if config_dir else None
 EDIT_HOOK = f"python3 {REPO / 'hooks/edit_check.py'}"
 
 
@@ -59,22 +79,23 @@ def _link(name: str, target: Path, apply: bool) -> Step:
 
 
 def _edit_hook(apply: bool) -> Step:
-    if not QWEN_SETTINGS.is_file():
-        return Step("qwen edit hook", False, f"{QWEN_SETTINGS} not found (run claude-qwen once)")
-    data = json.loads(QWEN_SETTINGS.read_text())
+    settings = implementer_settings()
+    if not settings or not settings.is_file():
+        return Step("implementer edit hook", False, f"{settings} not found (start the implementer once)")
+    data = json.loads(settings.read_text())
     post = data.setdefault("hooks", {}).setdefault("PostToolUse", [])
     ours = [e for e in post if any(h.get("command", "").endswith("hooks/edit_check.py") for h in e.get("hooks", []))]
     if len(ours) == 1 and any(h.get("command") == EDIT_HOOK for h in ours[0].get("hooks", [])):
-        return Step("qwen edit hook", True, "ok")
+        return Step("implementer edit hook", True, "ok")
     if not apply:
-        return Step("qwen edit hook", False, "PostToolUse edit_check.py not registered (or registered from another "
-                                             "checkout) for claude-qwen")
+        return Step("implementer edit hook", False, f"PostToolUse edit_check.py not registered (or registered from "
+                                                    f"another checkout) in {settings}")
     post[:] = [e for e in post if e not in ours]  # an entry from another checkout is replaced, never duplicated
     post.append({"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": EDIT_HOOK}]})
-    tmp = QWEN_SETTINGS.with_suffix(".json.tmp")
+    tmp = settings.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    os.replace(tmp, QWEN_SETTINGS)
-    return Step("qwen edit hook", True, "registered")
+    os.replace(tmp, settings)
+    return Step("implementer edit hook", True, f"registered in {settings}")
 
 
 def venv_python() -> Path:
@@ -113,19 +134,18 @@ def _workmux() -> Step:
     return Step("workmux", off and pinned in v, detail)
 
 
-QWEN_ENV = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "claude-qwen/env"
-
-
-def _qwen_env() -> Step:
-    """The llama.cpp address is machine-local: it lives in this file, never in the (public) repository."""
-    if QWEN_ENV.is_file() and "CLAUDE_QWEN_UPSTREAM_HOST=" in QWEN_ENV.read_text():
-        return Step("qwen upstream", True, str(QWEN_ENV))
-    return Step("qwen upstream", False, f"write CLAUDE_QWEN_UPSTREAM_HOST=<llama.cpp address> to {QWEN_ENV}")
+def _local_env() -> Step:
+    """The local agent's model, server address and config dir are machine-local, never in the (public) repository."""
+    env, path = registry.local_env(), registry.local_env_path()
+    missing = [k for k in LOCAL_REQUIRED if not env.get(k)]
+    if missing:
+        return Step("local agent settings", False, f"set {', '.join(missing)} in {path}")
+    return Step("local agent settings", True, str(path))
 
 
 def run(apply: bool) -> list[Step]:
-    steps = [_link(n, t, apply) for n, t in LINKS.items()]
-    steps.append(_qwen_env())
+    steps = [_link(n, t, apply) for n, t in links().items()]
+    steps.append(_local_env())
     steps.append(_edit_hook(apply))
     try:
         steps.append(_venv(apply))

@@ -1,4 +1,5 @@
-"""Model calls. Commands are overridable (AGENTKIT_QWEN / AGENTKIT_CLAUDE) so tests can use fakes."""
+"""Agent calls by role. Which agent takes a role comes from the registry (agents.json); commands are overridable
+(AGENTKIT_IMPLEMENTER / AGENTKIT_CLAUDE) so tests can use fakes."""
 
 from __future__ import annotations
 
@@ -8,9 +9,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import tracing
+from . import registry, tracing
 
-QWEN = os.environ.get("AGENTKIT_QWEN", str(Path.home() / ".local/bin/claude-qwen"))
 CLAUDE = os.environ.get("AGENTKIT_CLAUDE", "claude")
 REVIEW_MODEL = os.environ.get("AGENTKIT_REVIEW_MODEL")  # None = the user's default model
 TIMEOUT_S = int(os.environ.get("AGENTKIT_AGENT_TIMEOUT", "3600"))
@@ -28,12 +28,12 @@ BRIEF_FILE = "AGENT_BRIEF.md"   # short, human-written project brief given to ev
 BRIEF_MAX_CHARS = 6000
 
 
-# Explicit permissions for the implementer, so it never depends on claude-qwen's interactive defaultMode
+# Explicit permissions for the implementer, so it never depends on its Claude Code config's interactive defaultMode
 # (auto mode's client-side classifier ends 2027-01-15, and each check takes ~30 s). It works in an isolated
 # worktree; these run the project's own build and test tooling, which is as powerful as `make verify` itself.
 # --strict-mcp-config (both roles): pipeline agents use no MCP servers, and loading the user's MCP tool
 # definitions cost ~78k extra tokens per reviewer request (measured 2026-12-09 via Langfuse: 86k -> 8k context,
-# $0.35 -> $0.03 for a trivial sonnet call).
+# $0.35 -> $0.03 for a trivial reviewer call).
 # --tools: load only the tools the implementer uses; the full Claude Code tool set is ~12k tokens of prefill
 # per request on the local llama.cpp (measured 2026-12-09: 20k -> 8k context, ~13s -> ~5s for a trivial call).
 # Skill stays so the implementer can read engineering-workflow.
@@ -59,7 +59,7 @@ reviewer will adversarially review your diff and deterministic checks gate the m
 - End with: files changed, verification run and result, open questions, Status."""
 
 REVIEWER_ROLE = """ROLE OVERRIDE: you are the independent REVIEWER in agent-task, not the orchestrator. This instruction takes
-precedence over any role file in CLAUDE.md. Do not delegate, do not call agent-task or claude-qwen, and do not edit
+precedence over any role file in CLAUDE.md. Do not delegate, do not call agent-task, ageha or another agent, and do not edit
 files in the repository. You have no stake in the work; your job is to find what is wrong with it."""
 
 CONTRACT_PROMPT = """{brief}Review this task spec BEFORE implementation (a "sprint contract"). Approve only if an implementer with no
@@ -193,8 +193,15 @@ def _run(cmd: list[str], prompt: str, cwd: Path, log_path: Path) -> Reply:
     return Reply(d.get("session_id"), d.get("result") or "", d.get("structured_output"), str(log_path), usage)
 
 
+def implementer() -> registry.Agent:
+    agent = registry.primary("implement")
+    if agent.runtime != "claude-code":
+        raise AgentError(f"implementer {agent.name} has runtime {agent.runtime!r}; only claude-code is supported")
+    return agent
+
+
 def implement(worktree: Path, prompt: str, log_path: Path, resume: str | None = None) -> Reply:
-    cmd = [QWEN, "-p", "--output-format", "json", "--strict-mcp-config", "--tools", IMPLEMENTER_TOOLS,
+    cmd = [implementer().command(), "-p", "--output-format", "json", "--strict-mcp-config", "--tools", IMPLEMENTER_TOOLS,
            "--append-system-prompt", IMPLEMENTER_PROMPT,
            "--permission-mode", IMPLEMENTER_PERMISSION_MODE, "--allowedTools", ",".join(IMPLEMENTER_ALLOWED_TOOLS)]
     if resume:

@@ -4,7 +4,7 @@
   "AGENTKIT_AGENT_TIMEOUT": "3"
  },
  "files": {
-  "qwen-1.sh": "echo '# partial work' >> calc.py; sleep 20\n"
+  "implement-1.sh": "echo '# partial work' >> calc.py; sleep 20\n"
  },
  "expect": {
   "status": "error",

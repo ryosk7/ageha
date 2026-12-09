@@ -1,7 +1,7 @@
 {
  "incident": "2026-12-09: reviewers blocked on ints >= 2**53 and str subclasses; 3 rounds spent, code bloated.",
  "files": {
-  "qwen-1.sh": "echo '# try 1' >> calc.py\n",
+  "implement-1.sh": "echo '# try 1' >> calc.py\n",
   "review-1.json": {
    "verdict": "request_changes",
    "findings": [

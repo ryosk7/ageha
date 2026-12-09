@@ -1,7 +1,7 @@
 {
- "incident": "2026-12-09: Qwen hit the 16384 output-token cap five times while thinking, without one Write.",
+ "incident": "2026-12-09: the implementer hit the 16384 output-token cap five times while thinking, without one Write.",
  "files": {
-  "qwen-1.result.json": {
+  "implement-1.result.json": {
    "type": "result",
    "is_error": true,
    "result": "API Error: Claude's response exceeded the 16384 output token maximum.",

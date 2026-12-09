@@ -11,7 +11,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from agentkit import decide, events, store
+from agentkit import decide, events, registry, store
 from agentkit.store import Task
 
 STATUS_JA = {"running": "実行中", "merged": "merge 済み", "needs_human": "承認待ち", "contract_rejected": "仕様の差し戻し",
@@ -140,10 +140,24 @@ def history(task_id: str) -> str:
 
 # ---------------------------------------------------------------- live progress
 
-def qwen_activity(t: Task) -> str:
-    """Qwen's last action, read from its live Claude Code transcript (written as it works)."""
+def _implementer_name(t: Task) -> str:
+    if t.implementer:
+        return t.implementer
+    try:
+        return registry.primary("implement").name
+    except SystemExit:
+        return "?"
+
+
+def implementer_activity(t: Task) -> str:
+    """The implementer's last action, read from its live Claude Code transcript (written as it works)."""
     wt = t.worktree or ""
-    proj = Path.home() / ".claude-qwen/projects" / wt.replace("/", "-").replace(".", "-")
+    agents = registry.load()
+    agent = agents.get(_implementer_name(t))
+    config_dir = agent.config_dir() if agent else None
+    if not config_dir:
+        return ""
+    proj = config_dir / "projects" / wt.replace("/", "-").replace(".", "-")
     files = sorted(proj.glob("*.jsonl"), key=lambda f: f.stat().st_mtime) if proj.is_dir() else []
     if not files:
         return ""
@@ -162,7 +176,7 @@ def qwen_activity(t: Task) -> str:
                 last = f"{c.get('name')} {str(arg).replace(wt + '/', '')[:70]}"
             elif c.get("type") == "thinking":
                 last = "考え中"
-    return f"Qwen の最後の操作: {last or '—'}（{ago(f.stat().st_mtime)}前）"
+    return f"実装担当（{_implementer_name(t)}）の最後の操作: {last or '—'}（{ago(f.stat().st_mtime)}前）"
 
 
 def phase(t: Task) -> str:
@@ -171,13 +185,13 @@ def phase(t: Task) -> str:
     if not t.contract:
         return "① 仕様のレビュー中"
     if not t.rounds:
-        return "② ラウンド1: Qwen が実装中"
+        return f"② ラウンド1: 実装担当（{_implementer_name(t)}）が実装中"
     last = t.rounds[-1]
-    if "qwen_report" not in last:
-        return f"② ラウンド{last.get('round')}: Qwen が実装中"
+    if "implementer_report" not in last:
+        return f"② ラウンド{last.get('round')}: 実装担当（{_implementer_name(t)}）が実装中"
     if "outcome" not in last:
         return f"③ ラウンド{last.get('round')}: 検証とレビュー中"
-    return f"② ラウンド{last.get('round', 0) + 1}: Qwen が実装中"
+    return f"② ラウンド{last.get('round', 0) + 1}: 実装担当（{_implementer_name(t)}）が実装中"
 
 
 def progress(tasks: list[Task]) -> str:
@@ -188,7 +202,7 @@ def progress(tasks: list[Task]) -> str:
         lines.append("実行中のタスクはありません。")
     for t in running:
         lines += [f"■ {t.title}", f"   ID: {t.id}   開始から {ago(t.created)}", "   今: " + phase(t)]
-        act = qwen_activity(t)
+        act = implementer_activity(t)
         if act:
             lines.append("   " + act)
         lines += [f"   {round_line(r)}" for r in t.rounds if "review" in r or "verify_ok" in r]

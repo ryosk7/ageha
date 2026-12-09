@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Stand-in for claude / claude-qwen in agentkit tests.
+"""Stand-in for claude / ageha-local in agentkit tests.
 
-Role comes from FAKE_ROLE (qwen|claude). Script dir FAKE_DIR holds, per call number n (1-based, per kind):
-  qwen-<n>.sh            shell run in the cwd (the worktree) to simulate implementation
+Role comes from FAKE_ROLE (implement|claude). Script dir FAKE_DIR holds, per call number n (1-based, per kind):
+  implement-<n>.sh            shell run in the cwd (the worktree) to simulate implementation
   contract-<n>.json      structured output for a contract review
   review-<n>.json        structured output for a code review
   review-<n>.sh          optional shell run by the reviewer (e.g. to dirty the worktree)
-Missing files: qwen does nothing; contract agrees; review approves.
+Missing files: implement does nothing; contract agrees; review approves.
 """
 
 import json
@@ -19,8 +19,8 @@ d = Path(os.environ["FAKE_DIR"])
 role = os.environ["FAKE_ROLE"]
 args = sys.argv[1:]
 def _kind() -> str:
-    if role == "qwen":
-        return "qwen"
+    if role == "implement":
+        return "implement"
     schema = args[args.index("--json-schema") + 1]
     if '"agree"' in schema:
         return "contract"

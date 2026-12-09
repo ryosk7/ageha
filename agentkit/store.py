@@ -48,7 +48,8 @@ class Task:
     status: Status = Status.RUNNING
     branch: str = ""
     worktree: str = ""
-    qwen_session: str | None = None
+    implementer: str | None = None          # registry name of the agent that implemented (agents.json)
+    implementer_session: str | None = None
     rounds: list[dict] = field(default_factory=list)
     contract: dict | None = None
     human_reasons: list[str] = field(default_factory=list)

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse(Bash) hook for the orchestrator: agent-to-agent CLI calls must carry AGENT_TO_AGENT.
 
-When claude drives another agent non-interactively (claude/claude-qwen -p, codex exec, agy -p) the traffic
+When claude drives another agent non-interactively (any agent command in agents.json, or an alias of the local
+agent from local.env, with -p / exec) the traffic
 is agent-to-agent and may be English; the Japanese gate of the driven agent must not judge it. That
 exemption is the AGENT_TO_AGENT=1 marker. This hook denies such a command when it sets no AGENT_TO_AGENT
 at all, so the marker cannot be forgotten. An explicit AGENT_TO_AGENT=0 is respected (e.g. to test the
@@ -14,11 +15,28 @@ from __future__ import annotations
 import json
 import re
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+FALLBACK_AGENTS = ("claude", "codex", "agy", "ageha-local")
+
+
+def agent_commands() -> list[str]:
+    """Agent commands from the registry plus local aliases; the fallback keeps the gate working if that fails."""
+    try:
+        from agentkit import registry
+        names = {a.command_name for a in registry.load().values()}
+        names |= set(registry.local_env().get("AGEHA_LOCAL_ALIASES", "").split())
+        return sorted(names, key=len, reverse=True)
+    except Exception:
+        return list(FALLBACK_AGENTS)
+
 
 # The agent must be in command position: line start or after ; & | ( ` $( , optionally behind env assignments
 # and wrappers (timeout N, nohup, env, exec, command). Mentions inside comments, strings or code don't match.
 PREFIX = r"(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*|timeout\s+\S+|nohup|env|exec|command)\s+)*"
-AGENT = r"(?:^|[;&|(`]|\$\()\s*" + PREFIX + r"(?:\S*/)?(?:claude|claude-qwen|codex|agy)(?=\s)"
+AGENT = (r"(?:^|[;&|(`]|\$\()\s*" + PREFIX + r"(?:\S*/)?(?:" + "|".join(map(re.escape, agent_commands()))
+         + r")(?=\s)")
 NONINTERACTIVE = re.compile(AGENT + r"[^;&|\n]*?(?:\s-p\b|\s-p=|\s--print\b|\s--prompt\b|\sexec\b)", re.M)
 REASON = ("This command drives another agent non-interactively. Agent-to-agent traffic must carry the marker "
           "so the driven agent's Japanese gate does not judge it: prefix the command with `AGENT_TO_AGENT=1 ` "

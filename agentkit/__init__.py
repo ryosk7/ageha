@@ -2,7 +2,7 @@
 
 Roles (Anthropic planner / generator / evaluator split):
   * orchestrator (claude, interactive): research, design, writes the spec
-  * implementer (claude-qwen):          edits code in an isolated worktree
+  * implementer (role implement):      edits code in an isolated worktree
   * reviewer (fresh claude -p):         reviews the contract, then adversarially reviews the diff
 
 Control flow, merge policy and bookkeeping live here, in code, not in prompts.

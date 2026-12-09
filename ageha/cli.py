@@ -1,7 +1,7 @@
 """ageha: one command for the harness.
 
   ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|github] [--tab]
-                               delegate a spec (Qwen implements, reviewers check, the policy gates the merge)
+                               delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
   ageha watch [--once]         live progress (open it in its own Rex tab)
   ageha approve [ID]           review and approve waiting tasks: a Japanese summary, then y / N / q
@@ -10,7 +10,7 @@
   ageha stats                  outcomes, revert rate, recurring findings
   ageha import                 load tasks from before the event log into it
   ageha resume ID [--spec S]   continue a stopped task's saved work (optionally with an amended spec)
-  ageha setup [--check]        make this machine match the repository (launchers, Qwen proxy, hooks, venv)
+  ageha setup [--check]        make this machine match the repository (launchers, local agent, hooks, venv)
   ageha council "QUESTION"     independent answers from claude / codex / agy, aggregated by evidence
   ageha compete SPEC.md [-n 2] implement a spec n times in parallel, keep the best by evidence
   ageha eval [--real SPEC -k 3]  replay the harness regression suite (or pass^k with real agents)

@@ -1,8 +1,8 @@
 {
  "incident": "2026-12-09: rounds 14 -> 11 blocking findings never converged and used every round.",
  "files": {
-  "qwen-1.sh": "echo '# try 1' >> calc.py\n",
-  "qwen-2.sh": "echo '# try 2' >> calc.py\n",
+  "implement-1.sh": "echo '# try 1' >> calc.py\n",
+  "implement-2.sh": "echo '# try 2' >> calc.py\n",
   "review-1.json": {
    "verdict": "request_changes",
    "findings": [

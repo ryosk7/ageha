@@ -2,17 +2,17 @@
   "_comment": "agent-hygiene config. Budgets are bytes of always-loaded instructions (CLAUDE.md plus @imports, MEMORY.md index). Raising a budget is a deliberate human decision. Instructions were restructured on 2026-12-08: always-on core + role files, procedures in skills.",
   "entrypoints": {
     "~/.claude/CLAUDE.md": 2400,
-    "~/.claude-qwen/CLAUDE.md": 2400
+    "$AGEHA_LOCAL_CONFIG_DIR/CLAUDE.md": 2400
   },
   "memory_globs": [
     "~/.claude/projects/*/memory",
-    "~/.claude-qwen/projects/*/memory"
+    "$AGEHA_LOCAL_CONFIG_DIR/projects/*/memory"
   ],
   "memory_index_budget": 4000,
   "memory_max_age_days": 30,
   "commands": [
     "claude",
-    "claude-qwen",
+    "ageha-local",
     "agent-task",
     "agent-hygiene",
     "rex",
@@ -24,7 +24,7 @@
     "opencode-local",
     "codex",
     "agy",
-    "claude-qwen-automode-off",
+    "ageha-local-automode-off",
     "agent-trace",
     "ageha"
   ],

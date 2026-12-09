@@ -20,9 +20,9 @@ class EvalRunnerTest(unittest.TestCase):
                                   env={**os.environ, "AGEHA_EVALS_DIR": tmp}, timeout=300)
 
     def test_wrong_expectation_fails_with_detail(self):
-        p = self.run_cases({"good": {"incident": "x", "files": {"qwen-1.sh": "echo '# x' >> calc.py\n"},
+        p = self.run_cases({"good": {"incident": "x", "files": {"implement-1.sh": "echo '# x' >> calc.py\n"},
                                      "expect": {"status": "merged", "rounds": 1}},
-                            "bad": {"incident": "x", "files": {"qwen-1.sh": "echo '# x' >> calc.py\n"},
+                            "bad": {"incident": "x", "files": {"implement-1.sh": "echo '# x' >> calc.py\n"},
                                     "expect": {"status": "escalated"}}})
         self.assertEqual(p.returncode, 1, p.stdout)
         self.assertIn("OK  good", p.stdout)

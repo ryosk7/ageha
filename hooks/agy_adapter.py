@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run a Claude Code-format hook (verify_gate.py, japanese_gate.py) under Antigravity CLI (agy).
 
-    agy_adapter.py <hook.py>      (wired in ~/.gemini/config/hooks.json)
+    agy_adapter.py <hook.py>      (wired in ~/.gemini/config/hooks.json)  # model-name-ok: agy's own config dir
 
 agy sends camelCase JSON (conversationId, cwd, transcriptPath, hookEventName, continuationActive) and reads
 {"decision": "continue", "reason": ...} from a Stop hook to keep the agent going. Claude Code hooks expect

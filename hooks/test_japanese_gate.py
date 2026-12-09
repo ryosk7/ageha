@@ -12,9 +12,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import japanese_gate as g  # noqa: E402
 
 HOOK = Path(__file__).with_name("japanese_gate.py")
-JA_REPORT = ("実装しました。`agent-task run` で Qwen が実装し、独立したレビュアーが承認して main に merge されました。"
+JA_REPORT = ("実装しました。`agent-task run` で実装担当が実装し、独立したレビュアーが承認して main に merge されました。"
              "\n\n**Status**：Partially Verified（GitHub は未検証）")
-EN_REPORT = "Implemented it. Qwen wrote the code, the reviewer approved, and it merged into main."
+EN_REPORT = "Implemented it. The implementer wrote the code, the reviewer approved, and it merged into main."
 
 
 def transcript(*assistant_texts, tail_tool_use=False):

@@ -18,7 +18,7 @@ from agentoptimize import core, metrics as M  # noqa: E402
 
 def analysis(n=6, calls=10):
     return {"usage_by_agent": [{"agent": "claude", "calls": calls, "input": 1000, "cached": 800},
-                               {"agent": "qwen", "calls": 5, "input": 500, "cached": 0}],
+                               {"agent": "implement", "calls": 5, "input": 500, "cached": 0}],
             "uncached_prefill": {"requests": 3, "by_agent": {f"agent{i}": {"requests": 1, "uncached_tokens": 100 * i}
                                                              for i in range(n)}},
             "slow_first_token": {"requests": 20, "slow": 4, "slow_seconds": 61.5},

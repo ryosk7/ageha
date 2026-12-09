@@ -11,7 +11,7 @@
     }
    ]
   },
-  "qwen-1.sh": "echo '# try 1' >> calc.py\n"
+  "implement-1.sh": "echo '# try 1' >> calc.py\n"
  },
  "expect": {
   "status": "merged",
