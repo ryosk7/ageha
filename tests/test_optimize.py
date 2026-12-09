@@ -89,10 +89,10 @@ class RunTest(unittest.TestCase):
         r = core.run()
         self.assertEqual(r.outcome, "ok")
         text = r.report.read_text()
-        self.assertIn("| 指標 | 前回 | 今回 | 差 | 差(%) |", text)
+        self.assertIn("| Metric | Previous | Current | Change | Change (%) |", text)
         self.assertIn("f4\\|x", text)  # 5th row shown, pipe escaped
         self.assertNotIn("f5", text)  # 6th row not shown
-        self.assertIn("初回トークンが遅い要求: 4 / 20", text)
+        self.assertIn("Requests with a slow first token: 4 / 20", text)
         self.assertEqual(len(self.history()), 1)
         self.assertEqual(core.pending(), r.report)
 
@@ -107,7 +107,7 @@ class RunTest(unittest.TestCase):
         self.trace.write_text("{}")
         r = core.run()
         self.assertEqual(r.outcome, "error")
-        self.assertIn("エラー", r.report.read_text())
+        self.assertIn("Error", r.report.read_text())
         self.assertEqual(self.history(), [])
         self.assertEqual(core.pending(), r.report)
 
@@ -124,7 +124,7 @@ class RunTest(unittest.TestCase):
         with mock.patch("agenttrace.otlp.load_config", return_value=None):
             r = core.run()
         self.assertEqual(r.outcome, "no_data")
-        self.assertIn("Langfuse が設定されていません", r.report.read_text())
+        self.assertIn("Langfuse is not configured", r.report.read_text())
         self.assertIn("tasks", self.history()[-1]["metrics"])
 
     def test_fetch_failure_is_reported_not_hidden(self):
@@ -140,7 +140,7 @@ class RunTest(unittest.TestCase):
         with mock.patch("agenttrace.otlp.load_config", return_value=object()), \
                 mock.patch("agenttrace.report.fetch", return_value=obs):
             r = core.run()
-        self.assertIn("注意: 取得件数が上限に達したため", r.report.read_text())
+        self.assertIn("Caution: the fetch hit its limit", r.report.read_text())
 
     def test_corrupt_history_line_means_no_delta(self):
         self.state.mkdir(parents=True)
@@ -180,14 +180,14 @@ class CliAndNoticeTest(unittest.TestCase):
                 "commands": [], "subcommands": {}, "retired": {}, "runtime_prefixes": []}))
             p = subprocess.run([str(ROOT / "bin" / "ageha"), "optimize", "run"], capture_output=True, text=True, env=env)
             self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertIn("レポート:", p.stdout)
+            self.assertIn("Report:", p.stdout)
             hook = subprocess.run([sys.executable, str(ROOT / "hooks" / "hygiene_notice.py")], capture_output=True,
                                   text=True, env=env, input="{}")
-            self.assertIn("未確認のハーネス最適化レポートがあります", hook.stdout)
+            self.assertIn("There is an unread harness optimization report", hook.stdout)
             subprocess.run([str(ROOT / "bin" / "ageha"), "optimize", "ack"], check=True, capture_output=True, env=env)
             hook = subprocess.run([sys.executable, str(ROOT / "hooks" / "hygiene_notice.py")], capture_output=True,
                                   text=True, env=env, input="{}")
-            self.assertNotIn("最適化レポート", hook.stdout)
+            self.assertNotIn("optimization report", hook.stdout)
 
 
 if __name__ == "__main__":

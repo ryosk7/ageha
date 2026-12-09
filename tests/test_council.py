@@ -37,7 +37,7 @@ class CouncilGraphTest(RepoFixture):
     def test_members_answer_independently_and_the_judge_aggregates(self):
         p = self.council("Should we cap thinking?", "--members", "claude,codex,agy")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("結論", p.stdout)
+        self.assertIn("Verdict", p.stdout)
         self.assertIn("do X", p.stdout)
         for vendor in ("codex", "agy"):
             prompt = (self.fake / f"{vendor}-prompt-1.txt").read_text()
@@ -53,8 +53,8 @@ class CouncilGraphTest(RepoFixture):
         (self.fake / "agy-fail").write_text("")
         p = self.council("Q?", "--members", "claude,agy")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn("agy: 回答なし", p.stdout)
-        self.assertIn("結論", p.stdout)
+        self.assertIn("agy: no answer", p.stdout)
+        self.assertIn("Verdict", p.stdout)
 
 
 if __name__ == "__main__":

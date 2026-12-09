@@ -11,6 +11,8 @@ What it manages, and why each piece exists:
 - workmux's update check stays off (updates go through `ageha deps`)
 - the scheduled pass^k probe (`ageha eval --real`), a systemd user timer, only when the overlay sets
   "pass_k": {"on_calendar": "Sun 03:00", "k": 3}: every run calls real models and may cost money, so it is opt-in
+- the interface text in the user's language: `ageha translate` started in the background (not for English, not with
+  AGEHA_TRANSLATE=0), so setup stays fast
 It never touches credentials, never upgrades anything that is not pinned in deps.json, and reports every change.
 """
 
@@ -23,7 +25,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentkit import fit, registry
+from agentkit import fit, registry, text
 
 REPO = Path(__file__).resolve().parent.parent
 LIVE = Path.home() / ".config/agents"
@@ -190,6 +192,22 @@ def _pass_k(apply: bool) -> Step:
                 f"installed: {cfg['on_calendar']}, k={cfg.get('k', 3)}" if p.returncode == 0 else p.stderr.strip())
 
 
+def _translate(apply: bool) -> Step:
+    lang = text.language()
+    if lang == text.SOURCE:
+        return Step("translation", True, "English: nothing to translate")
+    if os.environ.get("AGEHA_TRANSLATE") == "0":
+        return Step("translation", True, "off (AGEHA_TRANSLATE=0)")
+    if not apply:
+        return Step("translation", True, f"{lang}: `ageha setup` translates in the background")
+    try:
+        subprocess.Popen([str(REPO / "bin" / "ageha"), "translate", lang], cwd=REPO, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return Step("translation", False, f"{type(e).__name__}: {e}")
+    return Step("translation", True, f"{lang}: `ageha translate` started in the background")
+
+
 def run(apply: bool) -> list[Step]:
     steps = [_link(n, t, apply) for n, t in links().items()]
     steps += _connections()
@@ -200,6 +218,7 @@ def run(apply: bool) -> list[Step]:
         steps.append(Step("venv", False, f"{type(e).__name__}: {e}"))
     steps.append(_workmux())
     steps.append(_pass_k(apply))
+    steps.append(_translate(apply))
     return steps
 
 

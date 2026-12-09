@@ -13,7 +13,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from agentkit.text import msg
+from agentkit.text import say
 
 from . import core
 
@@ -33,21 +33,22 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "run":
         res = core.run(a.days, a.dry_run)
         if res.outcome == "locked":
-            print(msg("optimize.cli.locked"))
+            print(say("Another agent-optimize is running; doing nothing."))
             return 0
-        print(msg("optimize.cli.report", path=res.report))
+        print(say("Report: {path}", path=res.report))
         if res.error:
-            print(msg("optimize.cli.error", error=res.error), file=sys.stderr)
+            print(say("Error: {error}", error=res.error), file=sys.stderr)
         return 1 if res.outcome == "error" else 0
     if a.cmd == "propose":
         from . import propose
         written, rejected = propose.propose(a.report)
         for r in rejected:
-            print(msg("optimize.cli.rejected", reason=r))
+            print(say("Rejected: {reason}", reason=r))
         if not written:
-            print(msg("optimize.cli.no_proposals"))
+            print(say("No proposals."))
             return 0
-        print(msg("optimize.cli.proposals_written"))
+        print(say("Wrote the proposals as specs. Read them and run only the ones you adopt (each verify includes "
+                  "a regression test, and merging needs a person's approval):"))
         for f in written:
             print(f"  ageha run -C {propose.REPO} {f}")
         return 0
@@ -56,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         if p:
             print(p)
         return 0
-    print(msg("optimize.cli.acked") if core.ack() else msg("optimize.cli.nothing_to_ack"))
+    print(say("Marked as read.") if core.ack() else say("No unread report."))
     return 0
 
 

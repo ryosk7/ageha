@@ -62,23 +62,23 @@ class ApproveTest(AgehaFixture):
         self.assertEqual(r["status"], "escalated", r)
         prompts = []
         rc, out = self.ageha("approve", ask=lambda p: prompts.append(p) or "y")
-        self.assertIn("レビューが通らずに止まりました", prompts[0])
+        self.assertIn("stopped without passing review", prompts[0])
         self.assertIn(f"ageha resume {r['task']}", prompts[0])
-        self.assertIn("残っている重大な指摘", out)
+        self.assertIn("Open blocking findings", out)
         self.assertEqual(rc, 0, out)
         self.assertIn("# try", self.git("show", "main:calc.py"))
 
     def test_nothing_waiting(self):
         rc, out = self.ageha("approve")
         self.assertEqual(rc, 0)
-        self.assertIn("承認待ちの変更はありません。", out)
+        self.assertIn("No changes are waiting for approval.", out)
 
     def test_summary_then_yes_merges(self):
         tid = self.waiting_task()
         prompts = []
         rc, out = self.ageha("approve", ask=lambda p: prompts.append(p) or "y")
         self.assertEqual(rc, 0, out)
-        self.assertIn("人の承認が必要な理由", out)
+        self.assertIn("Why a person must approve", out)
         self.assertIn("other.py", out)
         self.assertEqual(len(prompts), 1)
         self.assertIn("[y/N/q]", prompts[0])
@@ -89,7 +89,7 @@ class ApproveTest(AgehaFixture):
         tid = self.waiting_task()
         rc, out = self.ageha("approve", ask=lambda _: "")
         self.assertEqual(rc, 0)
-        self.assertIn("承認しませんでした", out)
+        self.assertIn("Not approved", out)
         self.assertEqual(self.store.load(tid).status.value, "needs_human")
 
     def test_quit_stops_asking(self):
@@ -98,7 +98,7 @@ class ApproveTest(AgehaFixture):
         asked = []
         rc, out = self.ageha("approve", ask=lambda p: asked.append(p) or "q")
         self.assertEqual(len(asked), 1)
-        self.assertIn("終了します", out)
+        self.assertIn("Quitting", out)
 
     def test_refused_without_a_person_at_a_terminal(self):
         self.waiting_task()
@@ -109,7 +109,7 @@ class ApproveTest(AgehaFixture):
         p = subprocess.run([str(AGEHA), "approve"], capture_output=True, text=True,
                            env={**self.env, "CLAUDECODE": "1"})
         self.assertEqual(p.returncode, 2)
-        self.assertIn("エージェントからは承認できません", p.stderr)
+        self.assertIn("Agents cannot approve", p.stderr)
 
 
 class RecheckTest(AgehaFixture):
@@ -143,7 +143,7 @@ class DiscardTest(AgehaFixture):
         tid = self.waiting_task()
         rc, out = self.ageha("discard", tid)
         self.assertEqual(rc, 0, out)
-        self.assertTrue(out.strip().startswith(f"破棄しました: {tid}"), out)
+        self.assertTrue(out.strip().startswith(f"Discarded: {tid}"), out)
         self.assertNotIn("{", out)  # the JSON report is not shown
         t = self.store.load(tid)
         self.assertEqual(t.status.value, "discarded")
@@ -158,8 +158,8 @@ class DiscardTest(AgehaFixture):
         self.git("reset", "-q", "--hard", t.base_sha, cwd=Path(t.worktree))  # worktree matches the base
         rc, out = self.ageha("discard", tid)
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"破棄しました: {tid}", out)
-        self.assertIn("保存する変更はありませんでした", out)
+        self.assertIn(f"Discarded: {tid}", out)
+        self.assertIn("there were no changes to save", out)
         self.assertNotIn("{", out)
         self.assertEqual(self.store.load(tid).status.value, "discarded")
 
@@ -171,7 +171,7 @@ class DiscardTest(AgehaFixture):
         with redirect_stderr(err):
             rc, out = self.ageha("discard", tid)
         self.assertEqual(rc, 2, out)
-        self.assertIn("破棄できません:", err.getvalue())
+        self.assertIn("Cannot discard:", err.getvalue())
         self.assertEqual(self.store.load(tid).status.value, "discarded")
 
     def test_discarding_an_unknown_task_fails(self):
@@ -179,7 +179,7 @@ class DiscardTest(AgehaFixture):
         with redirect_stderr(err):
             rc, _ = self.ageha("discard", "no-such-task")
         self.assertEqual(rc, 2)
-        self.assertIn("破棄できません:", err.getvalue())
+        self.assertIn("Cannot discard:", err.getvalue())
 
     def test_argument_errors_and_help_via_argparse(self):
         tid = self.waiting_task()
@@ -198,10 +198,10 @@ class StatusHistoryWatchTest(AgehaFixture):
         tid = self.waiting_task()
         rc, out = self.ageha("status")
         self.assertIn(tid, out)
-        self.assertIn("承認待ち", out)
+        self.assertIn("waiting for approval", out)
         self.assertIn("ageha approve", out)
         rc, out = self.ageha("status", tid)
-        self.assertIn("次の手", out)
+        self.assertIn("Next step", out)
 
     def test_status_repairs_a_stale_running_task(self):
         rc, r = self.run_task()
@@ -210,36 +210,36 @@ class StatusHistoryWatchTest(AgehaFixture):
         d.update(status="running", pid=2 ** 22 + 4321)
         f.write_text(json.dumps(d))
         rc, out = self.ageha("status")
-        self.assertIn("記録を直しました", out)
+        self.assertIn("Fixed the record", out)
         self.assertEqual(self.store.load(r["task"]).stop_reason, "interrupted")
 
     def test_history_shows_the_recorded_steps(self):
         tid = self.waiting_task()
         rc, out = self.ageha("history", tid)
-        for word in ("開始", "仕様のレビュー", "実装", "検証", "レビュー", "承認待ち"):
+        for word in ("started", "spec reviewed", "implemented", "verified", "reviewed", "waiting for approval"):
             self.assertIn(word, out)
 
     def test_watch_once(self):
         self.waiting_task()
         rc, out = self.ageha("watch", "--once")
-        self.assertIn("実行中のタスクはありません", out)
-        self.assertIn("判断待ち", out)
+        self.assertIn("No tasks are running", out)
+        self.assertIn("Waiting for a decision", out)
 
     def test_watch_one_task_shows_each_step_and_the_outcome(self):
         tid = self.waiting_task()
         rc, out = self.ageha("watch", tid, "--once")
         self.assertEqual(rc, 0)
-        for word in ("仕様レビュー", "実装 1", "検証 1", "レビュー 1", "merge", "判断待ち", "人の判断が必要"):
+        for word in ("spec review", "implement 1", "verify 1", "review 1", "merge", "waiting for a decision", "needs a person"):
             self.assertIn(word, out)
 
     def test_feed_without_transcripts(self):
         tid = self.waiting_task()
         rc, out = self.ageha("watch", tid, "--feed", "--once")
-        self.assertIn("まだ動きはありません", out)
+        self.assertIn("No activity yet", out)
 
     def test_import_and_unknown_command(self):
         rc, out = self.ageha("import")
-        self.assertIn("取り込みました", out)
+        self.assertIn("Imported", out)
         p = subprocess.run([str(AGEHA), "bogus"], capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 2)
 
@@ -267,10 +267,10 @@ class ColumnAlignTest(unittest.TestCase):
     def test_one_line_puts_the_id_at_the_same_display_column(self):
         from ageha import views
         from agentkit.store import Status
-        labels = [("エラー", Status.ERROR, None, None),
-                  ("merge 済み", Status.MERGED, None, None),
-                  ("実行中（プロセスなし）", Status.RUNNING, None, 2 ** 22 + 4321),
-                  ("打ち切り（指摘が減らない）", Status.ESCALATED, "no_progress", None)]
+        labels = [("error", Status.ERROR, None, None),
+                  ("merged", Status.MERGED, None, None),
+                  ("running (no process)", Status.RUNNING, None, 2 ** 22 + 4321),
+                  ("escalated (no progress)", Status.ESCALATED, "no_progress", None)]
         columns = []
         for label, status, stop_reason, pid in labels:
             t = self._task(status, stop_reason, pid)

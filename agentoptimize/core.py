@@ -1,4 +1,4 @@
-"""agent-optimize run: weekly metrics with week-over-week deltas and a Japanese report, announced at session start.
+"""agent-optimize run: weekly metrics with week-over-week deltas and a report (user's language), announced at session start.
 
 Reads Langfuse (via agenttrace) and the agent-task event log; writes only under its own state dir. It calls no
 LLM, changes no repository and pushes nothing. Proposals for harness changes come later, gated by a regression
@@ -6,7 +6,7 @@ suite the optimizer cannot see (docs/ARCHITECTURE.md).
 
 State dir ($AGENT_OPTIMIZE_STATE_DIR, else $XDG_STATE_HOME/agent-optimize):
   metrics.jsonl            one line per run: {"date", "metrics", "delta"}
-  report-YYYY-MM-DD-HHMMSS.md   one Japanese report per run (never overwritten)
+  report-YYYY-MM-DD-HHMMSS.md   one report per run (never overwritten)
   pending                  path of the newest report the user has not acknowledged
   lock                     flock; a second concurrent run exits 0 without writing anything
 """
@@ -20,7 +20,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from agentkit.text import msg
+from agentkit.text import say
 
 from . import metrics as M
 
@@ -57,21 +57,21 @@ def load_analysis(days: float) -> tuple[dict | None, list[str]]:
     try:
         cfg = otlp.load_config()
     except Exception as e:  # missing or unreadable Langfuse config: report it, the task metrics still count
-        return None, [msg("optimize.config_unreadable", error=type(e).__name__, detail=e)]
+        return None, [say("Could not read the Langfuse settings ({error}: {detail})", error=type(e).__name__, detail=e)]
     if cfg is None:
-        return None, [msg("optimize.not_configured")]
+        return None, [say("Langfuse is not configured")]
     try:
         obs = report.fetch(cfg, days, FETCH_LIMIT)
     except Exception as e:
-        return None, [msg("optimize.fetch_failed", error=type(e).__name__, detail=e)]
+        return None, [say("Could not fetch traces ({error}: {detail})", error=type(e).__name__, detail=e)]
     if not obs:
-        return None, [msg("optimize.no_traces")]
+        return None, [say("No traces in this period")]
     analysis = report.analyze(obs)
     analysis["repeated_tool_calls"] = report.repeated_tool_calls(obs)  # analyze() caps these at 20
     analysis["failing_tools"] = report.failing_tools(obs)
     notes = []
     if len(obs) >= FETCH_LIMIT:
-        notes.append(msg("optimize.fetch_limit"))
+        notes.append(say("Caution: the fetch hit its limit, so some data may be missing."))
     return analysis, notes
 
 
@@ -117,42 +117,54 @@ def _table(rows: list[dict], cols: list[tuple[str, str]]) -> list[str]:
     return out
 
 
+def _metric_labels() -> dict[str, str]:
+    return {"llm_calls": say("LLM calls"), "input_tokens": say("input tokens"),
+            "cached_tokens": say("cached input tokens"), "uncached_prefill_requests": say("large uncached requests"),
+            "slow_first_token_requests": say("requests with a slow first token"),
+            "failing_tool_calls": say("failing tool calls"), "repeated_tool_calls": say("repeated identical tool calls"),
+            "tasks": say("tasks"), "merged": say("merged"), "needs_human": say("waited for approval"),
+            "escalated": say("escalated"), "errors": say("errors"), "contract_rejected": say("spec returned"),
+            "contract_pinned": say("spec review skipped"), "mean_rounds": say("mean rounds")}
+
+
 def render(outcome: str, days: float, cur: dict | None, prev: dict | None, d: dict | None,
            analysis: dict | None, notes: list[str], error: str = "") -> str:
-    title = msg(f"optimize.outcome.{outcome}")
-    lines = [msg("optimize.report.title", now=dt.datetime.now()), "",
-             msg("optimize.report.result", title=title), msg("optimize.report.period", days=days), ""]
+    title = {"ok": say("summarized"), "no_data": say("no traces (task records only)"),
+             "error": say("error")}.get(outcome, outcome)
+    metric_labels = _metric_labels()
+    lines = [say("# Harness optimization report ({now:%Y-%m-%d %H:%M})", now=dt.datetime.now()), "",
+             say("- Result: {title}", title=title), say("- Period: last {days:g} days", days=days), ""]
     lines += [f"> {n}" for n in notes]
     if error:
-        lines += ["", msg("optimize.report.error_heading"), "", "```", error, "```"]
+        lines += ["", say("## Error"), "", "```", error, "```"]
     if cur:
-        lines += ["", msg("optimize.report.metrics_heading"), "", msg("optimize.report.metrics_header"),
+        lines += ["", say("## Metrics"), "", say("| Metric | Previous | Current | Change | Change (%) |"),
                   "|---|---|---|---|---|"]
         for k in M.METRIC_KEYS:
             if k in cur:
                 dd = (d or {}).get(k, {})
-                lines.append(f"| {msg(f"optimize.metric.{k}")} | {_fmt((prev or {}).get(k))} | {_fmt(cur.get(k))} | "
+                lines.append(f"| {metric_labels.get(k, k)} | {_fmt((prev or {}).get(k))} | {_fmt(cur.get(k))} | "
                              f"{_fmt(dd.get('abs'))} | {_fmt(dd.get('pct'))} |")
     if analysis:
         prefill = sorted(((a, v) for a, v in (analysis.get("uncached_prefill") or {}).get("by_agent", {}).items()),
                          key=lambda kv: -kv[1].get("uncached_tokens", 0))
         if prefill:
-            lines += ["", msg("optimize.report.prefill_heading"), ""]
+            lines += ["", say("## Large uncached requests (by agent)"), ""]
             lines += _table([{"agent": a, **v} for a, v in prefill],
-                            [("agent", msg("optimize.column.agent")), ("requests", msg("optimize.column.requests")),
-                             ("uncached_tokens", msg("optimize.column.uncached_tokens"))])
+                            [("agent", say("Agent")), ("requests", say("Requests")),
+                             ("uncached_tokens", say("Uncached tokens"))])
         sft = analysis.get("slow_first_token") or {}
         if sft.get("requests"):
-            lines += ["", msg("optimize.report.slow_first_token", slow=sft.get("slow"), requests=sft.get("requests"),
-                              seconds=sft.get("slow_seconds"))]
+            lines += ["", say("Requests with a slow first token: {slow} / {requests} ({seconds} s in all)",
+                              slow=sft.get("slow"), requests=sft.get("requests"), seconds=sft.get("slow_seconds"))]
         if analysis.get("repeated_tool_calls"):
-            lines += ["", msg("optimize.report.repeated_heading"), ""]
-            lines += _table(analysis["repeated_tool_calls"], [("call", msg("optimize.column.call")), ("times", msg("optimize.column.times"))])
+            lines += ["", say("## Repeated identical tool calls (top)"), ""]
+            lines += _table(analysis["repeated_tool_calls"], [("call", say("Call")), ("times", say("Count"))])
         if analysis.get("failing_tools"):
-            lines += ["", msg("optimize.report.failing_heading"), ""]
-            lines += _table(analysis["failing_tools"], [("tool", msg("optimize.column.tool")), ("error", msg("optimize.column.error")),
-                                                        ("count", msg("optimize.column.times"))])
-    lines += ["", msg("optimize.report.ack_hint"), ""]
+            lines += ["", say("## Failing tools (top)"), ""]
+            lines += _table(analysis["failing_tools"], [("tool", say("Tool")), ("error", say("Error")),
+                                                        ("count", say("Count"))])
+    lines += ["", say("When you have read it, run `ageha optimize ack`."), ""]
     return "\n".join(lines)
 
 

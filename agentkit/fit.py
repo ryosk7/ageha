@@ -19,6 +19,7 @@ NEEDS = {
     "judge": {"reasoning": 3, "structured": 2},
     "propose": {"reasoning": 3, "structured": 2},
     "council": {"reasoning": 2, "structured": 2},
+    "translate": {"structured": 2},
 }
 
 
@@ -72,6 +73,15 @@ def council(models: dict[str, Model], *, private: bool = False) -> list[Model]:
     for m in sorted(able("council", models, private=private), key=_judging):
         best.setdefault(m.family, m)
     return list(best.values())
+
+
+def translator(models: dict[str, Model]) -> Model:
+    """Interface text to the user's language: the cheapest model with reliable structured output, preferring
+    one whose data stays on this machine (it runs in the background, often)."""
+    cands = sorted(able("translate", models), key=lambda m: (m.egress, m.cost, -m.structured, m.name))
+    if not cands:
+        raise NoModel(f"ageha: no model can translate (needs {NEEDS['translate']})")
+    return cands[0]
 
 
 @dataclass(frozen=True)

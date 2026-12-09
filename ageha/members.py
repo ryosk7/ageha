@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from agentkit import fit, runtimes
+from agentkit import fit, runtimes, text
 from agentkit.registry import Model
 
 CLAIM = {"type": "object", "additionalProperties": False,
@@ -72,7 +72,9 @@ def member_prompt(question: str, context: str) -> str:
 
 def judge_prompt(question: str, answers: dict[str, dict], order: list[str]) -> str:
     """Answers anonymized and in the given (random) order: the judge must not weigh vendors."""
-    parts = [JUDGE_ROLE, "", f"QUESTION:\n{question}", ""]
+    lang = text.language()
+    parts = [JUDGE_ROLE, f"The user reads decision, agreed and disputed: write them in the language with code {lang}.",
+             "", f"QUESTION:\n{question}", ""]
     for label, name in zip("ABCDEFGH", order):
         parts.append(f"ANSWER {label}:\n{json.dumps(answers[name], ensure_ascii=False, indent=1)}\n")
     return "\n".join(parts)

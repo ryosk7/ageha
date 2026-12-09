@@ -5,7 +5,7 @@
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
   ageha watch [ID [--feed]] [--once]  live dashboard, one task, or its agents' live actions (Rex opens
                                a tab per task by itself)
-  ageha approve [ID]           review and approve waiting tasks: a Japanese summary, then y / N / q
+  ageha approve [ID]           review and approve waiting tasks: a summary, then y / N / q
   ageha recheck [ID]           put tasks waiting for a human through the current gate again (no approval implied)
   ageha discard ID             drop a task (its work is kept as a patch)
   ageha history ID             the task's recorded events
@@ -18,6 +18,7 @@
   ageha eval [--real [SPEC -C REPO] -k 3]  replay the regression suite (or pass^k with real agents)
   ageha deps [try NAME==VER [--apply]]  pinned dependencies; validated upgrades
   ageha models [observe [--check]]  model profiles and the cast; observe: what the records suggest changing
+  ageha translate [LANG]       translate the interface text into LANG (default: the configured language)
   ageha trace|hygiene|optimize ...   the tracing, hygiene and optimizer tools
 """
 
@@ -33,7 +34,7 @@ from pathlib import Path
 
 from agentkit import cli as agentkit_cli
 from agentkit import events, store, task
-from agentkit.text import msg
+from agentkit.text import say
 
 from . import views
 
@@ -51,26 +52,28 @@ def human_terminal() -> bool:
 def cmd_status(task_id: str | None) -> int:
     fixed = task.reconcile_stale()
     for tid in fixed:
-        print(msg("cli.status.fixed_stale", task_id=tid))
+        print(say("Fixed the record: {task_id} was stuck as running, so it is now interrupted (the diff is saved).",
+                  task_id=tid))
     if task_id:
         print(views.detail(store.load(task_id)))
         return 0
     tasks = _tasks()
     if not tasks:
-        print(msg("cli.status.no_tasks"))
+        print(say("No tasks yet."))
         return 0
     for t in tasks[-20:]:
         print(views.one_line(t))
     waiting = [t for t in tasks if t.status.value == "needs_human"]
     if waiting:
-        print("\n" + msg("cli.status.waiting", n=len(waiting)))
+        print("\n" + say("Waiting for approval: {n}. Review them with `ageha approve`.", n=len(waiting)))
     return 0
 
 
 
 def cmd_approve(task_id: str | None, ask=input) -> int:
     if not human_terminal():
-        print(msg("cli.approve.not_human"), file=sys.stderr)
+        print(say("ageha approve is run by a person in a terminal (such as a Rex pane). Agents cannot approve."),
+              file=sys.stderr)
         return 2
     if task_id:
         candidates = [store.load(task_id)]
@@ -79,24 +82,27 @@ def cmd_approve(task_id: str | None, ask=input) -> int:
         candidates = [t for t in _tasks() if t.status.value == "needs_human"]
         candidates += [t for t in _tasks() if t.status.value == "escalated" and t.worktree and Path(t.worktree).is_dir()]
     if not candidates:
-        print(msg("cli.approve.nothing"))
+        print(say("No changes are waiting for approval."))
         return 0
     rc = 0
     for i, t in enumerate(candidates, 1):
         print(f"\n[{i}/{len(candidates)}]")
         print(views.approval_summary(t))
-        question = "\n" + msg("cli.approve.question")
+        question = "\n" + say("Approve and merge this change? [y/N/q] ")
         if t.status.value == "escalated":
-            question = "\n" + msg("cli.approve.question_escalated", task_id=t.id)
+            question = "\n" + say("This task stopped without passing review. Merge it anyway, with the open findings? "
+                                  "(To keep fixing it: `ageha resume {task_id}`) [y/N/q] ", task_id=t.id)
         answer = ask(question).strip().lower()
         if answer == "q":
-            print(msg("cli.approve.quit"))
+            print(say("Quitting."))
             break
         if answer != "y":
-            print(msg("cli.approve.declined"))
+            print(say("Not approved (left as is)."))
             continue
         code = task.approve(t.id)
-        print(msg("cli.approve.merged") if code == 0 else msg("cli.approve.merge_failed", code=code, task_id=t.id))
+        print(say("Merged.") if code == 0 else
+              say("Approved, but the merge failed (exit code {code}). See why with `ageha status {task_id}`.",
+                  code=code, task_id=t.id))
         rc = rc or code
     return rc
 
@@ -107,16 +113,16 @@ def cmd_discard(task_id: str) -> int:
         with contextlib.redirect_stdout(io.StringIO()):  # the JSON report is not for humans
             task.discard(task_id)
     except SystemExit as exc:
-        print(msg("cli.discard.cannot", error=exc.code), file=sys.stderr)
+        print(say("Cannot discard: {error}", error=exc.code), file=sys.stderr)
         return 2
     except KeyError as exc:
-        print(msg("cli.discard.cannot", error=exc), file=sys.stderr)
+        print(say("Cannot discard: {error}", error=exc), file=sys.stderr)
         return 2
     t = store.load(task_id)
     if t.final_patch:
-        print(msg("cli.discard.saved", task_id=t.id, path=t.final_patch))
+        print(say("Discarded: {task_id} (work saved to {path})", task_id=t.id, path=t.final_patch))
     else:
-        print(msg("cli.discard.nothing_saved", task_id=t.id))
+        print(say("Discarded: {task_id} (there were no changes to save)", task_id=t.id))
     return 0
 
 
@@ -126,30 +132,35 @@ def cmd_models(argv: list[str]) -> int:
     if argv[:1] == ["observe"]:
         obs = observe.collect(_tasks())
         for name, o in sorted(obs.items()):
-            print(msg("cli.models.observed", name=name, reviews=o.reviews, unavailable=o.unavailable,
+            print(say("{name}: {reviews} reviews ({unavailable} unavailable), {blocking} blocking findings "
+                      "({downgraded} downgraded for weak evidence), {implemented} implementations",
+                      name=name, reviews=o.reviews, unavailable=o.unavailable,
                       blocking=o.blocking, downgraded=o.downgraded, implemented=o.implemented)
-                  + (msg("cli.models.stops", stops=dict(o.stops)) if o.stops else ""))
+                  + (say(", stops {stops}", stops=dict(o.stops)) if o.stops else ""))
         suggestions = observe.suggest(models, obs)
         if not suggestions:
-            print("\n" + msg("cli.models.no_suggestions"))
+            print("\n" + say("The records give no reason yet to change values in models.json."))
             return 0
-        print("\n" + msg("cli.models.suggestions"))
+        print("\n" + say("Suggested changes to models.json (make them in a reviewed commit):"))
         for s in suggestions:
-            print("  " + msg("cli.models.suggestion", model=s.model, trait=s.trait, current=s.current,
-                                 proposed=s.proposed, evidence=s.evidence))
+            print("  " + say("{model}.{trait}: {current} → {proposed} ({evidence})", model=s.model, trait=s.trait,
+                             current=s.current, proposed=s.proposed, evidence=s.evidence))
         return 1 if "--check" in argv else 0  # --check: a suggestion puts it in the monthly hygiene report
     if argv:
         print("ageha models [observe]", file=sys.stderr)
         return 2
     for m in models.values():
-        print(msg("cli.models.model", name=m.name, family=m.family, reasoning=m.reasoning, calibration=m.calibration,
+        print(say("{name}: family {family}, reasoning {reasoning}, calibration {calibration}, structured {structured}, "
+                  "tools {tool_use}, cost {cost}, concurrency {concurrency}",
+                  name=m.name, family=m.family, reasoning=m.reasoning, calibration=m.calibration,
                   structured=m.structured, tool_use=m.tool_use, cost=m.cost, concurrency=m.concurrency)
-              + (msg("cli.models.local_only") if not m.egress else ""))
+              + (say(", stays local") if not m.egress else ""))
     cast = fit.team(models)
     second = fit.second_opinions(models, cast.reviewer, cast.implementer)
-    print("\n" + msg("cli.models.cast", implementer=cast.implementer.name, contract=cast.contract.name,
-                     reviewer=cast.reviewer.name,
-                     second=", ".join(m.name for m in second) or msg("cli.models.none"),
+    print("\n" + say("Current cast: implementer {implementer}, spec review {contract}, code review {reviewer}, "
+                     "extra reviewers {second}, council {council}",
+                     implementer=cast.implementer.name, contract=cast.contract.name, reviewer=cast.reviewer.name,
+                     second=", ".join(m.name for m in second) or say("none"),
                      council=", ".join(m.name for m in fit.council(models))))
     return 0
 
@@ -195,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "recheck":
         ids = rest or [t.id for t in _tasks() if t.status.value == "needs_human" and t.worktree and Path(t.worktree).is_dir()]
         if not ids:
-            print(msg("cli.approve.nothing"))
+            print(say("No changes are waiting for approval."))
         rc = 0
         for tid in ids:
             rc = max(rc, task.recheck(tid))
@@ -224,8 +235,11 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "setup":
         from . import setup
         return setup.main(rest)
+    if cmd == "translate":
+        from agentkit import text
+        return text.main(rest)
     if cmd == "import":
-        print(msg("cli.imported", n=events.import_legacy()))
+        print(say("Imported {n} tasks into the event log.", n=events.import_legacy()))
         return 0
     if cmd == "trace":
         from agenttrace.cli import main as trace_main
@@ -236,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "optimize":
         from agentoptimize.cli import main as optimize_main
         return optimize_main(rest)
-    print(msg("cli.unknown_command", cmd=cmd) + f"\n{__doc__}", file=sys.stderr)
+    print(say("ageha: unknown command: {cmd}", cmd=cmd) + f"\n{__doc__}", file=sys.stderr)
     return 2
 
 

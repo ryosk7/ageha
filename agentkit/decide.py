@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from agentkit.text import msg
+from agentkit.text import say
 
 MERGE, NEXT_ROUND, STOP = "merge", "next_round", "stop"
 
@@ -62,7 +62,7 @@ def open_blocking(rnd: dict) -> list[dict]:
 
 # ---------------------------------------------------------------- overall assessment (for people)
 
-# States with a next step for people (text: decide.next.<state> in the message catalog).
+# States with a next step for people (text: next_step()).
 NEXT_STEP_STATES = ("running", "stale", "needs_human", "contract_rejected", "not_fixed", "no_progress", "max_rounds",
                     "timeout", "output_cap", "interrupted", "agent_error", "gate_failure", "merged", "discarded", "error")
 
@@ -70,9 +70,34 @@ NEXT_STEP_STATES = ("running", "stale", "needs_human", "contract_rejected", "not
 @dataclass(frozen=True)
 class Assessment:
     state: str           # one of NEXT_STEP_STATES
-    next_step_ja: str
+    next_step: str
     rounds: int
     blocking_trend: tuple[int, ...]
+
+
+def next_step(state: str) -> str:
+    """What a person does next with a task in this state (built when shown, in the current language)."""
+    return {
+        "running": say("Wait (watch progress with `ageha watch`)"),
+        "stale": say("The process that ran it is gone. Fix the record with `ageha status`, then look at the diff and "
+                     "resubmit or discard"),
+        "needs_human": say("Review and approve with `ageha approve`, or discard with `ageha discard`"),
+        "contract_rejected": say("Fix the spec and resubmit"),
+        "not_fixed": say("Not one blocking finding from the previous round was fixed. Review the findings and the spec, "
+                         "then resubmit as a new task or decide with `ageha approve`"),
+        "no_progress": say("The findings did not decrease. Split the spec, or describe the input domain more fully, "
+                           "and resubmit as a new task"),
+        "max_rounds": say("Read the open findings, then fix the spec and resubmit as a new task, or discard"),
+        "timeout": say("Timed out. Look at the saved diff, split the task into smaller ones and resubmit"),
+        "output_cap": say("The implementer's output exceeded the limit. Split the task into smaller ones and resubmit"),
+        "interrupted": say("Interrupted. Look at the saved diff, then resubmit or discard"),
+        "agent_error": say("Agent error. Read the log, fix the cause and resubmit"),
+        "gate_failure": say("A merge precondition broke (such as a rebase conflict). Check the change and approve "
+                            "again, or resubmit"),
+        "merged": say("Done"),
+        "discarded": say("Discarded"),
+        "error": say("Read the log to find the cause"),
+    }[state]
 
 
 def assess(status: str, stop_reason: str | None, rounds: list[dict], pid_alive: bool) -> Assessment:
@@ -83,4 +108,4 @@ def assess(status: str, stop_reason: str | None, rounds: list[dict], pid_alive: 
     else:
         state = status if status in NEXT_STEP_STATES else "error"
     trend = tuple(c for c in (blocking_count(r) for r in rounds) if c is not None)
-    return Assessment(state, msg(f"decide.next.{state}"), len(rounds), trend)
+    return Assessment(state, next_step(state), len(rounds), trend)

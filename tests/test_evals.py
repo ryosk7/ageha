@@ -70,23 +70,23 @@ class EvalRunnerTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(lines), 2)
         self.assertIn(time.strftime("%Y-%m-%d %H:%M", time.localtime(ts1)), lines[0])
-        self.assertIn("pass^3: 失敗（2/3）", lines[0])
+        self.assertIn("pass^3: failed (2/3)", lines[0])
         self.assertIn("impl", lines[0])
         self.assertIn("rev", lines[0])
         self.assertIn(time.strftime("%Y-%m-%d %H:%M", time.localtime(ts2)), lines[1])
-        self.assertIn("pass^2: 成功（2/2）", lines[1])
+        self.assertIn("pass^2: passed (2/2)", lines[1])
 
     def test_history_with_no_file_or_no_valid_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             rc, lines = self.history_output(Path(tmp) / "missing" / "pass-k.jsonl", None)
             self.assertEqual(rc, 0)
-            self.assertEqual(lines, ["記録はまだありません。"])
+            self.assertEqual(lines, ["No records yet."])
             rc, lines = self.history_output(Path(tmp) / "empty.jsonl", "")
             self.assertEqual(rc, 0)
-            self.assertEqual(lines, ["記録はまだありません。"])
+            self.assertEqual(lines, ["No records yet."])
             rc, lines = self.history_output(Path(tmp) / "invalid.jsonl", "not json\n")
             self.assertEqual(rc, 0)
-            self.assertEqual(lines, ["記録はまだありません。"])
+            self.assertEqual(lines, ["No records yet."])
 
     def test_history_skips_invalid_lines(self):
         row = {"ts": 1765500000.0, "spec": "s", "k": 3, "statuses": ["merged", "merged", "merged"], "pass": True,
@@ -95,7 +95,7 @@ class EvalRunnerTest(unittest.TestCase):
             rc, lines = self.history_output(Path(tmp) / "pass-k.jsonl", "not json\n" + json.dumps(row) + "\n\n")
         self.assertEqual(rc, 0)
         self.assertEqual(len(lines), 1)
-        self.assertIn("pass^3: 成功（3/3）", lines[0])
+        self.assertIn("pass^3: passed (3/3)", lines[0])
         self.assertIn("impl", lines[0])
         self.assertIn("rev", lines[0])
 

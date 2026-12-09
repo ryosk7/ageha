@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .text import msg
+from .text import say
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = Path(os.environ.get("AGEHA_EVALS_DIR") or ROOT / "evals" / "cases")
@@ -138,13 +138,14 @@ def history() -> None:
             except ValueError:
                 continue
     if not rows:
-        print(msg("evals.no_history"))
+        print(say("No records yet."))
         return
     for row in rows:
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["ts"]))
         team = row["team"]
-        print(msg("evals.history_row", stamp=stamp, k=row["k"],
-                  result=msg("evals.passed") if row["pass"] else msg("evals.failed"),
+        print(say("{stamp}  pass^{k}: {result} ({merged}/{k})  implementer {implementer}, reviewer {reviewer}",
+                  stamp=stamp, k=row["k"],
+                  result=say("passed") if row["pass"] else say("failed"),
                   merged=row["statuses"].count("merged"), implementer=team["implementer"], reviewer=team["reviewer"]))
 
 
@@ -177,12 +178,12 @@ def main(argv: list[str]) -> int:
                 else _probe_repo(Path(tmp) / "probe")
             merged, statuses = real_pass_k(repo, spec, k)
         record(spec, k, statuses)
-        print(msg("evals.pass_k", k=k, result=msg("evals.passed") if merged == k else msg("evals.failed"), merged=merged,
-                  statuses=", ".join(statuses)))
+        print(say("pass^{k}: {result} ({merged}/{k} merged: {statuses})", k=k,
+                  result=say("passed") if merged == k else say("failed"), merged=merged, statuses=", ".join(statuses)))
         return 0 if merged == k else 1
     outcomes = run_suite()
     for o in outcomes:
         print(f"{'OK ' if o.ok else 'NG '} {o.case}" + ("" if o.ok else f": {o.detail}"))
     passed = sum(o.ok for o in outcomes)
-    print(msg("evals.suite", passed=passed, total=len(outcomes)))
+    print(say("Regression tests: {passed}/{total} passed.", passed=passed, total=len(outcomes)))
     return 0 if passed == len(outcomes) else 1

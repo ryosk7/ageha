@@ -18,11 +18,6 @@ from __future__ import annotations
 import json
 import re
 import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from agentkit.text import msg  # noqa: E402
 
 JP_RATIO = 0.3
 MIN_LETTERS = 20
@@ -70,6 +65,11 @@ def tool_text(tool: str, inp: dict) -> str:
     return ""
 
 
+def reason(what: str) -> str:
+    return (f"Reports, questions and proposals to the user must be in Japanese (hook: japanese_gate). Rewrite {what} "
+            "in Japanese. Code, commands, paths, identifiers and proper nouns may stay as they are.")
+
+
 def decide(payload: dict, env: dict) -> dict | None:
     if env.get("AGENT_TO_AGENT") == "1":
         return None
@@ -78,9 +78,9 @@ def decide(payload: dict, env: dict) -> dict | None:
         tool = payload.get("tool_name", "")
         text = tool_text(tool, payload.get("tool_input") or {})
         if text and not is_japanese(text):
-            what = msg("japanese_gate.what.question") if tool == "AskUserQuestion" else msg("japanese_gate.what.plan")
+            what = "the question and its options" if tool == "AskUserQuestion" else "the plan (proposal)"
             return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                           "permissionDecisionReason": msg("japanese_gate.reason", what=what)}}
+                                           "permissionDecisionReason": reason(what)}}
         return None
     if event == "Stop":
         if payload.get("stop_hook_active"):
@@ -90,7 +90,7 @@ def decide(payload: dict, env: dict) -> dict | None:
             path = payload.get("transcript_path")
             text = last_assistant_text(path) if path else ""
         if text and not is_japanese(text):
-            return {"decision": "block", "reason": msg("japanese_gate.reason", what=msg("japanese_gate.what.report"))}
+            return {"decision": "block", "reason": reason("the last report (the whole final message)")}
     return None
 
 

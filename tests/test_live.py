@@ -50,10 +50,10 @@ class TimelineTest(unittest.TestCase):
             ev(11, "step", kind="review", round=2, who=["claude", "gpt"]),
             ev(12, "reviewed", round=2, blocking=1, unavailable={"gpt": "timeout"})])
         self.assertEqual([(s.name, s.state) for s in steps],
-                         [("仕様レビュー", "done"), ("実装 1", "done"), ("検証 1", "failed"), ("実装 2", "done"),
-                          ("検証 2", "done"), ("レビュー 2", "warn")])
+                         [("spec review", "done"), ("implement 1", "done"), ("verify 1", "failed"), ("implement 2", "done"),
+                          ("verify 2", "done"), ("review 2", "warn")])
         self.assertEqual(steps[2].detail, "make verify: exit 2")
-        self.assertIn("重大な指摘 1 件", steps[-1].detail)
+        self.assertIn("blocking findings: 1", steps[-1].detail)
         self.assertIn("gpt", steps[-1].detail)
         self.assertEqual(steps[-1].end - steps[-1].start, 1.0)
 
@@ -63,20 +63,20 @@ class TimelineTest(unittest.TestCase):
             ev(12, "verified", round=1, ok=True, label="make verify"),
             ev(20, "reviewed", round=1, blocking=0, reviewers=["claude"])])
         self.assertEqual([(s.name, s.end - s.start) for s in steps],
-                         [("仕様レビュー", 2.0), ("実装 1", 7.0), ("検証 1", 2.0), ("レビュー 1", 8.0)])
+                         [("spec review", 2.0), ("implement 1", 7.0), ("verify 1", 2.0), ("review 1", 8.0)])
         self.assertEqual((steps[1].who, steps[3].who), (["impl"], ["claude"]))
 
     def test_a_running_step_is_active_and_the_rest_of_the_round_is_pending(self):
         t = task(status=Status.RUNNING)
         steps = board.timeline(t, [ev(1, "contract_pinned"), ev(2, "step", kind="implement", round=1, who=["impl"])])
         self.assertEqual(steps[-1].state, "active")
-        self.assertEqual([s.name for s in board.upcoming(t, steps)], ["検証 1", "レビュー 1", "merge"])
+        self.assertEqual([s.name for s in board.upcoming(t, steps)], ["verify 1", "review 1", "merge"])
 
     def test_endings(self):
         merged = board.timeline(task(), [ev(1, "step", kind="merge"), ev(2, "merged", commit="abcdef123")])
-        self.assertEqual([(s.name, s.state) for s in merged], [("merge", "done"), ("完了", "done")])
+        self.assertEqual([(s.name, s.state) for s in merged], [("merge", "done"), ("done", "done")])
         stopped = board.timeline(task(), [ev(1, "step", kind="review", round=3), ev(2, "stopped", reason="not_fixed")])
-        self.assertEqual((stopped[-1].name, stopped[-1].detail), ("停止", "指摘が直らない"))
+        self.assertEqual((stopped[-1].name, stopped[-1].detail), ("stopped", "findings not fixed"))
 
     def test_transcript_actions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,7 +87,7 @@ class TimelineTest(unittest.TestCase):
                     {"type": "tool_use", "name": "Edit", "input": {"file_path": "/w/calc.py"}}]}},
                 {"message": {"role": "user", "content": "ignored"}}, "not json"]))
             acts = board.transcript_actions(f, "impl", "/w")
-        self.assertEqual([a.text for a in acts], ["考え中…", "Edit calc.py"])
+        self.assertEqual([a.text for a in acts], ["thinking…", "Edit calc.py"])
         self.assertEqual(acts[0].who, "impl")
         self.assertGreater(acts[0].ts, 0)
 
@@ -226,7 +226,7 @@ class RunInTabTest(unittest.TestCase):
         self.assertIn("report of run -C /r spec.md", out.getvalue())
         calls = self.calls()
         new = calls[0]
-        self.assertEqual(new[:3], ["window", "new", "● 準備中"])
+        self.assertEqual(new[:3], ["window", "new", "● preparing"])
         self.assertIn("--focus=false", new)
         self.assertIn("--keep-open", new)
         self.assertIn(["wait", "block:tab"], calls)

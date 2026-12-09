@@ -13,7 +13,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentkit.text import msg
+from agentkit import text
 
 STATE = Path(os.environ.get("AGENT_HYGIENE_STATE_DIR")
              or Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "agent-hygiene")
@@ -22,7 +22,30 @@ CLAUDE = os.environ.get("AGENT_HYGIENE_CLAUDE", "claude")
 MODEL = os.environ.get("AGENT_HYGIENE_MODEL")
 TIMEOUT_S = 1800
 
-# The reviewer prompt is hygiene.review.prompt in the message catalog (agentkit/text.py).
+PROMPT = """You review an agent's memory and instruction files. Do not edit any file; output only a proposal, as \
+Markdown written in the language with code {lang}.
+
+Targets:
+{targets}
+
+Results of the mechanical checks:
+{findings}
+
+For a memory whose deadline (review_by) is near, give the concrete work needed before it (migration steps, update \
+steps). If an external check is FAILED, give the cause and the fix.
+
+For each memory file, read the body and check the facts it states (paths, commands, settings, the state of \
+services, decisions) against the current state of this machine, using read-only commands (ls, cat, grep, \
+systemctl --user status, which and the like). Then propose one of:
+- **Keep**: still correct. Only the last-checked date needs updating (`agent-hygiene touch <path>`).
+- **Update**: partly out of date. Give the replacement text as is.
+- **Delete**: no longer needed, or a duplicate. Give the reason.
+- **Needs a decision**: depends on the user's decision. Say what to confirm.
+
+If an instruction file has stale references, or is over its load budget or has a warning (WARN), propose fixes \
+too. For a WARN, point at what can be cut (text already enforced by a hook or a mechanical check, generalities, \
+duplication) with an estimate of the bytes saved. Back every judgement with the commands you ran and what you \
+observed. Never judge something "correct" on a guess alone."""
 
 
 
@@ -51,9 +74,9 @@ def run_checks(commands: tuple[str, ...]) -> list[CheckResult]:
 def write_report(targets: list[Path], findings: list[str], today: dt.date) -> Path:
     STATE.mkdir(parents=True, exist_ok=True)
     report = STATE / f"review-{today.isoformat()}.md"
-    none = "- " + msg("hygiene.review.none")
-    prompt = msg("hygiene.review.prompt", targets="\n".join(f"- {t}" for t in targets) or none,
-                 findings="\n".join(f"- {f}" for f in findings) or none)
+    none = "- (none)"
+    prompt = PROMPT.format(lang=text.language(), targets="\n".join(f"- {t}" for t in targets) or none,
+                           findings="\n".join(f"- {f}" for f in findings) or none)
     cmd = [CLAUDE, "-p", "--output-format", "text", "--strict-mcp-config", "--tools", "Bash,Read,Grep,Glob",
            "--allowedTools", "Bash,Read,Grep,Glob", "--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit"]
     if MODEL:
@@ -61,7 +84,9 @@ def write_report(targets: list[Path], findings: list[str], today: dt.date) -> Pa
     p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=STATE, timeout=TIMEOUT_S)
     if p.returncode != 0 or not p.stdout.strip():
         raise RuntimeError(f"review agent failed (exit {p.returncode}): {p.stderr.strip()[:500]}")
-    header = msg("hygiene.review.header", date=today.isoformat())
+    header = text.say("# Proposed review of the agent's memory and instruction files ({date})\n\n"
+                      "This proposal was made automatically; the user decides what to adopt. When you have read "
+                      "it, run `agent-hygiene ack`.\n\n", date=today.isoformat())
     report.write_text(header + p.stdout.strip() + "\n", encoding="utf-8")
     PENDING.write_text(str(report))
     return report

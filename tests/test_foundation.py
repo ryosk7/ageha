@@ -70,10 +70,10 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(a.state, "stale")
         a = decide.assess("escalated", "no_progress", [rnd("request_changes", 3), rnd("request_changes", 3)], True)
         self.assertEqual((a.state, a.blocking_trend), ("no_progress", (3, 3)))
-        self.assertIn("分割", a.next_step_ja)
+        self.assertIn("Split", a.next_step)
         self.assertEqual(decide.assess("weird", None, [], True).state, "error")
         for state in decide.NEXT_STEP_STATES:
-            self.assertTrue(decide.assess(state, None, [], True).next_step_ja)
+            self.assertTrue(decide.assess(state, None, [], True).next_step)
 
 
 class InProcessState(unittest.TestCase):
@@ -311,7 +311,7 @@ class CompeteTest(RepoFixture):
                             "--mode", "local", str(self.spec)], capture_output=True, text=True, env=self.env,
                            timeout=120)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("採用", p.stdout)
+        self.assertIn("Adopted", p.stdout)
         merged = self.git("show", "main:calc.py")
         self.assertIn("return a / b", merged)  # the smaller diff won
         self.assertNotIn("x = a", merged)

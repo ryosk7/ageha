@@ -33,7 +33,7 @@ from pathlib import Path
 
 from . import store
 from .store import Status, Task
-from .text import msg
+from .text import say
 
 AGEHA = str(Path(__file__).resolve().parent.parent / "bin" / "ageha")
 AGENT_TASK = str(Path(__file__).resolve().parent.parent / "bin" / "agent-task")
@@ -87,7 +87,7 @@ def run_in_tab(argv: list[str], cwd: Path) -> int | None:
     report = store.ROOT / "reports" / f"{uuid.uuid4().hex}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     env = [f"--env={k}" for k in sorted(os.environ) if k.startswith(PASSED_ENV)]
-    w = _rex("window", "new", "● " + msg("rexui.preparing"), "--focus=false", "--keep-open", "-c", str(cwd), *env,
+    w = _rex("window", "new", "● " + say("preparing"), "--focus=false", "--keep-open", "-c", str(cwd), *env,
              f"--env={IN_TAB}=1", f"--env={REPORT}={report}", f"--env={CALLER}={os.getpid()}", "--json", "--", AGENT_TASK, "run", *argv)
     if not w or not w.get("block_ids"):
         return None

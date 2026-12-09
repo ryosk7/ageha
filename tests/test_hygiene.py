@@ -240,7 +240,7 @@ class CliTest(Home):
         self.assertIn("維持", report.read_text())
         notice = subprocess.run([sys.executable, str(ROOT / "hooks/hygiene_notice.py")], capture_output=True,
                                 text=True, env=self.env)
-        self.assertIn("未確認のメモリ見直し案", json.loads(notice.stdout)["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("unread memory review proposal", json.loads(notice.stdout)["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.cli("ack").returncode, 0)
         self.assertFalse((self.home / "state/pending").exists())
 
@@ -272,7 +272,7 @@ class NoticeTest(Home):
     def test_reports_due_deadline(self):
         self.memory_file("m", verified=dt.date.today().isoformat(),
                          review_by=(dt.date.today() + dt.timedelta(days=5)).isoformat())
-        self.assertIn("期限", self.notice()["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("deadline", self.notice()["hookSpecificOutput"]["additionalContext"])
 
     def test_skipped_for_agent_to_agent(self):
         (self.home / "agents/role.md").write_text("Use `gonetool`.\n")

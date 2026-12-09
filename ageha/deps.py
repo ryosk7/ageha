@@ -19,7 +19,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from agentkit.text import msg
+from agentkit.text import say
 
 from . import setup
 
@@ -57,11 +57,12 @@ def try_upgrade(requirement: str, apply: bool) -> int:
     name, _, version = requirement.partition("==")
     pins = setup.deps()
     if name not in pins["python"] or not version:
-        print(msg("deps.bad_requirement", packages=sorted(pins["python"])), file=sys.stderr)
+        print(say("Give a package from python in deps.json, as NAME==VERSION: {packages}",
+                  packages=sorted(pins["python"])), file=sys.stderr)
         return 2
     uv = shutil.which("uv")
     if not uv:
-        print(msg("deps.no_uv"), file=sys.stderr)
+        print(say("uv is not installed."), file=sys.stderr)
         return 2
     want = {**pins["python"], name: version}
     with tempfile.TemporaryDirectory(prefix="ageha-deps-") as tmp:
@@ -71,24 +72,25 @@ def try_upgrade(requirement: str, apply: bool) -> int:
         p = subprocess.run([uv, "pip", "install", "-q", "--python", str(venv / "bin/python"),
                             *[f"{n}=={v}" for n, v in sorted(want.items())]], capture_output=True, text=True, env=env)
         if p.returncode != 0:
-            print(msg("deps.install_failed", stderr=p.stderr[-800:]))
+            print(say("Install failed:\n{stderr}", stderr=p.stderr[-800:]))
             return 1
         tests = DEPENDENT_TESTS.get(name, [])
         t = subprocess.run([sys.executable, "-m", "unittest", "-q", *tests], cwd=setup.REPO / "tests",
                            capture_output=True, text=True, env={**os.environ, "AGEHA_VENV": str(venv)})
         tail = "\n".join(t.stderr.strip().splitlines()[-3:])
         if t.returncode != 0 or "skipped" in tail:  # a skipped test did not run against the candidate
-            print(msg("deps.tests_failed", requirement=requirement, tests=", ".join(tests), stderr=t.stderr[-1500:]))
+            print(say("Tests failed with {requirement} ({tests}):\n{stderr}", requirement=requirement,
+                      tests=", ".join(tests), stderr=t.stderr[-1500:]))
             return 1
-    print(msg("deps.tests_passed", requirement=requirement, tests=", ".join(tests),
+    print(say("Tests passed with {requirement} ({tests}: {summary}).", requirement=requirement, tests=", ".join(tests),
               summary=tail.splitlines()[-1] if tail else "OK"))
     if not apply:
-        print(msg("deps.apply_hint"))
+        print(say("To adopt it, add --apply. Commit the deps.json change and have it reviewed."))
         return 0
     data = json.loads((setup.REPO / "deps.json").read_text())
     data["python"][name] = version
     (setup.REPO / "deps.json").write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    print(msg("deps.updated", requirement=requirement))
+    print(say("Updated deps.json to {requirement}. Reinstalling the venv.", requirement=requirement))
     return 0 if all(s.ok for s in setup.run(apply=True) if s.name == "venv") else 1
 
 
@@ -102,5 +104,6 @@ def main(argv: list[str]) -> int:
     for name, pinned, have in status():
         mark = "OK " if have == pinned else "NG "
         drift |= have != pinned
-        print(mark + " " + msg("deps.status", name=name, pinned=pinned, have=have or msg("deps.none")))
+        print(mark + " " + say("{name}: pinned {pinned} / installed {have}", name=name, pinned=pinned,
+                               have=have or say("none")))
     return 1 if drift else 0

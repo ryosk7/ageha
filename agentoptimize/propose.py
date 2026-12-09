@@ -15,7 +15,7 @@ import re
 from pathlib import Path
 
 from agentkit import fit, policy, registry, runtimes
-from agentkit.text import msg
+from agentkit.text import say
 
 from . import core
 
@@ -69,7 +69,7 @@ def to_spec(p: dict, report: Path) -> str:
 def propose(report: Path | None = None) -> tuple[list[Path], list[str]]:
     report = report or core.pending() or _latest_report()
     if not report:
-        raise SystemExit(msg("optimize.no_report"))
+        raise SystemExit(say("No report yet. Run `ageha optimize run` first."))
     out_dir = core.state_dir() / "proposals"
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")

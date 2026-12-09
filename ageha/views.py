@@ -11,9 +11,11 @@ import time
 import unicodedata
 from pathlib import Path
 
-from agentkit import decide, events, store, text
+from agentkit import decide, events, store
 from agentkit.store import Task
-from agentkit.text import msg
+from agentkit.text import say
+
+from . import board
 
 # Stop reasons that get a label here; any other reason is shown as is.
 STOP_REASONS = ("not_fixed", "no_progress", "max_rounds", "timeout", "output_cap", "interrupted", "agent_error",
@@ -21,18 +23,29 @@ STOP_REASONS = ("not_fixed", "no_progress", "max_rounds", "timeout", "output_cap
 
 
 def stop_label(reason: str | None) -> str | None:
-    return msg(f"stop.{reason}") if reason in STOP_REASONS else reason
+    return board.stop_label(reason, reason) if reason in STOP_REASONS else reason
 
 
 def event_label(kind: str) -> str:
-    return msg(f"event.{kind}") if f"event.{kind}" in text.catalog(text.lang()) else kind
+    return {"task_started": say("started"), "contract_reviewed": say("spec reviewed"),
+            "contract_pinned": say("spec review skipped (already passed)"), "implemented": say("implemented"),
+            "verified": say("verified"), "reviewed": say("reviewed"), "decided": say("decided"),
+            "stopped": say("stopped"), "merged": say("merged"), "needs_human": say("waiting for approval"),
+            "approved": say("approved"), "discarded": say("discarded"), "synced": say("synced locally"),
+            "imported": say("imported from old records")}.get(kind, kind)
+
+
+def status_text(status: str) -> str:
+    return {"running": say("running"), "merged": say("merged"), "needs_human": say("waiting for approval"),
+            "contract_rejected": say("spec returned"), "escalated": say("escalated"), "error": say("error"),
+            "discarded": say("discarded")}.get(status, status)
 
 
 def ago(ts: float, now: float | None = None) -> str:
     s = max(0, int((now or time.time()) - ts))
     if s >= 3600:
-        return msg("views.hours_minutes", h=s // 3600, m=s % 3600 // 60)
-    return msg("views.minutes_seconds", m=s // 60, s=s % 60) if s >= 60 else msg("views.seconds", s=s)
+        return say("{h}h {m}m", h=s // 3600, m=s % 3600 // 60)
+    return say("{m}m {s:02d}s", m=s // 60, s=s % 60) if s >= 60 else say("{s}s", s=s)
 
 
 def assessment(t: Task) -> decide.Assessment:
@@ -40,11 +53,11 @@ def assessment(t: Task) -> decide.Assessment:
 
 
 def status_label(t: Task) -> str:
-    label = msg(f"status.{t.status.value}")
+    label = status_text(t.status.value)
     if t.status.value == "running" and assessment(t).state == "stale":
-        return msg("views.running_no_process")
+        return say("running (no process)")
     if t.stop_reason and t.stop_reason in STOP_REASONS and t.status.value in ("escalated", "error"):
-        return msg("views.status_with_stop", label=label, stop=stop_label(t.stop_reason))
+        return say("{label} ({stop})", label=label, stop=stop_label(t.stop_reason))
     return label
 
 
@@ -67,16 +80,16 @@ def _blocking(r: dict) -> int | None:
 
 
 def round_line(r: dict) -> str:
-    verify = msg("views.verify_ok") if r.get("verify_ok") else (
-        msg("views.verify_failed") if "verify_ok" in r else msg("views.verify_none"))
-    outcome = r.get("outcome") or msg("views.round_running")
+    verify = say("verify OK") if r.get("verify_ok") else (
+        say("verify failed") if "verify_ok" in r else say("no verify"))
+    outcome = r.get("outcome") or say("running")
     review = r.get("review") or {}
     if review:
         b = _blocking(r)
-        verdict = msg("views.passed") if review.get("verdict") == "approve" else msg("views.changes_requested", n=b)
-        who = msg("views.reviewer_separator").join(review.get("reviewers", ["?"]))
-        return msg("views.round_review", n=r.get("round"), verify=verify, who=who, verdict=verdict)
-    return msg("views.round_outcome", n=r.get("round"), verify=verify, outcome=outcome)
+        verdict = say("passed") if review.get("verdict") == "approve" else say("changes requested ({n} blocking)", n=b)
+        who = say(", ").join(review.get("reviewers", ["?"]))
+        return say("Round {n}: {verify} / review ({who}) {verdict}", n=r.get("round"), verify=verify, who=who, verdict=verdict)
+    return say("Round {n}: {verify} / {outcome}", n=r.get("round"), verify=verify, outcome=outcome)
 
 
 def diff_stat(t: Task) -> str:
@@ -89,55 +102,56 @@ def diff_stat(t: Task) -> str:
 
 def approval_summary(t: Task) -> str:
     """What the user is about to approve (shown by `ageha approve`)."""
-    lines = [f"■ {t.title}", f"  ID: {t.id}", "  " + msg("views.state", status=status_label(t))]
+    lines = [f"■ {t.title}", f"  ID: {t.id}", "  " + say("State: {status}", status=status_label(t))]
     if t.pr_url:
         lines.append(f"  PR: {t.pr_url}")
     if t.human_reasons:
-        lines.append("  " + msg("views.human_reasons"))
+        lines.append("  " + say("Why a person must approve:"))
         lines += [f"    - {x}" for x in t.human_reasons]
     if t.stop_reason == "gate_failure" or t.status.value == "escalated":
-        lines.append("  " + msg("views.caution", message=t.message[:300]))
-    lines += ["  " + msg("views.progress")] + [f"    {round_line(r)}" for r in t.rounds]
+        lines.append("  " + say("Caution: {message}", message=t.message[:300]))
+    lines += ["  " + say("Progress:")] + [f"    {round_line(r)}" for r in t.rounds]
     last = (t.rounds[-1].get("review") or {}) if t.rounds else {}
     open_blocking = [f for f in last.get("findings", []) if f.get("severity") == "blocking"]
     if open_blocking:
-        lines.append("  " + msg("views.open_blocking"))
+        lines.append("  " + say("Open blocking findings:"))
         lines += [f"    - [{f.get('reviewer', 'claude')}] {f.get('summary', '')[:200]}" for f in open_blocking]
     stat = diff_stat(t)
     if stat:
-        lines += ["  " + msg("views.changes")] + [f"    {x}" for x in stat.splitlines()[-12:]]
+        lines += ["  " + say("Changes:")] + [f"    {x}" for x in stat.splitlines()[-12:]]
     if t.worktree and Path(t.worktree).is_dir():
-        lines.append("  " + msg("views.see_diff", worktree=t.worktree, base=t.base_sha[:12]))
+        lines.append("  " + say("See the diff: git -C {worktree} diff {base}...HEAD", worktree=t.worktree, base=t.base_sha[:12]))
     return "\n".join(lines)
 
 
 def detail(t: Task) -> str:
     a = assessment(t)
-    lines = [approval_summary(t), "  " + msg("views.next_step", step=a.next_step_ja)]
+    lines = [approval_summary(t), "  " + say("Next step: {step}", step=a.next_step)]
     if t.final_patch:
-        lines.append("  " + msg("views.saved_patch", path=t.final_patch))
+        lines.append("  " + say("Saved patch: {path}", path=t.final_patch))
     if a.blocking_trend:
-        lines.append("  " + msg("views.blocking_trend", trend=" → ".join(map(str, a.blocking_trend))))
+        lines.append("  " + say("Blocking findings by round: {trend}", trend=" → ".join(map(str, a.blocking_trend))))
     return "\n".join(lines)
 
 
 def history(task_id: str) -> str:
     evs = events.for_task(task_id)
     if not evs:
-        return msg("views.no_history", task_id=task_id)
+        return say("No events recorded for {task_id} (a task from before the event log can be imported with "
+                   "`ageha import`).", task_id=task_id)
     start = evs[0].ts
     out = []
     for e in evs:
         p = e.payload
         extra = {
-            "verified": lambda: f"{'OK' if p.get('ok') else msg('views.failed')} ({p.get('summary')})",
-            "reviewed": lambda: msg("views.reviewed", verdict=p.get("verdict"), blocking=p.get("blocking")),
-            "decided": lambda: msg("views.decided", action=p.get("action"), reason=p.get("reason")),
+            "verified": lambda: f"{'OK' if p.get('ok') else say("failed")} ({p.get('summary')})",
+            "reviewed": lambda: say("{verdict}, {blocking} blocking", verdict=p.get("verdict"), blocking=p.get("blocking")),
+            "decided": lambda: say("{action} ({reason})", action=p.get("action"), reason=p.get("reason")),
             "stopped": lambda: f"{stop_label(p.get('reason'))}: {str(p.get('message'))[:160]}",
-            "contract_reviewed": lambda: msg("views.passed") if p.get("agree")
-            else msg("views.contract_returned", n=len(p.get("issues", []))),
+            "contract_reviewed": lambda: say("passed") if p.get("agree")
+            else say("returned ({n} issues)", n=len(p.get("issues", []))),
             "synced": lambda: str(p.get("outcome")),
-            "implemented": lambda: msg("views.implemented", n=p.get("round")),
+            "implemented": lambda: say("round {n}", n=p.get("round")),
         }.get(e.type, lambda: "")()
         out.append(f"+{ago(start, e.ts):>8}  {event_label(e.type)}  {extra}".rstrip())
     return "\n".join(out)

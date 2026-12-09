@@ -12,20 +12,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from agentkit.events import Event
-from agentkit import text
 from agentkit.store import Task
-from agentkit.text import msg
+from agentkit.text import say
 
 DONE, ACTIVE, FAILED, WARN, PENDING = "done", "active", "failed", "warn", "pending"
 
 
-def _known(key: str) -> bool:
-    return key in text.catalog(text.lang())
+def stop_labels() -> dict[str, str]:
+    """Labels of the stop reasons (built when shown, so they follow the current language)."""
+    return {"not_fixed": say("findings not fixed"), "no_progress": say("no progress"),
+            "max_rounds": say("round limit"), "timeout": say("timed out"), "output_cap": say("output limit"),
+            "interrupted": say("interrupted"), "agent_error": say("agent error"),
+            "gate_failure": say("merge gate failed"), "contract_rejected": say("spec returned"),
+            "rebase_conflict": say("conflicts with main"), "held": say("waiting for selection"), "error": say("error")}
 
 
 def stop_label(reason: str | None, default: str | None) -> str | None:
     """Label of a stop reason, or default when there is none."""
-    return msg(f"stop.{reason}") if _known(f"stop.{reason}") else default
+    return stop_labels().get(reason or "", default)
+
+
+def step_label(kind: str) -> str:
+    return {"contract": say("spec review"), "implement": say("implement"), "verify": say("verify"),
+            "review": say("review"), "merge": say("merge"), "ci": say("CI"), "carry": say("rebase"),
+            "end": say("done")}.get(kind, kind)
 
 
 ROUND_STEPS = ("implement", "verify", "review")
@@ -44,8 +54,8 @@ class Step:
     @property
     def name(self) -> str:
         if self.kind == "end":
-            return msg(f"board.end.{self.state}") if self.state in (DONE, WARN, FAILED) else msg("board.end.done")
-        return (msg(f"board.step.{self.kind}") if _known(f"board.step.{self.kind}") else self.kind) + (f" {self.round}" if self.round else "")
+            return {WARN: say("awaiting you"), FAILED: say("stopped")}.get(self.state, say("done"))
+        return step_label(self.kind) + (f" {self.round}" if self.round else "")
 
 
 def timeline(t: Task, evs: list[Event]) -> list[Step]:
@@ -76,17 +86,17 @@ def timeline(t: Task, evs: list[Event]) -> list[Step]:
             close(e.ts)
             steps.append(Step(p.get("kind", "?"), ACTIVE, e.ts, round=p.get("round"), who=list(p.get("who") or [])))
         elif e.type == "contract_pinned":
-            steps.append(Step("contract", DONE, e.ts, e.ts, detail=msg("board.contract_pinned")))
+            steps.append(Step("contract", DONE, e.ts, e.ts, detail=say("spec already passed (no re-review)")))
         elif e.type == "contract_reviewed":
             ensure("contract", None)
             close(e.ts, DONE if p.get("agree") else FAILED,
-                  msg("board.passed") if p.get("agree")
-                  else msg("board.contract_returned", issues="; ".join(p.get("issues") or [])[:120]))
+                  say("passed") if p.get("agree")
+                  else say("returned: {issues}", issues="; ".join(p.get("issues") or [])[:120]))
         elif e.type == "carried":
             conflicts = p.get("conflicts") or []
             steps.append(Step("carry", WARN if conflicts else DONE, e.ts, e.ts,
-                              detail=msg("board.conflicts", n=len(conflicts)) if conflicts
-                              else msg("board.no_conflicts")))
+                              detail=say("conflicts for the implementer to resolve: {n}", n=len(conflicts)) if conflicts
+                              else say("no conflicts")))
         elif e.type == "implemented":
             ensure("implement", p.get("round"))
             if not steps[-1].who and t.implementer:
@@ -104,9 +114,9 @@ def timeline(t: Task, evs: list[Event]) -> list[Step]:
         elif e.type == "reviewed":
             blocking = p.get("blocking") or 0
             missing = list((p.get("unavailable") or {}).keys())
-            detail = msg("board.passed") if blocking == 0 else msg("board.blocking", n=blocking)
+            detail = say("passed") if blocking == 0 else say("blocking findings: {n}", n=blocking)
             if missing:
-                detail += msg("board.unavailable", names=", ".join(missing))
+                detail += say(" (unavailable: {names})", names=", ".join(missing))
             ensure("review", p.get("round"))
             if not steps[-1].who:
                 steps[-1].who = list(p.get("reviewers") or [])
@@ -116,7 +126,8 @@ def timeline(t: Task, evs: list[Event]) -> list[Step]:
             steps.append(Step("end", DONE, e.ts, e.ts, detail=p.get("pr") or (p.get("commit") or "")[:8]))
         elif e.type == "needs_human":
             close(e.ts, WARN)
-            steps.append(Step("end", WARN, e.ts, e.ts, detail=msg("board.needs_human", reasons="; ".join(p.get("reasons") or [])[:160])))
+            reasons = "; ".join(p.get("reasons") or [])[:160]
+            steps.append(Step("end", WARN, e.ts, e.ts, detail=say("needs a person: {reasons}", reasons=reasons)))
         elif e.type == "stopped":
             reason = stop_label(p.get("reason", ""), p.get("reason", ""))
             close(e.ts, FAILED)
@@ -183,7 +194,7 @@ def transcript_actions(path: Path, who: str, worktree: str, limit: int = 400) ->
                 arg = str(arg).replace(worktree + "/", "").replace(worktree, ".").replace("\n", " ")
                 out.append(Action(ts, who, f"{c.get('name')} {arg}".strip()))
             elif c.get("type") == "thinking":
-                out.append(Action(ts, who, msg("board.thinking")))
+                out.append(Action(ts, who, say("thinking…")))
             elif c.get("type") == "text" and c.get("text", "").strip():
                 out.append(Action(ts, who, "💬 " + c["text"].strip().splitlines()[0]))
     return out

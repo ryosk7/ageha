@@ -41,7 +41,7 @@ class AgyAdapterTest(unittest.TestCase):
         r = run("japanese_gate.py", self.stop("I have finished the implementation and all of the tests pass now."))
         out = json.loads(r.stdout)
         self.assertEqual(out["decision"], "continue")
-        self.assertIn("日本語", out["reason"])
+        self.assertIn("Japanese", out["reason"])
 
     def test_real_agy_transcript_format(self):
         p = self.dir / "transcript.jsonl"

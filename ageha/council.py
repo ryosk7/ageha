@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Annotated, TypedDict
 
 from agentkit import fit, registry, store
-from agentkit.text import msg
+from agentkit.text import say
 
 from . import members as M
 
@@ -104,21 +104,21 @@ def run(question: str | None, context: str, names: list[str], resume: str | None
 
 def render(record: dict) -> str:
     v = record["verdict"]
-    lines = [msg("council.title", id=record["id"]), msg("council.members", names=", ".join(record.get("members") or []))]
+    lines = [say("Council {id}", id=record["id"]), say("Members: {names}", names=", ".join(record.get("members") or []))]
     for name, a in (record.get("answers") or {}).items():
         if isinstance(a, str):
-            lines.append("  " + msg("council.no_answer", name=name, error=a[:160]))
+            lines.append("  " + say("{name}: no answer ({error})", name=name, error=a[:160]))
     if isinstance(v, str):
-        lines.append(msg("council.no_verdict", error=v[:400]))
+        lines.append(say("No verdict: {error}", error=v[:400]))
         return "\n".join(lines)
-    lines += ["", msg("council.verdict", confidence=v.get("confidence")), v.get("decision", "")]
+    lines += ["", say("Verdict (confidence {confidence}):", confidence=v.get("confidence")), v.get("decision", "")]
     if v.get("agreed"):
-        lines += ["", msg("council.agreed")] + [f"  - {x}" for x in v["agreed"]]
+        lines += ["", say("Agreed by all:")] + [f"  - {x}" for x in v["agreed"]]
     if v.get("disputed"):
-        lines += ["", msg("council.disputed")]
-        lines += ["  - " + msg("council.dispute", point=d["point"], positions=d["positions"],
+        lines += ["", say("Disputed (what would settle it):")]
+        lines += ["  - " + say("{point}: {positions} ({settle})", point=d["point"], positions=d["positions"],
                                 settle=d["what_would_settle_it"]) for d in v["disputed"]]
-    lines.append("\n" + msg("council.record", path=STATE / "councils" / record["id"] / "result.json"))
+    lines.append("\n" + say("Record: {path}", path=STATE / "councils" / record["id"] / "result.json"))
     return "\n".join(lines)
 
 
@@ -138,7 +138,8 @@ def main(argv: list[str]) -> int:
     else:
         names = [m.name for m in fit.council(registry.load(), private=a.private)]
     if not names and not a.resume:
-        print(msg("council.no_members"), file=sys.stderr)
+        print(say("No model can join the council (with --private, only models whose data stays local are eligible)."),
+              file=sys.stderr)
         return 2
     context = "\n\n".join(f"--- {p}\n{p.read_text()}" for p in a.context)
     print(render(run(a.question, context, names, a.resume)))
