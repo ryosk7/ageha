@@ -218,6 +218,24 @@ class TaskLoopTest(RepoFixture):
         f = self.task_state(r)["rounds"][0]["review"]["findings"][0]
         self.assertEqual((f["severity"], f["downgraded"]), ("minor", "blocking needs a reproduction"))
 
+    def test_base_moving_under_the_work_is_resolved_by_the_implementer_not_a_human(self):
+        # implementing round 1 races a conflicting commit on main; the merge gate cannot rebase, so the work is
+        # carried onto the new main with conflict markers and the implementer resolves them in a resumed task
+        self.script("implement-1.sh", "printf 'def add(a, b):\\n    return a + b  # mine\\n' > calc.py\n"
+                    f"printf 'def add(a, b):\\n    return b + a  # main\\n' > {self.repo}/calc.py\n"
+                    f"git -C {self.repo} commit -qam 'main moved'\n")
+        self.script("implement-2.sh", "grep -q '<<<<<<<' calc.py && "
+                    "printf 'def add(a, b):\\n    return b + a  # main and mine\\n' > calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        state = self.task_state(r)
+        first = json.loads((self.state / "tasks" / state["resumed_from"] / "task.json").read_text())
+        self.assertEqual(first["stop_reason"], "rebase_conflict")
+        prompt = (self.fake / "prompt-implement-2.txt").read_text()
+        self.assertIn("conflict markers", prompt)
+        self.assertIn("calc.py", prompt)
+        self.assertIn("main and mine", self.git("show", "main:calc.py"))
+
     def test_policy_routes_test_weakening_to_human(self):
         (self.repo / "test_calc.py").write_text("assert True\nassert 1 == 1\n")
         self.git("add", "-A")

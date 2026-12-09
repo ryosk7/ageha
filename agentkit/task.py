@@ -28,6 +28,10 @@ class GateFailure(RuntimeError):
     """A precondition for merging no longer holds (e.g. rebase conflict, verify fails after rebase)."""
 
 
+class RebaseConflict(GateFailure):
+    """The base moved and the work no longer applies cleanly: the implementer resolves it in a resumed task."""
+
+
 # ---------------------------------------------------------------- helpers
 
 def _say(msg: str) -> None:
@@ -86,6 +90,25 @@ def _cleanup(t: Task, delete_branch: bool) -> None:
 
 # ---------------------------------------------------------------- loop
 
+def _carry(t: Task, wt: Path, old: Task) -> list[str]:
+    """Apply a stopped task's work onto this task's base. Files that conflict keep conflict markers (committed,
+    for the implementer to resolve); returns their paths."""
+    repo = Path(old.repo)
+    diff = subprocess.run(["git", "-C", str(repo), "diff", "--binary", old.base_sha, old.branch],
+                          capture_output=True, text=True, check=True).stdout
+    if not diff.strip():
+        return []
+    p = subprocess.run(["git", "-C", str(wt), "apply", "--3way", "--whitespace=nowarn"], input=diff,
+                       capture_output=True, text=True)
+    conflicts = gitutil.git(wt, "diff", "--name-only", "--diff-filter=U").splitlines()
+    if p.returncode != 0 and not conflicts:
+        raise GateFailure(f"could not carry the work of {old.id} onto {t.base}: {p.stderr.strip()[:300]}")
+    gitutil.commit_all(wt, f"agent-task {t.id}: carry the work of {old.id}"
+                       + (f" (conflicts: {', '.join(conflicts)})" if conflicts else ""))
+    events.append(t.id, "carried", source=old.id, conflicts=conflicts)
+    return conflicts
+
+
 def _brief(repo: Path, sha: str) -> str | None:
     """The project brief as of the base commit (never the worktree's copy, which the implementer can edit)."""
     p = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{agents.BRIEF_FILE}"], capture_output=True, text=True)
@@ -131,13 +154,17 @@ HOLD_ENV = "AGENTKIT_HOLD"  # "1": an approved task stops as a held candidate in
 
 
 def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_from: Task | None = None) -> int:
-    """resume_from: a stopped task whose work continues here (its branch head is the starting point)."""
+    """resume_from: a stopped task whose work continues here, carried onto the base as it is now."""
     repo = gitutil.toplevel(repo_dir)
     base = base or (resume_from.base if resume_from else None) or gitutil.current_branch(repo)
     if not base:
         raise SystemExit("agent-task: repository is on a detached HEAD; pass --base")
-    base_sha = resume_from.base_sha if resume_from else gitutil.rev(repo, base)
     mode = mode or (resume_from.mode if resume_from else None) or detect_mode(repo)
+    if mode == "github" and resume_from:
+        gitutil.git(repo, "fetch", "-q", "origin", base)
+        base_sha = gitutil.rev(repo, "FETCH_HEAD")
+    else:
+        base_sha = gitutil.rev(repo, base)
     t = Task(id=store.new_id(spec.title), repo=str(repo), base=base, base_sha=base_sha, mode=mode, title=spec.title)
     t.branch, t.worktree = f"agent/{t.id}", str(store.ROOT / "worktrees" / t.id)
     t.pid = os.getpid()
@@ -148,7 +175,6 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     t.save()
     start = base_sha
     if resume_from:
-        start = gitutil.rev(repo, resume_from.branch)
         t.resumed_from = resume_from.id
     events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
                   spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start)
@@ -178,7 +204,9 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     cast = fit.team(models)
     t.implementer = cast.implementer.name
     t.team = {"implementer": cast.implementer.name, "contract": cast.contract.name, "reviewer": cast.reviewer.name}
+    conflicts: list[str] = []
     if resume_from:  # the earlier task's work now lives on this branch; retire the old one
+        conflicts = _carry(t, wt, resume_from)
         _cleanup(resume_from, delete_branch=True)
         resume_from.finish(Status.DISCARDED, f"superseded by {t.id} (work continued there)")
         events.append(resume_from.id, "discarded", superseded_by=t.id)
@@ -210,6 +238,10 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         prompt += ("\n\nRESUMED TASK: the repository already contains your earlier work on this spec (an earlier "
                    "run stopped: " + (resume_from.stop_reason or "stopped") + "). The spec above may have been "
                    "amended. Continue from the current state; do not start over.")
+        if conflicts:
+            prompt += ("\nThe base branch moved since then. Your earlier work was carried onto it, and these files "
+                       "have conflict markers (<<<<<<< ======= >>>>>>>) to resolve first, keeping both the base's "
+                       "changes and the spec's: " + ", ".join(conflicts))
         open_ = decide.open_blocking(resume_from.rounds[-1]) if resume_from.rounds else []
         if open_:
             prompt += "\nOpen blocking findings from the earlier run:\n" + "\n".join(
@@ -360,7 +392,7 @@ def _prepare(t: Task, spec: Spec, onto: str) -> list[str]:
                            capture_output=True, text=True)
         if p.returncode != 0:
             subprocess.run(["git", "-C", str(wt), "rebase", "--abort"], capture_output=True)
-            raise GateFailure(f"rebase onto {onto[:8]} conflicts: {p.stderr.strip()[:300]}")
+            raise RebaseConflict(f"rebase onto {onto[:8]} conflicts: {p.stderr.strip()[:300]}")
     v = verify.run(wt)
     if not v.ok:
         raise GateFailure(f"{v.label} fails on the rebased code ({v.summary}):\n{v.tail[-2000:]}")
@@ -398,11 +430,26 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
         _cleanup(t, delete_branch=True)
         t.finish(Status.MERGED, f"fast-forwarded {t.base} to {head[:8]}" + (" (human-approved)" if approved_by_human else ""))
         events.append(t.id, "merged", commit=head, human=approved_by_human)
+    except RebaseConflict as e:
+        t.stop_reason = "rebase_conflict"
+        if _resumed_after_conflict(t):  # the base keeps moving under the resumed work: stop instead of chasing it
+            t.status, t.message = Status.NEEDS_HUMAN, str(e)
+            t.save()
+            events.append(t.id, "needs_human", reasons=[str(e)], gate_failure=True)
+            return _report(t)
+        t.finish(Status.ERROR, f"{e}; the implementer resolves it in a resumed task")
+        events.append(t.id, "stopped", reason="rebase_conflict", status="error", message=t.message)
+        _say(f"{t.base} moved and the work conflicts with it; resuming so the implementer resolves it")
+        return resume(t.id, None)
     except GateFailure as e:
         t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, str(e), "gate_failure"
         t.save()
         events.append(t.id, "needs_human", reasons=[str(e)], gate_failure=True)
     return _report(t)
+
+
+def _resumed_after_conflict(t: Task) -> bool:
+    return bool(t.resumed_from) and store.load(t.resumed_from).stop_reason == "rebase_conflict"
 
 
 def _finalize_github(t: Task, spec: Spec, approved_by_human: bool) -> int:
