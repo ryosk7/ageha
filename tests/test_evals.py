@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -43,6 +44,60 @@ class EvalRunnerTest(unittest.TestCase):
             spec = evals.PROBE.read_text()
             acceptance = spec.split("acceptance:\n  - ", 1)[1].split("\n", 1)[0]
             self.assertNotEqual(subprocess.run(acceptance, shell=True, cwd=repo, capture_output=True).returncode, 0)
+
+    def history_output(self, history: Path, content: str | None) -> tuple[int, list[str]]:
+        """Run evals.main(["--history"]) with HISTORY patched to `history`; return (rc, printed lines)."""
+        sys.path.insert(0, str(ROOT))
+        import contextlib
+        import io
+        from unittest import mock
+        from agentkit import evals
+        if content is not None:
+            history.write_text(content)
+        buf = io.StringIO()
+        with mock.patch.object(evals, "HISTORY", history), contextlib.redirect_stdout(buf):
+            rc = evals.main(["--history"])
+        return rc, buf.getvalue().splitlines()
+
+    def test_history_prints_recorded_runs_newest_last(self):
+        ts1, ts2 = 1765500000.0, 1765507200.0
+        rows = ({"ts": ts1, "spec": "s1", "k": 3, "statuses": ["merged", "merged", "escalated"], "pass": False,
+                 "team": {"implementer": "impl", "contract": "ct", "reviewer": "rev"}},
+                {"ts": ts2, "spec": "s2", "k": 2, "statuses": ["merged", "merged"], "pass": True,
+                 "team": {"implementer": "impl", "contract": "ct", "reviewer": "rev"}})
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, lines = self.history_output(Path(tmp) / "pass-k.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(lines), 2)
+        self.assertIn(time.strftime("%Y-%m-%d %H:%M", time.localtime(ts1)), lines[0])
+        self.assertIn("pass^3: 失敗（2/3）", lines[0])
+        self.assertIn("impl", lines[0])
+        self.assertIn("rev", lines[0])
+        self.assertIn(time.strftime("%Y-%m-%d %H:%M", time.localtime(ts2)), lines[1])
+        self.assertIn("pass^2: 成功（2/2）", lines[1])
+
+    def test_history_with_no_file_or_no_valid_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, lines = self.history_output(Path(tmp) / "missing" / "pass-k.jsonl", None)
+            self.assertEqual(rc, 0)
+            self.assertEqual(lines, ["記録はまだありません。"])
+            rc, lines = self.history_output(Path(tmp) / "empty.jsonl", "")
+            self.assertEqual(rc, 0)
+            self.assertEqual(lines, ["記録はまだありません。"])
+            rc, lines = self.history_output(Path(tmp) / "invalid.jsonl", "not json\n")
+            self.assertEqual(rc, 0)
+            self.assertEqual(lines, ["記録はまだありません。"])
+
+    def test_history_skips_invalid_lines(self):
+        row = {"ts": 1765500000.0, "spec": "s", "k": 3, "statuses": ["merged", "merged", "merged"], "pass": True,
+               "team": {"implementer": "impl", "contract": "ct", "reviewer": "rev"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, lines = self.history_output(Path(tmp) / "pass-k.jsonl", "not json\n" + json.dumps(row) + "\n\n")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("pass^3: 成功（3/3）", lines[0])
+        self.assertIn("impl", lines[0])
+        self.assertIn("rev", lines[0])
 
     def test_every_real_run_is_recorded_with_the_cast(self):
         sys.path.insert(0, str(ROOT))
