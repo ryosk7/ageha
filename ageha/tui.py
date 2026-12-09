@@ -70,7 +70,7 @@ def activity(t: Task, since: float | None = None) -> list[board.Action]:
         proj = board.project_dir(cfg, t.worktree)
         for f in sorted(proj.glob("*.jsonl")) if proj.is_dir() else []:
             if f.stat().st_mtime >= (since or t.created):
-                out += board.transcript_actions(f, m.name, t.worktree)
+                out += board.transcript_actions(f, m.family or m.name, t.worktree)
     return sorted(out, key=lambda a: a.ts)
 
 
@@ -190,13 +190,14 @@ def feed_view(t: Task, now: float | None = None, rows: int = 40) -> Group:
     head.append(f"  {t.title[:40]}", style="bold")
     if not acts:
         return Group(head, Text("  まだ動きはありません。", style="grey50"))
-    tbl = Table(box=None, show_header=False, expand=True, padding=(0, 1))
-    tbl.add_column(style="grey50", width=5, no_wrap=True)
-    tbl.add_column(style="cyan", width=12, no_wrap=True)
-    tbl.add_column(no_wrap=True, overflow="ellipsis")
+    lines = []
     for a in acts:
-        tbl.add_row(clock(a.ts) if a.ts else "", a.who, a.text)
-    return Group(head, tbl)
+        line = Text(no_wrap=True, overflow="ellipsis")
+        line.append(f"{clock(a.ts) if a.ts else '     '} ", style="grey50")
+        line.append(f"{a.who[:6]:<6} ", style="cyan")
+        line.append(a.text, style="grey62" if a.text == "考え中…" else "")
+        lines.append(line)
+    return Group(head, *lines)
 
 
 # ---------------------------------------------------------------- loop

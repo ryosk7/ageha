@@ -171,7 +171,8 @@ def transcript_actions(path: Path, who: str, worktree: str, limit: int = 400) ->
             if c.get("type") == "tool_use":
                 i = c.get("input") or {}
                 arg = i.get("file_path") or i.get("command") or i.get("pattern") or i.get("description") or ""
-                out.append(Action(ts, who, f"{c.get('name')} {str(arg).replace(worktree + '/', '')}".strip()))
+                arg = str(arg).replace(worktree + "/", "").replace(worktree, ".").replace("\n", " ")
+                out.append(Action(ts, who, f"{c.get('name')} {arg}".strip()))
             elif c.get("type") == "thinking":
                 out.append(Action(ts, who, "考え中…"))
             elif c.get("type") == "text" and c.get("text", "").strip():
