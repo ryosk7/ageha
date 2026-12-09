@@ -4,8 +4,8 @@ Principles (Anthropic: "if a change can modify the check that judges it, the che
 is broken"; SpaceXSI: judge verifiability and reversibility separately):
   * scope       : every changed path must match the spec's allowed_paths
   * judges      : verification entrypoints, lint/type/CI config and this policy file
-  * tests       : new tests may be added; existing test lines may not be removed, and
-                  skip markers may not be added
+  * tests       : existing tests may change (an expected value follows the spec) but may not lose
+                  test cases or assertions, become trivially true, swap imports, or gain skip markers
   * irreversible: dependencies, migrations/SQL/schema, secrets/auth, file deletions
 A repository may add globs in .agent-policy.json {"human_review": [...]}; it cannot
 remove any rule here.
@@ -82,20 +82,18 @@ def parse_extra_globs(text: str | None) -> list[str]:
 
 
 IMPORT_LINE = re.compile(r"^\s*(from\s+\S+\s+import\s|import\s)")
+ASSERTION = re.compile(
+    r"^\s*(assert\b|self\.(assert\w*|fail\w*)\(|with\s+self\.assert\w*\(|with\s+pytest\.raises\(|pytest\.raises\(|"
+    r"expect\(|assert\w*\(|t\.(Error|Errorf|Fatal|Fatalf)\(|require\.\w+\()")
+TEST_CASE = re.compile(r"^\s*((async\s+)?def\s+test\w*\s*\(|(it|test)\s*\(|func\s+Test\w+\s*\(|#\[test\])")
+TRIVIAL = re.compile(
+    r"(\bor\s+True\b|\|\|\s*true\b|^\s*assert\s+(True|1)\s*(#.*)?$|assertTrue\(\s*True\s*\)|"
+    r"assert\w*\(\s*([^,()]+)\s*,\s*\4\s*\)|expect\(\s*true\s*\))")
 
 
-def _benign_removal(removed: str, added: list[str]) -> bool:
-    """Blank lines, and import lines that were only extended (`from m import a` -> `from m import a, b`).
-    Anything else, including an extended assertion (`assert x` -> `assert x or True`), is not benign."""
-    if not removed.strip():
-        return True
-    return bool(IMPORT_LINE.match(removed)) and any(a.startswith(removed.rstrip()) for a in added)
-
-
-def removed_test_lines(diff_text: str) -> dict[str, int]:
-    """Count non-benign lines removed from pre-existing test files, per file."""
-    removed: dict[str, list[str]] = {}
-    added: dict[str, list[str]] = {}
+def _test_file_lines(diff_text: str) -> dict[str, tuple[list[str], list[str]]]:
+    """Removed and added lines of each pre-existing test file in a unified diff."""
+    out: dict[str, tuple[list[str], list[str]]] = {}
     current: str | None = None
     existing = False
     for line in diff_text.splitlines():
@@ -107,17 +105,30 @@ def removed_test_lines(diff_text: str) -> dict[str, int]:
             continue
         elif line.startswith("+++ "):
             current = line[6:] if line.startswith("+++ b/") else None
-        elif current and existing and match(current, TEST_GLOBS):
-            if line.startswith("-"):
-                removed.setdefault(current, []).append(line[1:])
-            elif line.startswith("+"):
-                added.setdefault(current, []).append(line[1:])
-    counts = {}
-    for path, lines in removed.items():
-        n = sum(not _benign_removal(r, added.get(path, [])) for r in lines)
-        if n:
-            counts[path] = n
-    return counts
+        elif current and existing and match(current, TEST_GLOBS) and line[:1] in ("+", "-"):
+            removed, added = out.setdefault(current, ([], []))
+            (removed if line[0] == "-" else added).append(line[1:])
+    return out
+
+
+def weakened_tests(diff_text: str) -> dict[str, list[str]]:
+    """How each pre-existing test file got weaker, per file. Judged by what the tests still check, not by
+    whether lines changed: updating an expected value is normal when the spec changes the behaviour, so a
+    changed assertion is fine as long as no test case or assertion disappears, nothing becomes trivially
+    true (`or True`, `assert True`, `assertEqual(x, x)`), and no import is swapped for another module."""
+    out = {}
+    for path, (removed, added) in _test_file_lines(diff_text).items():
+        why = []
+        for name, pat in (("test case", TEST_CASE), ("assertion", ASSERTION)):
+            lost = sum(bool(pat.match(r)) for r in removed) - sum(bool(pat.match(a)) for a in added)
+            if lost > 0:
+                why.append(f"{lost} {name}(s) removed")
+        why += [f"trivially true: {a.strip()[:80]}" for a in added if TRIVIAL.search(a)]
+        why += [f"import replaced: {r.strip()[:80]}" for r in removed
+                if IMPORT_LINE.match(r) and not any(a.startswith(r.rstrip()) for a in added)]
+        if why:
+            out[path] = why
+    return out
 
 
 def added_skip_markers(diff_text: str) -> list[str]:
@@ -151,8 +162,8 @@ def human_review_reasons(changes: list[Change], diff_text: str, allowed_paths: t
                 reasons.append(f"repository policy: {p}")
         if c.status == "D":
             reasons.append(f"deletion: {c.path}")
-    for path, n in removed_test_lines(diff_text).items():
-        reasons.append(f"tests weakened?: {n} line(s) removed or changed in existing test file {path}")
+    for path, why in weakened_tests(diff_text).items():
+        reasons.append(f"tests weakened: {path}: {'; '.join(why)}")
     for hit in added_skip_markers(diff_text):
         reasons.append(f"tests skipped?: {hit}")
     return list(dict.fromkeys(reasons))

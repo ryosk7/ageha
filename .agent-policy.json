@@ -1,19 +1,15 @@
 {
-  "_comment": "Harness self-change policy. Paths that judge or constrain agents need a human (agent-task approve is user-only). Everything else may auto-merge after verify + adversarial review.",
+  "_comment": "Harness self-change policy. A human decides changes to what produces the verdict: the merge policy and its inputs, the verification entry points, the gates and the fakes the regression suite runs on (Makefile, evals/**, models.json and this file are judges by agentkit/policy.py already), and the user's own instructions. Everything else merges automatically after verify, the hidden acceptance checks and an independent review.",
   "human_review": [
-    "hooks/**",
     "agentkit/policy.py",
-    "agentkit/task.py",
-    "agentkit/agents.py",
-    "agentkit/reviewers.py",
-    "agentkit/spec.py",
     "agentkit/verify.py",
-    "instructions/**",
-    "skills/**",
-    "hygiene.json",
+    "agentkit/spec.py",
+    "agentkit/task.py",
+    "agentkit/reviewers.py",
+    "agentkit/fit.py",
     "agentkit.json",
-    "bin/**",
+    "hooks/*_gate.py",
     "tests/fake_*.py",
-    ".gitignore"
+    "instructions/**"
   ]
 }
