@@ -110,7 +110,11 @@ def write_report(status: str, exit_code: int, text: str) -> None:
 def close_if_orphaned(exit_code: int) -> None:
     """In the tab, after the pipeline is done: a merged run (exit 0) whose caller is gone closes its own tab
     (nobody is left to do it). This ends this process, so it is the very last thing it does."""
-    if not os.environ.get(IN_TAB) or exit_code != 0 or store.pid_alive(int(os.environ.get(CALLER) or 0)):
+    if not os.environ.get(IN_TAB) or store.pid_alive(int(os.environ.get(CALLER) or 0)):
+        return
+    if os.environ.get(REPORT):  # nobody will read it
+        Path(os.environ[REPORT]).unlink(missing_ok=True)
+    if exit_code != 0:
         return
     info = _rex("block", "inspect", os.environ.get("REX_BLOCK", ""), "--json") or {}
     window = (info.get("block") or {}).get("window_id")

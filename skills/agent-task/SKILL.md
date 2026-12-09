@@ -35,7 +35,8 @@ git リポジトリ内のドキュメント以外のファイルは、Edit / Wri
    - やってはならないこと
    大きさの目安は 1〜3 ファイル、150〜300 行。超えるなら分割する。2回差し戻されたら、膨らませずに分割する。
 4. **実行**：`ageha run -C <repo> spec.md` を Bash の run_in_background で実行し、完了通知を待つ。
-   ユーザーが進捗を見たいときは `ageha run --tab ...`（Rex に「ageha 進捗」タブを開く）か `ageha watch` を案内する。
+   Rex の中で実行すると、タスクは専用のタブで動く（進み・エージェントの操作・作業ツリーのシェル・パイプラインのログ）。
+   全体は「ageha」タブ（`ageha watch`）、1 タスクは `ageha watch ID`。呼んだ側が終わってもタスクは Rex の中で続く。
    結果は終了コードと最後の JSON（`status`、`stop_reason`、`final_patch`）で分かる。`ageha status <id>` は次の手も示す。
    - `0` merged：完了。merge された内容を `git show` で確認してから報告する（GitHub の場合は手元も自動で fast-forward される）。
    - `5` contract_rejected：受け入れ条件を名指しした欠陥だけが差し戻しになる。指摘に沿って仕様を直し、再実行する。

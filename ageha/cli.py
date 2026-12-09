@@ -1,6 +1,6 @@
 """ageha: one command for the harness.
 
-  ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|github] [--tab]
+  ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|github]
                                delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
   ageha watch [ID [--feed]] [--once]  live dashboard, one task, or its agents' live actions (Rex opens
@@ -176,11 +176,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     cmd, rest = argv[0], argv[1:]
     if cmd == "run":
-        if "--tab" in rest:
-            rest.remove("--tab")
-            from agentkit import rexui
-            if rexui.available():
-                rexui.ensure_dashboard()
         return agentkit_cli.main(["run", *rest])
     if cmd == "discard":
         ap = argparse.ArgumentParser(prog="ageha discard")

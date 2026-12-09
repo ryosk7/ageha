@@ -65,7 +65,7 @@
 | 他社のレビュアー | `agentkit/reviewers.py` | 同じモデルの系統的な見落とし |
 | `ageha` コマンド | `ageha/` | 操作が多くて分かりにくい |
 | 進捗の表示 | `ageha watch`、`ageha/board.py`（出来事から段階を組む純粋な関数）、`ageha/tui.py`（rich） | 何が起きているか見えない |
-| Rex のタスクごとのタブ | `agentkit/rexui.py` | 進みを見に行く手間、終わったタブが残る |
+| Rex のタスクごとのタブ | `agentkit/rexui.py` | 進みを見に行く手間、終わったタブが残る、呼んだ側のセッションが終わるとタスクも止まる |
 | 作業ツリーの置き場所 | `agentkit/worktrees.py`（bare リポジトリでは workmux） | 作業ツリーが見えない場所に散る |
 | トレースの週次レポート | `agentoptimize/` | 無駄が見えない |
 | 観測 | Langfuse（`agenttrace/`） | 判断には使わない、観測だけ |
@@ -137,6 +137,7 @@
 | 済（2026-12-09） | bare リポジトリへの移行（`~/dev/ageha/.bare`、worktree は `main` と `foundation`、`~/.config/agents` は `main` への symlink） |
 | 済（2026-12-09） | pass^k の定期計測（毎週日曜 03:00、k=3） |
 | 済（2026-12-09） | 見せ方と作業場所：rich の画面（`ageha watch` は全体、`ageha watch ID` はタスクの段階ごとの進み、`--feed` はエージェントの操作）、Rex のタスクごとのタブ（進み・操作・作業ツリーのシェル、結果をタブ名に出し、merge したら閉じる）、bare リポジトリでは workmux が作業ツリーを作る（`~/dev/<repo>/<タスク>`、`workmux list` に出る） |
+| 済（2026-12-09） | タスクを Rex の中で動かす：Rex の中では `ageha run` がパイプラインそのものを新しいタブで動かし、`rex wait` で待って結果を受け取る。タスクはタブの中で見え、タブを閉じれば止まり（作業は保存）、呼んだ側（エージェントのセッション）が終わっても続く。呼んだ側がいなくなった merge 済みのタスクは自分のタブを閉じる |
 | 次 | 定期計測と `ageha models observe` の結果を見て、models.json の値を実測で直していく |
 
 ### bare リポジトリへの移行の手順

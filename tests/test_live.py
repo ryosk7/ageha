@@ -222,9 +222,13 @@ class RunInTabTest(unittest.TestCase):
 
     def test_a_finished_run_whose_caller_is_gone_closes_its_own_tab(self):
         log = self.log
-        with mock.patch.dict(os.environ, {"AGEHA_IN_TAB": "1", "REX_BLOCK": "block:tab", "AGEHA_CALLER_PID": "999999999"}):
+        report = Path(self.tmp.name) / "r.json"
+        report.write_text("{}")
+        with mock.patch.dict(os.environ, {"AGEHA_IN_TAB": "1", "REX_BLOCK": "block:tab", "AGEHA_CALLER_PID": "999999999",
+                                          "AGEHA_REPORT": str(report)}):
             rexui.close_if_orphaned(3)  # not merged: kept for reading
             self.assertFalse(log.exists())
+            self.assertFalse(report.exists())  # nobody is left to read it
             rexui.close_if_orphaned(0)
         self.assertEqual(self.calls()[-1], ["window", "close", "window:tab"])
         with mock.patch.dict(os.environ, {"AGEHA_IN_TAB": "1", "AGEHA_CALLER_PID": str(os.getpid())}):
