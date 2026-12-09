@@ -12,6 +12,7 @@
   ageha resume ID [--spec S]   continue a stopped task's saved work (optionally with an amended spec)
   ageha setup [--check]        make this machine match the repository (launchers, Qwen proxy, hooks, venv)
   ageha council "QUESTION"     independent answers from claude / codex / agy, aggregated by evidence
+  ageha compete SPEC.md [-n 2] implement a spec n times in parallel, keep the best by evidence
   ageha trace|hygiene|optimize ...   the tracing, hygiene and optimizer tools
 """
 
@@ -174,6 +175,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(views.history(rest[0]))
         return 0
+    if cmd == "compete":
+        from . import compete
+        return compete.main(rest)
     if cmd == "council":
         with_venv(argv)
         from . import council

@@ -295,3 +295,29 @@ class PipelineFoundationTest(RepoFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CompeteTest(RepoFixture):
+    def test_best_candidate_by_evidence_is_merged_and_the_other_discarded(self):
+        # call 1 writes a small change, call 2 a larger one; both are approved
+        self.script("qwen-1.sh", "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n")
+        self.script("qwen-2.sh", "printf 'def div(a, b):\\n    x = a\\n    y = b\\n    return x / y\\n' >> calc.py\n")
+        p = subprocess.run([str(HERE.parent / "bin" / "ageha"), "compete", "-n", "2", "-C", str(self.repo),
+                            "--mode", "local", str(self.spec)], capture_output=True, text=True, env=self.env,
+                           timeout=120)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("採用", p.stdout)
+        merged = self.git("show", "main:calc.py")
+        self.assertIn("return a / b", merged)  # the smaller diff won
+        self.assertNotIn("x = a", merged)
+        statuses = sorted(json.loads(f.read_text())["status"] for f in (self.state / "tasks").glob("*/task.json"))
+        self.assertEqual(statuses, ["discarded", "merged"])
+
+    def test_held_run_does_not_merge(self):
+        self.script("qwen-1.sh", "echo '# x' >> calc.py\n")
+        env = {**self.env, "AGENTKIT_HOLD": "1"}
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
+                           capture_output=True, text=True, env=env)
+        r = json.loads(p.stdout[p.stdout.index("{\n"):])
+        self.assertEqual((r["status"], r["stop_reason"]), ("needs_human", "held"))
+        self.assertEqual(self.git("rev-list", "--count", "main"), "1")

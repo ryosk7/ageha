@@ -33,8 +33,11 @@ def _kind() -> str:
 
 kind = _kind()
 counter = d / f"count-{kind}"
-n = int(counter.read_text()) + 1 if counter.exists() else 1
-counter.write_text(str(n))
+with open(d / "count.lock", "a") as lock:  # parallel runs (ageha compete) must get distinct call numbers
+    import fcntl
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    n = int(counter.read_text()) + 1 if counter.exists() else 1
+    counter.write_text(str(n))
 if any(a.startswith("---") for a in args):
     sys.exit("fake agent: prompt leaked into argv")  # the real CLI rejects '---...' as an unknown option
 if os.environ.get("AGENT_TO_AGENT") != "1":

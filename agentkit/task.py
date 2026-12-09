@@ -128,6 +128,9 @@ def _stop(t: Task, reason: str, status: Status, message: str) -> int:
     return _report(t)
 
 
+HOLD_ENV = "AGENTKIT_HOLD"  # "1": an approved task stops as a held candidate instead of merging (ageha compete)
+
+
 def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_from: Task | None = None) -> int:
     """resume_from: a stopped task whose work continues here (its branch head is the starting point)."""
     repo = gitutil.toplevel(repo_dir)
@@ -279,6 +282,12 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         d = decide.after_round(t.rounds, MAX_ROUNDS)
         events.append(t.id, "decided", round=n, action=d.action, reason=d.reason, detail=d.detail)
         if d.action == decide.MERGE:
+            if os.environ.get(HOLD_ENV) == "1":
+                t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, "approved candidate, held for selection", "held"
+                _save_patch(t)
+                t.save()
+                events.append(t.id, "needs_human", reasons=["held for selection"], held=True)
+                return _report(t)
             return _finalize(t, spec, approved_by_human=False)
         if d.action == decide.STOP:
             _say(f"round {n}: stopping ({d.reason}): {d.detail}")
@@ -491,6 +500,17 @@ def resume(task_id: str, spec: Spec | None) -> int:
         _gh("pr", "close", old.pr_url, cwd=Path(old.repo), check=False)
     from .spec import parse
     return run(Path(old.repo), spec or parse((old.dir / "spec.md").read_text()), None, None, resume_from=old)
+
+
+def finalize_held(task_id: str) -> int:
+    """Merge a held candidate through the normal gate (the policy still applies; no human approval implied)."""
+    t = store.load(task_id)
+    if t.stop_reason != "held" or t.status is not Status.NEEDS_HUMAN:
+        raise SystemExit(f"agent-task: {task_id} is not a held candidate")
+    from .spec import parse
+    t.stop_reason = None
+    tracing.begin(t.id, t.title, t.mode).open_root("agent-task finalize", "chain")
+    return _finalize(t, parse((t.dir / "spec.md").read_text()), approved_by_human=False)
 
 
 def reconcile_stale() -> list[str]:
