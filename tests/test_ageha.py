@@ -53,6 +53,21 @@ class AgehaFixture(RepoFixture):
 
 
 class ApproveTest(AgehaFixture):
+    def test_escalated_task_is_offered_with_a_warning_and_can_be_merged(self):
+        from test_task import fail_review
+        for n in (1, 2, 3):
+            self.script(f"qwen-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"review-{n}.json", json.dumps(fail_review(1)))
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "escalated", r)
+        prompts = []
+        rc, out = self.ageha("approve", ask=lambda p: prompts.append(p) or "y")
+        self.assertIn("レビューが通らずに止まりました", prompts[0])
+        self.assertIn(f"ageha resume {r['task']}", prompts[0])
+        self.assertIn("残っている重大な指摘", out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("# try", self.git("show", "main:calc.py"))
+
     def test_nothing_waiting(self):
         rc, out = self.ageha("approve")
         self.assertEqual(rc, 0)

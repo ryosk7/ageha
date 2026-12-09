@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from agentkit import cli as agentkit_cli
 from agentkit import events, store, task
@@ -83,7 +84,9 @@ def cmd_approve(task_id: str | None, ask=input) -> int:
     if task_id:
         candidates = [store.load(task_id)]
     else:
+        # needs_human first; then escalated tasks whose work still exists (approving one overrides the reviewers)
         candidates = [t for t in _tasks() if t.status.value == "needs_human"]
+        candidates += [t for t in _tasks() if t.status.value == "escalated" and t.worktree and Path(t.worktree).is_dir()]
     if not candidates:
         print("承認待ちの変更はありません。")
         return 0
@@ -91,7 +94,11 @@ def cmd_approve(task_id: str | None, ask=input) -> int:
     for i, t in enumerate(candidates, 1):
         print(f"\n[{i}/{len(candidates)}]")
         print(views.approval_summary(t))
-        answer = ask("\nこの変更を承認して merge しますか？ [y/N/q] ").strip().lower()
+        question = "\nこの変更を承認して merge しますか？ [y/N/q] "
+        if t.status.value == "escalated":
+            question = ("\nこのタスクはレビューが通らずに止まりました。残っている指摘を承知のうえで merge しますか？"
+                        f"（続けて直させるなら `ageha resume {t.id}`） [y/N/q] ")
+        answer = ask(question).strip().lower()
         if answer == "q":
             print("終了します。")
             break
