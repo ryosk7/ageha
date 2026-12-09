@@ -12,10 +12,11 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from ageha import board  # noqa: E402
+from ageha import board, tui  # noqa: E402
 from agentkit import rexui, worktrees  # noqa: E402
 from agentkit.events import Event  # noqa: E402
 from agentkit.store import Status, Task  # noqa: E402
+from rich.console import Console  # noqa: E402
 
 
 def ev(seq, type_, **payload):
@@ -97,7 +98,7 @@ class RexTabTest(unittest.TestCase):
         self.base = Path(self.tmp.name)
         self.log = self.base / "rex.log"
         recorder(self.base, "rex", self.log, '{"window_id":"window:w1","block_ids":["block:b1"]}')
-        self.env = mock.patch.dict(os.environ, {"REX_BLOCK": "block:me", "AGEHA_REX": "1",
+        self.env = mock.patch.dict(os.environ, {"REX_BLOCK": "block:me", "AGEHA_REX": "1", "AGEHA_IN_TAB": "",
                                                 "PATH": f"{self.base}:{os.environ['PATH']}"})
         self.env.start()
 
@@ -296,6 +297,28 @@ class WorkmuxTest(unittest.TestCase):
         self.assertEqual([json.loads(ln) for ln in self.log.read_text().splitlines()],
                          [["remove", "-f", "-k", "t1"], ["remove", "-f", "t1"]])
 
+
+
+class PrNumberTest(unittest.TestCase):
+    def test_a_pull_url_becomes_the_hashed_number(self):
+        self.assertEqual(tui.pr_number("https://github.com/owner/repo/pull/4"), "#4")
+
+    def test_none_and_empty_url_are_blank(self):
+        self.assertEqual(tui.pr_number(None), "")
+        self.assertEqual(tui.pr_number(""), "")
+
+    def test_a_url_without_a_trailing_pull_number_is_blank(self):
+        self.assertEqual(tui.pr_number("https://github.com/owner/repo/issues/4"), "")
+        self.assertEqual(tui.pr_number("https://github.com/owner/repo/pull/"), "")
+
+    def test_a_trailing_slash_after_the_number_is_no_match(self):
+        self.assertEqual(tui.pr_number("https://github.com/owner/repo/pull/4/"), "")
+
+    def test_the_dashboard_shows_the_pr_number_of_a_merged_task(self):
+        t = task(status=Status.MERGED, pr_url="https://github.com/owner/repo/pull/4")
+        console = Console(record=True, width=160)
+        console.print(tui.dashboard([t], now=t.updated))
+        self.assertIn("#4", console.export_text())
 
 
 class ModeNameTest(unittest.TestCase):

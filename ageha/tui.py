@@ -7,6 +7,7 @@ it prints one frame and exits.
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 
@@ -40,6 +41,14 @@ def dur(seconds: float) -> str:
 
 def clock(ts: float) -> str:
     return time.strftime("%H:%M", time.localtime(ts))
+
+
+def pr_number(url: str | None) -> str:
+    """The pull request number of `url` as `#<number>`, "" when `url` has no trailing /pull/<digits>."""
+    if not url:
+        return ""
+    m = re.search(r"/pull/(\d+)$", url)
+    return f"#{m.group(1)}" if m else ""
 
 
 def _steps(t: Task) -> tuple[list[board.Step], list[board.Step]]:
@@ -129,6 +138,7 @@ def dashboard(tasks: list[Task], now: float | None = None) -> Group:
         tbl = Table(box=box.SIMPLE_HEAD, title="最近の結果", title_justify="left", title_style="bold", expand=True)
         tbl.add_column("", width=12)
         tbl.add_column("タスク", no_wrap=True, overflow="ellipsis", ratio=1)
+        tbl.add_column("PR", width=6, no_wrap=True, style="grey62")
         tbl.add_column("R", justify="right", width=2)
         tbl.add_column("所要", justify="right", width=7)
         tbl.add_column("終了", width=5)
@@ -137,8 +147,7 @@ def dashboard(tasks: list[Task], now: float | None = None) -> Group:
             if t.stop_reason and t.status.value in ("escalated", "error"):
                 label = board.STOP_JA.get(t.stop_reason, label)
             tbl.add_row(Text(label, style=color), Text(t.title, style="grey50" if t.status.value == "discarded" else ""),
-                        str(len(t.rounds)), dur(t.updated - t.created),
-                        clock(t.updated))
+                        pr_number(t.pr_url), str(len(t.rounds)), dur(t.updated - t.created), clock(t.updated))
         parts.append(tbl)
     return Group(*parts)
 
