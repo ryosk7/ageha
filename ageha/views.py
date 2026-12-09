@@ -11,7 +11,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from agentkit import decide, events, registry, store
+from agentkit import decide, events, fit, registry, store
 from agentkit.store import Task
 
 STATUS_JA = {"running": "実行中", "merged": "merge 済み", "needs_human": "承認待ち", "contract_rejected": "仕様の差し戻し",
@@ -70,7 +70,7 @@ def round_line(r: dict) -> str:
     if review:
         b = _blocking(r)
         verdict = "通過" if review.get("verdict") == "approve" else f"修正の依頼（重大 {b}件）"
-        who = "・".join(review.get("reviewers", ["claude"]))
+        who = "・".join(review.get("reviewers", ["?"]))
         return f"ラウンド{r.get('round')}: {verify} / レビュー（{who}）{verdict}"
     return f"ラウンド{r.get('round')}: {verify} / {outcome}"
 
@@ -144,7 +144,7 @@ def _implementer_name(t: Task) -> str:
     if t.implementer:
         return t.implementer
     try:
-        return registry.primary("implement").name
+        return fit.implementer(registry.load()).name
     except SystemExit:
         return "?"
 
@@ -152,9 +152,8 @@ def _implementer_name(t: Task) -> str:
 def implementer_activity(t: Task) -> str:
     """The implementer's last action, read from its live Claude Code transcript (written as it works)."""
     wt = t.worktree or ""
-    agents = registry.load()
-    agent = agents.get(_implementer_name(t))
-    config_dir = agent.config_dir() if agent else None
+    model = registry.load().get(_implementer_name(t))
+    config_dir = model.config_dir() if model else None
     if not config_dir:
         return ""
     proj = config_dir / "projects" / wt.replace("/", "-").replace(".", "-")

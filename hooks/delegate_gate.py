@@ -23,7 +23,7 @@ DOC_SUFFIXES = {".md", ".mdx", ".rst", ".txt", ".adoc"}
 REASON = (
     "Orchestrator rule: Claude designs, the implementer agent implements. {path} is inside the git repository {root}, "
     "so do not edit it yourself. Write a spec (front matter: title, allowed_paths) and run "
-    "`agent-task run -C {root} spec.md` in the background: it gets the contract reviewed, has the implementer agent (agents.json) implement in a "
+    "`agent-task run -C {root} spec.md` in the background: it gets the contract reviewed, has the implementer model (chosen from models.json) implement in a "
     "worktree, verifies, runs an independent adversarial review, and merges only if the policy allows. "
     "Docs ({docs}) and files outside git repositories may be edited directly. "
     "Do not work around this with shell redirection or sed. If the pipeline cannot do the task, tell the user; "

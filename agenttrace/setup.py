@@ -1,6 +1,6 @@
 """Point every agent's native tracing at Langfuse, from ~/.config/agents/langfuse.env (the single source of keys).
 
-- claude and every other Claude Code agent in agents.json (e.g. the local one): Claude Code OTel traces (beta) via "env" in settings.json. Spans per turn
+- claude and every model in models.json with its own Claude Code config dir: Claude Code OTel traces (beta) via "env" in settings.json. Spans per turn
   (claude_code.interaction), per API request (claude_code.llm_request: model, tokens, ttft) and per tool call.
   Prompt and tool content are included (OTEL_LOG_*): the data stays on the Olares box.
   OTel metrics/logs exporters stay "none" (Langfuse ingests traces only).
@@ -25,14 +25,13 @@ HOME = Path(os.environ.get("AGENTTRACE_HOME", Path.home()))
 
 
 def claude_settings() -> list[Path]:
-    """settings.json of the orchestrator's Claude Code and of every claude-code agent with its own config dir."""
+    """settings.json of the default Claude Code config and of every model's dedicated config dir."""
     from agentkit import registry
     paths = [HOME / ".claude/settings.json"]
-    for agent in registry.load().values():
-        if agent.runtime == "claude-code" and agent.config_dir_env:
-            d = agent.config_dir()
-            if d and d / "settings.json" not in paths:
-                paths.append(d / "settings.json")
+    for m in registry.load().values():
+        d = m.dedicated_config_dir()
+        if d and d / "settings.json" not in paths:
+            paths.append(d / "settings.json")
     return paths
 
 

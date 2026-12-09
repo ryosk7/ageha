@@ -97,4 +97,4 @@ def annotate_round(n: int, review: dict) -> None:
     if current is not None and current._stack:
         current._stack[0].set(**metadata(**{f"round_{n}_verdict": review["verdict"],
                                             f"round_{n}_blocking": len(blocking),
-                                            f"round_{n}_blocking_by": sorted({f.get("reviewer", "claude") for f in blocking})}))
+                                            f"round_{n}_blocking_by": sorted({f.get("reviewer", "?") for f in blocking})}))

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse(Bash) hook for the orchestrator: agent-to-agent CLI calls must carry AGENT_TO_AGENT.
 
-When claude drives another agent non-interactively (any agent command in agents.json, or an alias of the local
-agent from local.env, with -p / exec) the traffic
+When claude drives another agent non-interactively (any model's CLI from models.json, ageha-agent or one of
+its aliases, with -p / exec) the traffic
 is agent-to-agent and may be English; the Japanese gate of the driven agent must not judge it. That
 exemption is the AGENT_TO_AGENT=1 marker. This hook denies such a command when it sets no AGENT_TO_AGENT
 at all, so the marker cannot be forgotten. An explicit AGENT_TO_AGENT=0 is respected (e.g. to test the
@@ -18,15 +18,14 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-FALLBACK_AGENTS = ("claude", "codex", "agy", "ageha-local")
+FALLBACK_AGENTS = ("claude", "codex", "agy", "ageha-agent")
 
 
 def agent_commands() -> list[str]:
-    """Agent commands from the registry plus local aliases; the fallback keeps the gate working if that fails."""
+    """Every model's CLI plus the interactive launcher and its aliases; the fallback keeps the gate working."""
     try:
         from agentkit import registry
-        names = {a.command_name for a in registry.load().values()}
-        names |= set(registry.local_env().get("AGEHA_LOCAL_ALIASES", "").split())
+        names = {m.command_name for m in registry.load().values()} | {"ageha-agent"} | set(registry.aliases())
         return sorted(names, key=len, reverse=True)
     except Exception:
         return list(FALLBACK_AGENTS)

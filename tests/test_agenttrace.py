@@ -20,10 +20,10 @@ class SetupTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
-        for d in (".claude", ".ageha-local", ".codex"):
+        for d in (".claude", ".impl-config", ".codex"):
             (self.home / d).mkdir()
         (self.home / ".claude/settings.json").write_text(json.dumps({"env": {"KEEP": "1"}, "hooks": {}}))
-        (self.home / ".ageha-local/settings.json").write_text(json.dumps({"env": {"CLAUDE_CODE_AUTO_MODE_SERVER": "0"}}))
+        (self.home / ".impl-config/settings.json").write_text(json.dumps({"env": {"CLAUDE_CODE_AUTO_MODE_SERVER": "0"}}))
         (self.home / ".codex/config.toml").write_text(
             '[analytics]\nenabled = false\n\n[otel]\nmetrics_exporter = "none"\n\n[features]\nhooks = true\n')
         self.sink = OtlpSink()
@@ -31,7 +31,10 @@ class SetupTest(unittest.TestCase):
         self.envfile.write_text(f"LANGFUSE_HOST={self.sink.url}\nLANGFUSE_PUBLIC_KEY=pk-lf-1\nLANGFUSE_SECRET_KEY=sk-lf-2\n")
         self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("LANGFUSE_")},
                     "AGENTTRACE_HOME": str(self.home), "AGENTTRACE_ENV_FILE": str(self.envfile),
-                    "AGEHA_LOCAL_CONFIG_DIR": str(self.home / ".ageha-local")}
+                    "AGEHA_REGISTRY": str(HERE / "models.test.json"),
+                    "AGEHA_MODELS_OVERLAY": str(self.home / "models.local.json")}
+        (self.home / "models.local.json").write_text(json.dumps(
+            {"models": {"impl": {"config_dir": str(self.home / ".impl-config")}}}))
 
     def tearDown(self):
         self.sink.close()
@@ -46,14 +49,14 @@ class SetupTest(unittest.TestCase):
     def test_setup_wires_claude_and_codex_and_is_idempotent(self):
         r = self.cli("setup")
         self.assertEqual(r.returncode, 0, r.stderr)
-        for d in (".claude", ".ageha-local"):
+        for d in (".claude", ".impl-config"):
             env = self.settings(d)["env"]
             self.assertEqual(env["OTEL_TRACES_EXPORTER"], "otlp")
             self.assertEqual(env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"], self.sink.url + "/api/public/otel/v1/traces")
             self.assertEqual(env["OTEL_METRICS_EXPORTER"], "none")
             self.assertEqual(oct((self.home / d / "settings.json").stat().st_mode & 0o777), "0o600")
         self.assertEqual(self.settings(".claude")["env"]["KEEP"], "1")
-        self.assertEqual(self.settings(".ageha-local")["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"], "0")
+        self.assertEqual(self.settings(".impl-config")["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"], "0")
         toml = tomllib.loads((self.home / ".codex/config.toml").read_text())
         self.assertEqual(toml["otel"], {"metrics_exporter": "none"})  # Codex tracing is off (noise, no usage)
         self.assertTrue(toml["features"]["hooks"])

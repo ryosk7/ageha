@@ -1,6 +1,6 @@
 """agent-trace: send agent traces to the Langfuse on Olares, and read them back to find waste.
 
-  agent-trace setup [--off]   wire claude, the Claude Code agents in agents.json and codex tracing to Langfuse (from langfuse.env)
+  agent-trace setup [--off]   wire claude (every Claude Code config dir in models.json) and codex tracing to Langfuse (from langfuse.env)
   agent-trace check           send one test span and confirm Langfuse accepts it
   agent-trace report [--days N] [--json]   find waste: uncached prefill, repeated/failing tools, task rounds
 """
@@ -33,7 +33,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         for line in setup.apply(None if a.off else cfg):
             print(line)
-        print("restart running claude / ageha-local / codex sessions to pick this up")
+        print("restart running claude / ageha-agent / codex sessions to pick this up")
         return 0
     if a.cmd == "check":
         if cfg is None:

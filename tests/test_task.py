@@ -49,6 +49,8 @@ class RepoFixture(unittest.TestCase):
                     "AGENTKIT_STATE_DIR": str(self.state), "FAKE_DIR": str(self.fake),
                     "AGENTKIT_CODEX": str(wrapper / "codex"), "AGENTKIT_AGY": str(wrapper / "agy"),
                     "AGENTKIT_REVIEWERS": "",  # never reach the real vendors from tests
+                    "AGEHA_REGISTRY": str(HERE / "models.test.json"),  # test profiles, fake commands
+                    "AGEHA_MODELS_OVERLAY": str(base / "models.local.json"),  # does not exist
                     "AGENTKIT_CONFIG": str(base / "agentkit.json"),  # does not exist: tests never read the real config
                     "AGENTTRACE_ENV_FILE": "/dev/null",  # never send test runs to the real Langfuse
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",

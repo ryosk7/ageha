@@ -1,12 +1,12 @@
 """ageha setup: make this machine match the repository (idempotent). `ageha setup --check` only reports.
 
 What it manages, and why each piece exists:
-- launchers in ~/.local/bin -> bin/ and local/ of this repository (one source of truth, updated by git pull), plus
-  the extra names listed in AGEHA_LOCAL_ALIASES (local.env) for the local agent's launcher
-- the machine-local settings of the local agent (~/.config/ageha/local.env: model, llama.cpp address, config dir);
-  they never go into the repository
-- the per-edit check hook (hooks/edit_check.py) in the implementer's Claude Code settings: syntax errors reach the
-  implementer at once
+- launchers in ~/.local/bin -> bin/ of this repository (one source of truth, updated by git pull), plus every
+  alias of a model profile -> bin/ageha-agent (an interactive session on that model)
+- the connection settings of models behind an endpoint (~/.config/ageha/models.local.json); machine-specific
+  values never go into the repository
+- the per-edit check hook (hooks/edit_check.py) in the dedicated Claude Code config dir of every model that can
+  implement: syntax errors reach the implementer at once
 - a uv virtualenv with the pinned LangGraph (deps.json) for multi-agent flows (`ageha council`)
 - workmux's update check stays off (updates go through `ageha deps`)
 It never touches credentials, never upgrades anything that is not pinned in deps.json, and reports every change.
@@ -21,7 +21,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentkit import registry
+from agentkit import fit, registry
 
 REPO = Path(__file__).resolve().parent.parent
 HOME = Path.home()
@@ -29,25 +29,15 @@ BIN = Path(os.environ.get("AGEHA_BIN_DIR") or HOME / ".local/bin")
 VENV = Path(os.environ.get("AGEHA_VENV") or HOME / ".local/share/ageha/venv")
 WORKMUX_CONFIG = HOME / ".config/workmux/config.yaml"
 
-LOCAL_LAUNCHER = REPO / "local/ageha-local"
+AGENT_LAUNCHER = REPO / "bin/ageha-agent"
 LINKS = {"ageha": REPO / "bin/ageha", "agent-task": REPO / "bin/agent-task", "agent-trace": REPO / "bin/agent-trace",
-         "agent-hygiene": REPO / "bin/agent-hygiene", "ageha-local": LOCAL_LAUNCHER,
-         "ageha-local-automode-off": REPO / "bin/ageha-local-automode-off"}
-LOCAL_REQUIRED = ("AGEHA_LOCAL_MODEL", "AGEHA_LOCAL_UPSTREAM_HOST", "AGEHA_LOCAL_CONFIG_DIR")
+         "agent-hygiene": REPO / "bin/agent-hygiene", "ageha-agent": AGENT_LAUNCHER,
+         "automode-off": REPO / "bin/automode-off"}
+EDIT_HOOK = f"python3 {REPO / 'hooks/edit_check.py'}"
 
 
 def links() -> dict[str, Path]:
-    aliases = registry.local_env().get("AGEHA_LOCAL_ALIASES", "").split()
-    return {**LINKS, **{a: LOCAL_LAUNCHER for a in aliases}}
-
-
-def implementer_settings() -> Path | None:
-    """settings.json of the implementer's Claude Code config dir (AGEHA_IMPLEMENTER_SETTINGS overrides)."""
-    if os.environ.get("AGEHA_IMPLEMENTER_SETTINGS"):
-        return Path(os.environ["AGEHA_IMPLEMENTER_SETTINGS"])
-    config_dir = registry.primary("implement").config_dir()
-    return config_dir / "settings.json" if config_dir else None
-EDIT_HOOK = f"python3 {REPO / 'hooks/edit_check.py'}"
+    return {**LINKS, **{alias: AGENT_LAUNCHER for alias in registry.aliases()}}
 
 
 @dataclass
@@ -78,24 +68,29 @@ def _link(name: str, target: Path, apply: bool) -> Step:
     return Step(f"link {name}", True, f"linked to {target}")
 
 
-def _edit_hook(apply: bool) -> Step:
-    settings = implementer_settings()
-    if not settings or not settings.is_file():
-        return Step("implementer edit hook", False, f"{settings} not found (start the implementer once)")
+def _edit_hooks(apply: bool) -> list[Step]:
+    """One step per dedicated config dir of a model that can implement."""
+    dirs = {m.dedicated_config_dir() for m in fit.able("implement", registry.load()) if m.dedicated_config_dir()}
+    return [_edit_hook(d / "settings.json", apply) for d in sorted(dirs)]
+
+
+def _edit_hook(settings: Path, apply: bool) -> Step:
+    if not settings.is_file():
+        return Step("edit hook", False, f"{settings} not found (start that model once with ageha-agent)")
     data = json.loads(settings.read_text())
     post = data.setdefault("hooks", {}).setdefault("PostToolUse", [])
     ours = [e for e in post if any(h.get("command", "").endswith("hooks/edit_check.py") for h in e.get("hooks", []))]
     if len(ours) == 1 and any(h.get("command") == EDIT_HOOK for h in ours[0].get("hooks", [])):
-        return Step("implementer edit hook", True, "ok")
+        return Step("edit hook", True, "ok")
     if not apply:
-        return Step("implementer edit hook", False, f"PostToolUse edit_check.py not registered (or registered from "
+        return Step("edit hook", False, f"PostToolUse edit_check.py not registered (or registered from "
                                                     f"another checkout) in {settings}")
     post[:] = [e for e in post if e not in ours]  # an entry from another checkout is replaced, never duplicated
     post.append({"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": EDIT_HOOK}]})
     tmp = settings.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     os.replace(tmp, settings)
-    return Step("implementer edit hook", True, f"registered in {settings}")
+    return Step("edit hook", True, f"registered in {settings}")
 
 
 def venv_python() -> Path:
@@ -134,19 +129,21 @@ def _workmux() -> Step:
     return Step("workmux", off and pinned in v, detail)
 
 
-def _local_env() -> Step:
-    """The local agent's model, server address and config dir are machine-local, never in the (public) repository."""
-    env, path = registry.local_env(), registry.local_env_path()
-    missing = [k for k in LOCAL_REQUIRED if not env.get(k)]
-    if missing:
-        return Step("local agent settings", False, f"set {', '.join(missing)} in {path}")
-    return Step("local agent settings", True, str(path))
+def _connections() -> list[Step]:
+    """A model behind an endpoint needs the adapter's port and the id the server serves (overlay values)."""
+    steps = []
+    for m in registry.load().values():
+        if m.endpoint:
+            missing = [k for k, v in (("proxy_port", m.proxy_port), ("model_id", m.model_id)) if not v]
+            steps.append(Step(f"connection {m.name}", not missing,
+                              f"set {', '.join(missing)} in {registry.overlay_path()}" if missing else m.endpoint))
+    return steps
 
 
 def run(apply: bool) -> list[Step]:
     steps = [_link(n, t, apply) for n, t in links().items()]
-    steps.append(_local_env())
-    steps.append(_edit_hook(apply))
+    steps += _connections()
+    steps += _edit_hooks(apply)
     try:
         steps.append(_venv(apply))
     except (subprocess.CalledProcessError, OSError, ValueError) as e:

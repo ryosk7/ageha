@@ -25,11 +25,6 @@ class PromptTest(unittest.TestCase):
         self.assertIn("ANSWER A", text)
         self.assertNotIn("codex", text.replace("from-codex", ""))  # vendors are hidden
 
-    def test_router_picks_council_members(self):
-        from agentkit import registry
-        self.assertEqual({a.name for a in registry.for_role("council")}, {"claude", "codex", "agy"})
-        self.assertEqual(registry.for_role("council", allow_cloud=False), [])
-
 
 @unittest.skipUnless(VENV_PY.is_file(), "run `ageha setup` to create the LangGraph venv")
 class CouncilGraphTest(RepoFixture):

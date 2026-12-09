@@ -1,4 +1,4 @@
-"""Tests for bin/ageha-local-automode-off."""
+"""Tests for bin/automode-off."""
 
 import json
 import subprocess
@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "bin" / "ageha-local-automode-off"
+SCRIPT = Path(__file__).resolve().parent.parent / "bin" / "automode-off"
 SETTINGS = {"env": {"CLAUDE_CODE_AUTO_MODE_MODEL": "local-model", "CLAUDE_CODE_AUTO_MODE_SERVER": "0", "KEEP": "1"},
             "hooks": {"Stop": []}, "permissions": {"defaultMode": "auto"}}
 

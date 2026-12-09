@@ -7,7 +7,7 @@ instead of merging. The winner is chosen by evidence, never by an LLM: approved 
 review rounds, then fewer blocking findings in its last round, then the smaller diff. The winner goes through the
 normal merge gate (policy and human approval still apply); the others are discarded with their work saved.
 Why: the local implementer is cheap but variable; two tries with execution-based selection beat one long fix
-loop for small tasks. Mind the shared llama.cpp: keep n at 2 (it has two slots).
+loop for small tasks. n is capped at the implementer's concurrency (models.json): attempts beyond what it serves at once only queue.
 """
 
 from __future__ import annotations
@@ -58,10 +58,16 @@ def main(argv: list[str]) -> int:
     a = ap.parse_args(argv)
     if not 2 <= a.n <= 4:
         ap.error("-n must be between 2 and 4")
+    from agentkit import fit, registry
+    n = fit.parallel_attempts(fit.implementer(registry.load()), a.n)
+    if n < 2:
+        print("実装担当のモデルは同時に 1 つしか処理できないので、競争させても意味がありません（models.json の concurrency）。",
+              file=sys.stderr)
+        return 2
     run_argv = ["-C", a.dir, *(["--base", a.base] if a.base else []), *(["--mode", a.mode] if a.mode else []),
                 str(a.spec)]
-    with ThreadPoolExecutor(max_workers=a.n) as pool:
-        reports = list(pool.map(lambda _: _attempt(run_argv), range(a.n)))
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        reports = list(pool.map(lambda _: _attempt(run_argv), range(n)))
     tasks = [store.load(r["task"]) for r in reports if r.get("task")]
     if not tasks:
         print("どの試行も始められませんでした: " + "; ".join(r.get("message", "") for r in reports), file=sys.stderr)

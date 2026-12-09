@@ -10,7 +10,7 @@
   ageha stats                  outcomes, revert rate, recurring findings
   ageha import                 load tasks from before the event log into it
   ageha resume ID [--spec S]   continue a stopped task's saved work (optionally with an amended spec)
-  ageha setup [--check]        make this machine match the repository (launchers, local agent, hooks, venv)
+  ageha setup [--check]        make this machine match the repository (launchers, model connections, hooks, venv)
   ageha council "QUESTION"     independent answers from claude / codex / agy, aggregated by evidence
   ageha compete SPEC.md [-n 2] implement a spec n times in parallel, keep the best by evidence
   ageha eval [--real SPEC -k 3]  replay the harness regression suite (or pass^k with real agents)

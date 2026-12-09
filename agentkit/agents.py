@@ -1,52 +1,18 @@
-"""Agent calls by role. Which agent takes a role comes from the registry (agents.json); commands are overridable
-(AGENTKIT_IMPLEMENTER / AGENTKIT_CLAUDE) so tests can use fakes."""
+"""Roles: what the implementer, the contract reviewer and the code reviewers are asked, and how their answers
+are normalized. Which model takes a role is agentkit/fit.py's decision; how it is called is agentkit/runtimes.py's.
+"""
 
 from __future__ import annotations
 
-import json
-import os
-import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 
-from . import registry, tracing
-
-CLAUDE = os.environ.get("AGENTKIT_CLAUDE", "claude")
-REVIEW_MODEL = os.environ.get("AGENTKIT_REVIEW_MODEL")  # None = the user's default model
-TIMEOUT_S = int(os.environ.get("AGENTKIT_AGENT_TIMEOUT", "3600"))
-
-
-class AgentError(RuntimeError):
-    """kind: "timeout" | "output_cap" (a single response hit the output-token cap) | "agent_error"."""
-
-    def __init__(self, message: str, kind: str = "agent_error"):
-        super().__init__(message)
-        self.kind = kind
-
+from . import fit
+from .registry import Model
+from .runtimes import AgentError, Reply, Request, call  # noqa: F401  (AgentError and Reply are part of this API)
 
 BRIEF_FILE = "AGENT_BRIEF.md"   # short, human-written project brief given to every agent (docs/ARCHITECTURE.md)
 BRIEF_MAX_CHARS = 6000
 
-
-# Explicit permissions for the implementer, so it never depends on its Claude Code config's interactive defaultMode
-# (auto mode's client-side classifier ends 2027-01-15, and each check takes ~30 s). It works in an isolated
-# worktree; these run the project's own build and test tooling, which is as powerful as `make verify` itself.
-# --strict-mcp-config (both roles): pipeline agents use no MCP servers, and loading the user's MCP tool
-# definitions cost ~78k extra tokens per reviewer request (measured 2026-12-09 via Langfuse: 86k -> 8k context,
-# $0.35 -> $0.03 for a trivial reviewer call).
-# --tools: load only the tools the implementer uses; the full Claude Code tool set is ~12k tokens of prefill
-# per request on the local llama.cpp (measured 2026-12-09: 20k -> 8k context, ~13s -> ~5s for a trivial call).
-# Skill stays so the implementer can read engineering-workflow.
-IMPLEMENTER_TOOLS = "Read,Edit,Write,Glob,Grep,Bash,Skill"
-IMPLEMENTER_PERMISSION_MODE = "acceptEdits"
-IMPLEMENTER_ALLOWED_TOOLS = (
-    "Read", "Edit", "Write", "Glob", "Grep",
-    "Bash(make *)", "Bash(npm run *)", "Bash(npm test*)", "Bash(npx *)", "Bash(node *)",
-    "Bash(python3 *)", "Bash(python *)", "Bash(pytest*)", "Bash(go test*)", "Bash(go build*)", "Bash(go vet*)",
-    "Bash(cargo test*)", "Bash(cargo build*)", "Bash(cargo check*)",
-    "Bash(ls*)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)", "Bash(grep *)", "Bash(rg *)",
-    "Bash(find *)", "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)",
-)
 
 IMPLEMENTER_PROMPT = """You are the implementer in an automated pipeline. The orchestrator wrote the spec; an independent
 reviewer will adversarially review your diff and deterministic checks gate the merge.
@@ -149,78 +115,6 @@ def follow_up_section(round_no: int, previous: list[dict], prev_head: str) -> st
     return FOLLOW_UP.format(round=round_no, previous=listed, prev_head=prev_head)
 
 
-@dataclass(frozen=True)
-class Reply:
-    session_id: str | None
-    text: str
-    structured: dict | None
-    log: str
-    usage: dict | None = None
-
-
-def child_env() -> dict:
-    """AGENT_TO_AGENT: agent-to-agent traffic may be English (exempts japanese_gate).
-    TRACEPARENT: a child CLI nests its OTel spans under the current agent-task span."""
-    env = {**os.environ, "AGENT_TO_AGENT": "1"}
-    env.pop("TRACEPARENT", None)
-    if tp := tracing.traceparent():
-        env["TRACEPARENT"] = tp
-    return env
-
-
-def _run(cmd: list[str], prompt: str, cwd: Path, log_path: Path) -> Reply:
-    """Prompts go on stdin, never argv: a spec starts with '---', which the CLI would parse as an option."""
-    try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, input=prompt, timeout=TIMEOUT_S,
-                           env=child_env())
-    except subprocess.TimeoutExpired as e:
-        raise AgentError(f"{cmd[0]} timed out after {TIMEOUT_S}s", "timeout") from e
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(f"$ {' '.join(cmd[:2])} ... (prompt on stdin)\n--- prompt\n{prompt}\n--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}")
-    lines = [line for line in p.stdout.strip().splitlines() if line.startswith("{")]
-    if not lines:
-        raise AgentError(f"{cmd[0]} exited {p.returncode} without a JSON result; see {log_path}")
-    try:
-        d = json.loads(lines[-1])
-    except json.JSONDecodeError as e:
-        raise AgentError(f"{cmd[0]} printed invalid JSON; see {log_path}") from e
-    if d.get("is_error"):
-        text = str(d.get("result"))
-        kind = "output_cap" if "output token maximum" in text or "max_output_tokens" in text else "agent_error"
-        raise AgentError(f"{cmd[0]} reported an error: {text[:500]}; see {log_path}", kind)
-    usage = {k: d.get(k) for k in ("usage", "total_cost_usd", "duration_ms", "duration_api_ms", "num_turns")}
-    tracing.annotate(**tracing.usage_attrs(usage), **tracing.metadata(agent_session=d.get("session_id")))
-    return Reply(d.get("session_id"), d.get("result") or "", d.get("structured_output"), str(log_path), usage)
-
-
-def implementer() -> registry.Agent:
-    agent = registry.primary("implement")
-    if agent.runtime != "claude-code":
-        raise AgentError(f"implementer {agent.name} has runtime {agent.runtime!r}; only claude-code is supported")
-    return agent
-
-
-def implement(worktree: Path, prompt: str, log_path: Path, resume: str | None = None) -> Reply:
-    cmd = [implementer().command(), "-p", "--output-format", "json", "--strict-mcp-config", "--tools", IMPLEMENTER_TOOLS,
-           "--append-system-prompt", IMPLEMENTER_PROMPT,
-           "--permission-mode", IMPLEMENTER_PERMISSION_MODE, "--allowedTools", ",".join(IMPLEMENTER_ALLOWED_TOOLS)]
-    if resume:
-        cmd += ["--resume", resume]
-    return _run(cmd, prompt, worktree, log_path)
-
-
-def _review(worktree: Path, prompt: str, schema: dict, log_path: Path, scratch: Path) -> dict:
-    cmd = [CLAUDE, "-p", "--output-format", "json", "--strict-mcp-config", "--json-schema", json.dumps(schema),
-           "--append-system-prompt", REVIEWER_ROLE,
-           "--tools", "Bash,Read,Grep,Glob", "--allowedTools", "Bash,Read,Grep,Glob", "--add-dir", str(scratch)]
-    if REVIEW_MODEL:
-        cmd += ["--model", REVIEW_MODEL]
-    reply = _run(cmd, prompt, worktree, log_path)
-    if not isinstance(reply.structured, dict):
-        raise AgentError(f"reviewer returned no structured output; see {log_path}")
-    return reply.structured
-
-
 def brief_section(brief: str | None) -> str:
     """The project brief as a prompt preamble ("" when the repository has none)."""
     if not brief or not brief.strip():
@@ -229,9 +123,31 @@ def brief_section(brief: str | None) -> str:
     return f"PROJECT BRIEF (what this project values; from {BRIEF_FILE}):\n{text}\n\n"
 
 
-def review_contract(worktree: Path, spec_text: str, log_path: Path, scratch: Path, brief: str | None = None) -> dict:
+def implement(model: Model, worktree: Path, prompt: str, log_path: Path, resume: str | None = None) -> Reply:
+    s = fit.settings(model, "implement")
+    system = IMPLEMENTER_PROMPT
+    if s.diff_limit:
+        system += (f"\n- Keep the diff within about {s.diff_limit} changed lines. If the spec needs more, implement the "
+                   "smallest coherent part and say in your report that the task should be split.")
+    return call(model, Request(prompt, worktree, log_path, access="edit", system=system, resume=resume,
+                               thinking_budget=s.thinking_budget, timeout_s=s.timeout_s))
+
+
+def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dict, log_path: Path,
+               scratch: Path) -> dict:
+    """A structured judgement (contract or code review) from `model`, allowed to probe in `scratch`."""
+    s = fit.settings(model, role)
+    reply = call(model, Request(prompt, worktree, log_path, schema=schema, access="probe", system=REVIEWER_ROLE,
+                                add_dirs=(scratch,), thinking_budget=s.thinking_budget, timeout_s=s.timeout_s))
+    if not isinstance(reply.structured, dict):
+        raise AgentError(f"{model.name} returned no structured output; see {log_path}", "unavailable")
+    return reply.structured
+
+
+def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path, scratch: Path,
+                    brief: str | None = None) -> dict:
     prompt = CONTRACT_PROMPT.format(brief=brief_section(brief), spec=spec_text)
-    return normalize_contract(_review(worktree, prompt, CONTRACT_SCHEMA, log_path, scratch))
+    return normalize_contract(judge_call(model, "contract", worktree, prompt, CONTRACT_SCHEMA, log_path, scratch))
 
 
 def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Path, brief: str | None = None,
@@ -240,10 +156,18 @@ def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Pa
                                 scratch=scratch) + follow_up
 
 
-def review_code(worktree: Path, spec_text: str, base: str, verify_label: str, log_path: Path, scratch: Path,
-                brief: str | None = None, follow_up: str = "") -> dict:
-    prompt = code_review_prompt(spec_text, base, verify_label, scratch, brief, follow_up)
-    return normalize_review(_review(worktree, prompt, REVIEW_SCHEMA, log_path, scratch))
+def review_code(model: Model, worktree: Path, prompt: str, log_path: Path, scratch: Path) -> dict:
+    """One reviewer's verdict on the diff in `worktree`, schema-checked and calibrated."""
+    result = judge_call(model, "review", worktree, prompt, REVIEW_SCHEMA, log_path, scratch)
+    if not valid_review(result):
+        raise AgentError(f"{model.name} returned output that does not match the review schema", "unavailable")
+    return normalize_review(result)
+
+
+def valid_review(result: dict) -> bool:
+    return (isinstance(result, dict) and result.get("verdict") in ("approve", "request_changes")
+            and isinstance(result.get("findings"), list) and isinstance(result.get("previous", []), list)
+            and all(isinstance(f, dict) and f.get("severity") in ("blocking", "minor") for f in result["findings"]))
 
 
 def _issue_field(item: dict, key: str) -> str:

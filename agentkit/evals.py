@@ -42,6 +42,7 @@ def _env(base: Path, wrapper: Path, extra: dict) -> dict:
                 "AGENTKIT_CODEX": str(wrapper / "codex"), "AGENTKIT_AGY": str(wrapper / "agy"),
                 "AGENTKIT_STATE_DIR": str(base / "state"), "FAKE_DIR": str(base / "fake"),
                 "AGENTKIT_REVIEWERS": "", "AGENTKIT_CONFIG": str(base / "agentkit.json"),
+                "AGEHA_REGISTRY": str(FAKES / "models.test.json"), "AGEHA_MODELS_OVERLAY": str(base / "none.json"),
                 "AGENTTRACE_ENV_FILE": "/dev/null", "GIT_CONFIG_GLOBAL": "/dev/null",
                 "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
     env.update(extra)

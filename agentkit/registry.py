@@ -1,8 +1,18 @@
-"""Agent registry (agents.json), machine-local agent settings (~/.config/ageha/local.env), and the role router.
+"""Model profiles (models.json) merged with this machine's overlay (~/.config/ageha/models.local.json).
 
-Harness code asks for a role ("implement", "review", "council", ...) and gets an agent; it never names a model.
-Which model a local agent runs, where its server is and where its Claude Code config lives are machine-local
-values in local.env, so swapping the local model is a config change, not a code change (docs/ARCHITECTURE.md).
+A model is the same kind of thing wherever it runs: traits that say what it is good at, and the connection that
+reaches it. agentkit/fit.py turns traits into decisions; agentkit/runtimes.py turns the connection into a call.
+Nothing here or elsewhere in the code branches on a model's name (tests/test_no_model_names.py).
+
+Traits (1 weak .. 3 strong): reasoning, calibration (blocks only on real defects), structured (schema-valid
+output), tool_use (edits and runs tools well). Limits: max_output_tokens, good_diff_lines (largest diff it
+finishes reliably), concurrency (calls served at once), cost (relative), thinking_runaway (spends its output on
+thinking unless capped). family: models of one family share blind spots.
+Connection: runtime (claude-code | codex-cli | agy-cli), command, model_id (passed to the runtime; unset = its
+default), endpoint (an Anthropic-compatible server used through adapters/anthropic_proxy.py), proxy_port,
+config_dir (a dedicated Claude Code config dir), egress (false only when the data stays on this machine; the
+default true keeps secrets from being sent), aliases (command names for interactive use), command_env (an env
+var that overrides the command; tests use it for fakes), disabled.
 """
 
 from __future__ import annotations
@@ -14,72 +24,94 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-REGISTRY = Path(os.environ.get("AGEHA_REGISTRY", ROOT / "agents.json"))
+TRAITS = ("reasoning", "calibration", "structured", "tool_use")
+DEFAULT_COMMAND = {"claude-code": "claude", "codex-cli": "codex", "agy-cli": "agy"}  # the CLI of each runtime
 
 
-def local_env_path() -> Path:
-    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ageha" / "local.env"
+def registry_path() -> Path:
+    return Path(os.environ.get("AGEHA_REGISTRY") or ROOT / "models.json")
 
 
-def local_env() -> dict[str, str]:
-    """KEY=VALUE lines of local.env (comments and blank lines ignored); the process environment wins."""
-    values: dict[str, str] = {}
-    f = local_env_path()
-    if f.is_file():
-        for line in f.read_text().splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, _, v = line.partition("=")
-                values[k.strip()] = os.path.expandvars(v.strip().strip('"').strip("'"))
-    return {**values, **{k: v for k, v in os.environ.items() if k.startswith("AGEHA_LOCAL_")}}
+def overlay_path() -> Path:
+    if os.environ.get("AGEHA_MODELS_OVERLAY"):
+        return Path(os.environ["AGEHA_MODELS_OVERLAY"])
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ageha" / "models.local.json"
+
+
+def overlay() -> dict:
+    f = overlay_path()
+    return json.loads(f.read_text()) if f.is_file() else {}
 
 
 @dataclass(frozen=True)
-class Agent:
+class Model:
     name: str
-    kind: str        # "local" | "cloud"
-    runtime: str     # "claude-code" | "codex-cli" | "agy-cli"
-    vendor: str
-    roles: tuple[str, ...]
-    cost: int
-    covers: str
-    command_name: str
+    runtime: str
+    family: str
+    reasoning: int = 1
+    calibration: int = 1
+    structured: int = 1
+    tool_use: int = 1
+    max_output_tokens: int = 8192
+    good_diff_lines: int = 300
+    concurrency: int = 1
+    cost: int = 1
+    thinking_runaway: bool = False
+    command_name: str = ""
     command_env: str = ""
-    config_dir_env: str = ""
+    model_id: str = ""
+    endpoint: str = ""
+    proxy_port: int = 0
+    config_dir_value: str = ""
+    egress: bool = True
+    aliases: tuple[str, ...] = ()
 
     def command(self) -> str:
-        """The executable: the env override (tests use fakes), else PATH, else ~/.local/bin."""
         if self.command_env and os.environ.get(self.command_env):
             return os.environ[self.command_env]
         return shutil.which(self.command_name) or str(Path.home() / ".local/bin" / self.command_name)
 
+    def dedicated_config_dir(self) -> Path | None:
+        """Its own Claude Code config dir, if it has one (settings, hooks and transcripts live there)."""
+        return Path(os.path.expanduser(self.config_dir_value)) if self.config_dir_value else None
+
     def config_dir(self) -> Path | None:
-        """Claude Code config dir of a claude-code agent (where its transcripts are), if known."""
+        """Where its Claude Code transcripts are: the dedicated dir, else the default one."""
         if self.runtime != "claude-code":
             return None
-        if self.config_dir_env:
-            value = local_env().get(self.config_dir_env)
-            return Path(value).expanduser() if value else None
-        return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+        return self.dedicated_config_dir() or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 
 
-def load() -> dict[str, Agent]:
-    data = json.loads(REGISTRY.read_text())["agents"]
-    return {name: Agent(name, a["kind"], a.get("runtime", ""), a["vendor"], tuple(a["roles"]), int(a["cost"]),
-                        a["covers"], a.get("command", name), a.get("command_env", ""), a.get("config_dir_env", ""))
-            for name, a in data.items()}
+def _model(name: str, d: dict) -> Model:
+    ints = {k: int(d[k]) for k in (*TRAITS, "max_output_tokens", "good_diff_lines", "concurrency", "cost",
+                                   "proxy_port") if k in d}
+    return Model(name=name, runtime=d["runtime"], family=d.get("family", name), **ints,
+                 thinking_runaway=bool(d.get("thinking_runaway", False)), command_name=d.get("command", DEFAULT_COMMAND.get(d["runtime"], "")),
+                 command_env=d.get("command_env", ""), model_id=d.get("model_id", ""), endpoint=d.get("endpoint", ""),
+                 config_dir_value=d.get("config_dir", ""), egress=bool(d.get("egress", True)),
+                 aliases=tuple(d.get("aliases", ())))
 
 
-def for_role(role: str, *, allow_cloud: bool = True, exclude: tuple[str, ...] = ()) -> list[Agent]:
-    """Agents that can take `role`, cheapest first (stable by name), honouring the cloud switch."""
-    agents = [a for a in load().values() if role in a.roles and a.name not in exclude
-              and (allow_cloud or a.kind == "local")]
-    return sorted(agents, key=lambda a: (a.cost, a.name))
+def load() -> dict[str, Model]:
+    base = json.loads(registry_path().read_text())["models"]
+    local = overlay().get("models", {})
+    names = [*base, *(n for n in local if n not in base)]
+    merged = {n: {**base.get(n, {}), **local.get(n, {})} for n in names}
+    return {n: _model(n, d) for n, d in merged.items() if "runtime" in d and not d.get("disabled")}
 
 
-def primary(role: str) -> Agent:
-    """The agent that takes `role` in the pipeline (the cheapest one registered for it)."""
-    agents = for_role(role)
-    if not agents:
-        raise SystemExit(f"ageha: no agent in {REGISTRY} has the role {role!r}")
-    return agents[0]
+def get(name: str) -> Model:
+    models = load()
+    if name not in models:
+        raise SystemExit(f"ageha: unknown model {name!r}; known: {sorted(models)}")
+    return models[name]
+
+
+def aliases() -> dict[str, str]:
+    """Interactive command name -> model name."""
+    return {alias: m.name for m in load().values() for alias in m.aliases}
+
+
+def squash_trailer() -> str:
+    """Extra trailer for squash commits (e.g. crediting this machine's orchestrator); machine-local."""
+    return overlay().get("squash_trailer", "")

@@ -1,0 +1,29 @@
+{
+  "_comment": "Model profiles: what each model is good at, measured or observed, plus how to reach it. agentkit/fit.py derives every role assignment and call setting from these traits; harness code never names a model. Machine-specific values (a server address, the id a local server serves, a config dir, aliases, egress) go in ~/.config/ageha/models.local.json, merged per model. Trait scales are 1 (weak) to 3 (strong).",
+  "models": {
+    "qwen3.8-27b": {
+      "runtime": "claude-code", "family": "qwen",
+      "reasoning": 1, "calibration": 2, "structured": 2, "tool_use": 2,
+      "max_output_tokens": 16384, "thinking_runaway": true, "good_diff_lines": 300, "concurrency": 2, "cost": 0,
+      "observed": "2026-12-09: thought through 5 x 16384-token turns without a Write until capped; ~700-line tasks did not converge, 150-300 lines did"
+    },
+    "claude": {
+      "runtime": "claude-code", "family": "claude",
+      "reasoning": 3, "calibration": 3, "structured": 3, "tool_use": 3,
+      "max_output_tokens": 32000, "good_diff_lines": 1500, "concurrency": 4, "cost": 2,
+      "observed": "reliable schema output and spec reading; same family as the orchestrator"
+    },
+    "gpt-codex": {
+      "runtime": "codex-cli", "command": "codex", "family": "gpt",
+      "reasoning": 3, "calibration": 2, "structured": 3, "tool_use": 3,
+      "max_output_tokens": 32000, "good_diff_lines": 1500, "concurrency": 4, "cost": 2,
+      "observed": "finds edge cases others miss; blocked on pathological inputs before the reproduction rule"
+    },
+    "gemini": {
+      "runtime": "agy-cli", "command": "agy", "family": "gemini",
+      "reasoning": 3, "calibration": 2, "structured": 2, "tool_use": 2,
+      "max_output_tokens": 32000, "good_diff_lines": 1000, "concurrency": 4, "cost": 2,
+      "observed": "independent third family; structured output needs the schema in the prompt"
+    }
+  }
+}

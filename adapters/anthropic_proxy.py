@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Anthropic Messages API adapter between Claude Code and a local llama.cpp server (the local agent).
+"""Anthropic Messages API adapter between Claude Code and an Anthropic-compatible server (e.g. llama.cpp).
 
-Which model llama.cpp serves is machine-local configuration (~/.config/ageha/local.env), not part of this code.
-Upstream is plain HTTP straight to llama.cpp; Authorization / x-api-key headers are not forwarded.
+Started by agentkit/runtimes.py for a model whose profile has an `endpoint`. Upstream is plain HTTP; the
+Authorization / x-api-key headers are not forwarded.
+Env: AGEHA_PROXY_UPSTREAM (http://host:port), AGEHA_PROXY_PORT (listen port on 127.0.0.1).
+Thinking cap: the x-ageha-thinking-budget request header (set by the harness from the model's traits, see
+agentkit/fit.py) caps thinking.budget_tokens for that request; the header is not forwarded.
 
 Claude Code sends mid-conversation `system` messages. Many local chat templates require system messages to come
 first, so llama.cpp rejects them. This adapter folds mid-conversation system/developer messages into the
@@ -12,34 +15,32 @@ import http.client
 import json
 import os
 import sys
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-UPSTREAM_HOST = os.environ.get("AGEHA_LOCAL_UPSTREAM_HOST", "")
-UPSTREAM_PORT = int(os.environ.get("AGEHA_LOCAL_UPSTREAM_PORT", "8081"))
+_UP = urllib.parse.urlsplit(os.environ.get("AGEHA_PROXY_UPSTREAM", ""))
+UPSTREAM_HOST, UPSTREAM_PORT = _UP.hostname or "", _UP.port or 80
 LISTEN_HOST = "127.0.0.1"
-LISTEN_PORT = int(os.environ.get("AGEHA_LOCAL_PORT", "8898"))
+LISTEN_PORT = int(os.environ.get("AGEHA_PROXY_PORT", "8898"))
+BUDGET_HEADER = "x-ageha-thinking-budget"
 TIMEOUT = 1800
-DROP_HEADERS = {"host", "content-length", "connection", "authorization", "x-api-key"}
+DROP_HEADERS = {"host", "content-length", "connection", "authorization", "x-api-key", BUDGET_HEADER}
 
 
-# A local reasoning model can spend its whole output cap on thinking before any tool call (measured 2026-12-09:
-# 5 x 16384-token turns, no Write; llama.cpp honours thinking.budget_tokens, 24k -> 2k chars).
-# AGEHA_LOCAL_THINKING_BUDGET caps the thinking budget of every request (unset = forward unchanged).
-THINKING_BUDGET = int(os.environ.get("AGEHA_LOCAL_THINKING_BUDGET") or 0)
-
-
-def clamp_thinking(d: dict) -> bool:
+def clamp_thinking(d: dict, cap: int) -> bool:
+    """A model that thinks until its output cap writes nothing (2026-12-09: 5 x 16384-token turns, no Write);
+    llama.cpp honours thinking.budget_tokens. cap 0 = forward unchanged."""
     t = d.get("thinking")
-    sys.stderr.write("request thinking=%s max_tokens=%s\n" % (json.dumps(t), d.get("max_tokens")))
-    if not THINKING_BUDGET:
+    sys.stderr.write("request thinking=%s max_tokens=%s cap=%s\n" % (json.dumps(t), d.get("max_tokens"), cap))
+    if not cap:
         return False
     cur = t.get("budget_tokens") if isinstance(t, dict) and t.get("type") == "enabled" else None
-    budget = min(cur, THINKING_BUDGET) if isinstance(cur, int) else THINKING_BUDGET
+    budget = min(cur, cap) if isinstance(cur, int) else cap
     d["thinking"] = {"type": "enabled", "budget_tokens": budget}
     return True
 
 
-def rewrite(body: bytes) -> bytes:
+def rewrite(body: bytes, cap: int = 0) -> bytes:
     try:
         d = json.loads(body)
     except Exception:
@@ -47,7 +48,7 @@ def rewrite(body: bytes) -> bytes:
     msgs = d.get("messages")
     if not isinstance(msgs, list):
         return body
-    changed = clamp_thinking(d)
+    changed = clamp_thinking(d, cap)
     extra, kept = [], []
     for m in msgs:
         if isinstance(m, dict) and m.get("role") in ("system", "developer"):
@@ -124,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("content-length") or 0)
         body = self.rfile.read(n) if n else b""
         if method == "POST" and "/v1/messages" in self.path:
-            body = rewrite(body)
+            body = rewrite(body, int(self.headers.get(BUDGET_HEADER) or 0))
         headers = {k: v for k, v in self.headers.items() if k.lower() not in DROP_HEADERS}
         headers["content-length"] = str(len(body))
         conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=TIMEOUT)
@@ -132,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.request(method, self.path, body=body if method == "POST" else None, headers=headers)
             resp = conn.getresponse()
         except Exception as e:
-            self._send_simple(502, ("ageha local adapter upstream error: %s" % e).encode())
+            self._send_simple(502, ("anthropic_proxy upstream error: %s" % e).encode())
             return
         if resp.status >= 400 and "/v1/messages" in self.path:
             sys.stderr.write("upstream %s; content shape: %s\n" % (resp.status, content_shape(body)))
@@ -155,10 +156,10 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     if not UPSTREAM_HOST:
-        sys.exit("ageha local adapter: AGEHA_LOCAL_UPSTREAM_HOST is not set (machine-local: ~/.config/ageha/local.env)")
+        sys.exit("anthropic_proxy: AGEHA_PROXY_UPSTREAM is not set")
     srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
     srv.daemon_threads = True
-    sys.stderr.write("ageha local adapter %s:%s -> http://%s:%s\n" % (LISTEN_HOST, LISTEN_PORT, UPSTREAM_HOST, UPSTREAM_PORT))
+    sys.stderr.write("anthropic_proxy %s:%s -> http://%s:%s\n" % (LISTEN_HOST, LISTEN_PORT, UPSTREAM_HOST, UPSTREAM_PORT))
     sys.stderr.flush()
     srv.serve_forever()
 

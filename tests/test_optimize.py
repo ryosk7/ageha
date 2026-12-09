@@ -208,14 +208,13 @@ class ProposeTest(unittest.TestCase):
         wrapper.chmod(0o755)
         self.report = base / "report.md"
         self.report.write_text("# report\nretry rate 40% (+20)\n")
-        self.env = mock.patch.dict(os.environ, {"FAKE_DIR": str(self.fake), "AGENT_OPTIMIZE_STATE_DIR": str(base / "st")})
+        self.env = mock.patch.dict(os.environ, {"FAKE_DIR": str(self.fake), "AGENT_OPTIMIZE_STATE_DIR": str(base / "st"),
+                                                "AGEHA_REGISTRY": str(HERE / "models.test.json"),
+                                                "AGEHA_MODELS_OVERLAY": str(base / "none.json"),
+                                                "AGENTKIT_CLAUDE": str(wrapper)})
         self.env.start()
-        from agentkit import agents
-        self.agents_patch = mock.patch.object(agents, "CLAUDE", str(wrapper))
-        self.agents_patch.start()
 
     def tearDown(self):
-        self.agents_patch.stop()
         self.env.stop()
         self.tmp.cleanup()
 

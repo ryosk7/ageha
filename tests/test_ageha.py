@@ -26,7 +26,7 @@ class AgehaFixture(RepoFixture):
         self.store, self._root = store, store.ROOT
         store.ROOT = self.state
         self._env = mock.patch.dict(os.environ, {k: v for k, v in self.env.items()
-                                                  if k.startswith(("AGENTKIT_", "GIT_", "FAKE_", "AGENTTRACE_"))})
+                                                  if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))})
         self._env.start()
 
     def tearDown(self):
@@ -150,11 +150,11 @@ class StatusHistoryWatchTest(AgehaFixture):
         t = Task(id="x", repo="/r", base="main", base_sha="s", mode="local", title="t")
         self.assertIn("仕様のレビュー中", views.phase(t))
         t.contract = {"agree": True}
-        self.assertIn("ラウンド1: 実装担当（local）が実装中", views.phase(t))
+        self.assertIn("ラウンド1: 実装担当（impl）が実装中", views.phase(t))
         t.rounds = [{"round": 1, "implementer_report": "r"}]
         self.assertIn("ラウンド1: 検証とレビュー中", views.phase(t))
         t.rounds[0]["outcome"] = "request_changes"
-        self.assertIn("ラウンド2: 実装担当（local）が実装中", views.phase(t))
+        self.assertIn("ラウンド2: 実装担当（impl）が実装中", views.phase(t))
 
     def test_window_of_block(self):
         from ageha.cli import window_of_block

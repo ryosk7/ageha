@@ -14,7 +14,7 @@ import json
 import re
 from pathlib import Path
 
-from agentkit import agents, policy
+from agentkit import fit, policy, registry, runtimes
 
 from . import core
 
@@ -72,10 +72,9 @@ def propose(report: Path | None = None) -> tuple[list[Path], list[str]]:
     out_dir = core.state_dir() / "proposals"
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    cmd = [agents.CLAUDE, "-p", "--output-format", "json", "--strict-mcp-config", "--json-schema", json.dumps(SCHEMA),
-           "--tools", "Read,Grep,Glob", "--allowedTools", "Read,Grep,Glob"]
-    reply = agents._run(cmd, PROMPT.format(n=MAX_PROPOSALS, report=report.read_text()), REPO,
-                        out_dir / f"{stamp}-proposer.log")
+    model = fit.judge("propose", registry.load())
+    reply = runtimes.call(model, runtimes.Request(PROMPT.format(n=MAX_PROPOSALS, report=report.read_text()), REPO,
+                                                  out_dir / f"{stamp}-proposer.log", schema=SCHEMA, access="read"))
     proposals = (reply.structured or {}).get("proposals") or []
     written, rejected = [], []
     for p in proposals[:MAX_PROPOSALS]:

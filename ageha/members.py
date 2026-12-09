@@ -1,8 +1,8 @@
-"""Calling one agent for a structured answer (council member or judge). Plain Python, no LangGraph.
+"""Calling one model for a structured answer (council member or judge). Plain Python, no LangGraph.
 
-Each member answers in its own scratch git directory (the cloud CLIs want one); prompts go on stdin or as the
+Each member answers in its own scratch git directory (some CLIs want one); prompts go on stdin or as the
 attached -p= value, never as a separate argv word. Failures are returned as strings, never raised, so one
-unavailable vendor cannot sink a council.
+unavailable model cannot sink a council.
 """
 
 from __future__ import annotations
@@ -13,7 +13,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from agentkit import agents, reviewers
+from agentkit import fit, runtimes
+from agentkit.registry import Model
 
 CLAIM = {"type": "object", "additionalProperties": False,
          "required": ["claim", "evidence", "confidence", "how_to_verify"],
@@ -46,28 +47,20 @@ def _valid_answer(d) -> bool:
     return isinstance(d, dict) and isinstance(d.get("answer"), str) and isinstance(d.get("claims"), list)
 
 
-def ask(name: str, prompt: str, schema: dict, log_dir: Path) -> dict | str:
-    """Structured output from agent `name` (claude | codex | agy), or an error string."""
+def ask(model: Model, prompt: str, schema: dict, log_dir: Path) -> dict | str:
+    """Structured output from `model`, or an error string (one unavailable model cannot sink a council)."""
     log_dir.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=f"ageha-{name}-"))
+    work = Path(tempfile.mkdtemp(prefix=f"ageha-{model.name}-"))
+    log = log_dir / f"{model.name}.txt"
     try:
         subprocess.run(["git", "init", "-q", str(work)], check=True, capture_output=True)
-        log = log_dir / f"{name}.txt"
-        if name == "claude":
-            cmd = [agents.CLAUDE, "-p", "--output-format", "json", "--strict-mcp-config", "--json-schema",
-                   json.dumps(schema), "--tools", "Read,Grep,Glob,WebSearch", "--allowedTools", "Read,Grep,Glob,WebSearch"]
-            if agents.REVIEW_MODEL:
-                cmd += ["--model", agents.REVIEW_MODEL]
-            reply = agents._run(cmd, prompt, work, log)
-            result = reply.structured
-        elif name in reviewers.RUNNERS:
-            result = reviewers.RUNNERS[name](work, prompt, schema, log, work)
-        else:
-            return f"unknown agent {name}"
-        if not isinstance(result, dict):
-            return f"{name} returned no structured output; see {log}"
-        return result
-    except (agents.AgentError, reviewers.ReviewerUnavailable, subprocess.CalledProcessError, OSError) as e:
+        s = fit.settings(model, "council")
+        reply = runtimes.call(model, runtimes.Request(prompt, work, log, schema=schema, access="read", web=True,
+                                                      thinking_budget=s.thinking_budget, timeout_s=s.timeout_s))
+        if not isinstance(reply.structured, dict):
+            return f"{model.name} returned no structured output; see {log}"
+        return reply.structured
+    except (runtimes.AgentError, subprocess.CalledProcessError, OSError) as e:
         return f"{type(e).__name__}: {e}"
     finally:
         shutil.rmtree(work, ignore_errors=True)

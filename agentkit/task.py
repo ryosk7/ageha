@@ -14,17 +14,12 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, decide, events, gitutil, pins, policy, reviewers, store, tracing, verify
+from . import agents, decide, events, fit, gitutil, pins, policy, registry, reviewers, store, tracing, verify
 from .spec import Spec
 from .store import Status, Task
 
 MAX_ROUNDS = 3
 LEGACY_STALE_S = 3 * 3600  # a pre-`pid` running task untouched this long is treated as dead
-# Extra trailer for squash commits (e.g. crediting the orchestrator): machine-local, AGEHA_SQUASH_TRAILER in
-# local.env, because it names whoever orchestrates on this machine.
-def _extra_trailer() -> str:
-    from . import registry
-    return registry.local_env().get("AGEHA_SQUASH_TRAILER", "")
 EXIT = {Status.MERGED: 0, Status.NEEDS_HUMAN: 3, Status.ESCALATED: 4, Status.CONTRACT_REJECTED: 5,
         Status.ERROR: 1, Status.DISCARDED: 0}
 
@@ -64,10 +59,10 @@ def _feedback_from_review(review: dict) -> str:
 
 def _squash_message(t: Task, spec: Spec) -> str:
     last = t.rounds[-1] if t.rounds else {}
-    who = ", ".join((last.get("review") or {}).get("reviewers", ["claude"]))
+    who = ", ".join((last.get("review") or {}).get("reviewers", [t.team.get("reviewer", "?")]))
     return (f"{spec.title}\n\nImplemented by {t.implementer}, adversarially reviewed by {who} "
             f"({len(t.rounds)} round(s)), verified with {last.get('verify_label', '?')}.\n\n"
-            f"Agent-Task: {t.id}\n{_extra_trailer()}").rstrip()
+            f"Agent-Task: {t.id}\n{registry.squash_trailer()}").rstrip()
 
 
 def _unavailable_reasons(t: Task) -> list[str]:
@@ -179,6 +174,10 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     gitutil.git(repo, "worktree", "add", "-q", "-b", t.branch, t.worktree, start)
     wt = Path(t.worktree)
     brief = _brief(repo, t.base_sha)
+    models = registry.load()
+    cast = fit.team(models)
+    t.implementer = cast.implementer.name
+    t.team = {"implementer": cast.implementer.name, "contract": cast.contract.name, "reviewer": cast.reviewer.name}
     if resume_from:  # the earlier task's work now lives on this branch; retire the old one
         _cleanup(resume_from, delete_branch=True)
         resume_from.finish(Status.DISCARDED, f"superseded by {t.id} (work continued there)")
@@ -190,9 +189,10 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         t.contract = {"agree": True, "issues": [], "advice": [], "pinned_by": pinned_by}
         events.append(t.id, "contract_pinned", pinned_by=pinned_by)
     else:
-        _say("contract review (independent claude)...")
-        with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer="claude")):
-            t.contract = agents.review_contract(wt, spec.visible, t.dir / "logs" / "contract.txt", scratch, brief)
+        _say(f"contract review (independent {cast.contract.name})...")
+        with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer=cast.contract.name)):
+            t.contract = agents.review_contract(cast.contract, wt, spec.visible, t.dir / "logs" / "contract.txt",
+                                                scratch, brief)
             tracing.annotate(output=t.contract)
         events.append(t.id, "contract_reviewed", **t.contract)
         if t.contract["agree"]:
@@ -219,11 +219,12 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     for n in range(1, MAX_ROUNDS + 1):
         rnd: dict = {"round": n}
         t.rounds.append(rnd)
-        implementer = t.implementer = agents.implementer().name
-        _say(f"round {n}/{MAX_ROUNDS}: implementing ({implementer})...")
-        with tracing.phase(f"round {n}: implement", "agent", input=prompt, **tracing.metadata(agent=implementer, round=n)):
+        _say(f"round {n}/{MAX_ROUNDS}: implementing ({cast.implementer.name})...")
+        with tracing.phase(f"round {n}: implement", "agent", input=prompt,
+                           **tracing.metadata(agent=cast.implementer.name, round=n)):
             try:
-                reply = agents.implement(wt, prompt, t.dir / "logs" / f"implement-{n}.txt", resume=t.implementer_session)
+                reply = agents.implement(cast.implementer, wt, prompt, t.dir / "logs" / f"implement-{n}.txt",
+                                         resume=t.implementer_session)
             finally:
                 gitutil.commit_all(wt, f"agent-task {t.id} round {n}")  # keep partial work even when the agent fails
             tracing.annotate(output=reply.text[-4000:])
@@ -276,7 +277,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         if spec.acceptance:
             events.append(t.id, "verified", round=n, ok=True, label="acceptance", summary=f"{len(spec.acceptance)} passed")
 
-        review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief)
+        review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief, models, cast)
         rnd["review"] = review
         rnd["outcome"] = review["verdict"]
         tracing.annotate_round(n, review)
@@ -305,9 +306,9 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
 
 
 def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, v, scratch: Path,
-                  brief: str | None) -> dict:
+                  brief: str | None, models: dict, cast: fit.Team) -> dict:
     when_ = reviewers.review_when()
-    extra = reviewers.configured()
+    extra = reviewers.chosen(models, cast.reviewer, cast.implementer)
     ch = gitutil.changes(wt, t.base_sha)
     extra_globs = policy.parse_extra_globs(_base_policy_text(repo, t.base_sha))
     risks = policy.risk_reasons(ch, gitutil.diff(wt, t.base_sha), spec.allowed_paths, extra_globs)
@@ -323,23 +324,25 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
     if reviewed and decide.open_blocking(reviewed[-1]):
         follow_up = agents.follow_up_section(n, decide.open_blocking(reviewed[-1]),
                                              reviewed[-1].get("head") or t.base_sha)
+    names = [m.name for m in extra]
     _say(f"round {n}: {'follow-up' if follow_up else 'adversarial'} review "
-         f"(independent claude{''.join(', ' + e for e in extra if run_extra)})...")
-    with tracing.phase(f"round {n}: review (claude)", "evaluator", **tracing.metadata(reviewer="claude", round=n)):
-        review = agents.review_code(wt, spec.visible, t.base_sha, v.label, t.dir / "logs" / f"review-{n}.txt", scratch,
-                                    brief, follow_up)
-        tracing.annotate(output=review)
+         f"(independent {cast.reviewer.name}{''.join(', ' + e for e in names if run_extra)})...")
+    review_prompt = agents.code_review_prompt(spec.visible, t.base_sha, v.label, scratch, brief, follow_up)
+    with tracing.phase(f"round {n}: review ({cast.reviewer.name})", "evaluator",
+                       **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
+        primary = agents.review_code(cast.reviewer, wt, review_prompt, t.dir / "logs" / f"review-{n}.txt", scratch)
+        tracing.annotate(output=primary)
+    results = {}
     if run_extra:
-        review_prompt = agents.code_review_prompt(spec.visible, t.base_sha, v.label, scratch, brief, follow_up)
-        with tracing.phase(f"round {n}: review ({', '.join(extra)})", "evaluator",
-                           **tracing.metadata(reviewers=extra, round=n)):
+        with tracing.phase(f"round {n}: review ({', '.join(names)})", "evaluator",
+                           **tracing.metadata(reviewers=names, round=n)):
             results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch)
             tracing.annotate(output=results, level="WARNING" if any(isinstance(r, str) for r in results.values()) else None)
-        review = reviewers.merge(review, results)
-        for name, why in review.get("unavailable", {}).items():
-            _say(f"round {n}: reviewer {name} unavailable: {why}")
     elif extra:
         _say(f"round {n}: extra reviewers skipped (low risk)")
+    review = reviewers.merge(cast.reviewer.name, primary, results)
+    for name, why in review.get("unavailable", {}).items():
+        _say(f"round {n}: reviewer {name} unavailable: {why}")
     if not gitutil.is_clean(wt):
         gitutil.discard_changes(wt)
         rnd["note"] = "reviewer modified the worktree; its changes were discarded"
@@ -454,7 +457,7 @@ def _sync_local(t: Task) -> None:
 
 
 def _pr_body(t: Task) -> str:
-    lines = [f"Automated by `agent-task` ({t.id}). Implemented by {t.implementer}; independent adversarial review by claude.", ""]
+    lines = [f"Automated by `agent-task` ({t.id}). Implemented by {t.implementer}; independent adversarial review by {t.team.get('reviewer', '?')}.", ""]
     for r in t.rounds:
         lines.append(f"- round {r['round']}: {r.get('outcome')} (verify: {r.get('verify_summary', '-')})")
         for f in (r.get("review") or {}).get("findings", []):

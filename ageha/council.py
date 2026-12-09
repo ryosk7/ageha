@@ -1,13 +1,15 @@
 """ageha council: independent answers from agents of different vendors, aggregated by evidence (LangGraph).
 
-  ageha council "QUESTION" [--context FILE ...] [--members claude,codex,agy] [--local-only]
+  ageha council "QUESTION" [--context FILE ...] [--members NAME,NAME] [--private]
   ageha council --resume ID          continue an interrupted council (finished members are not asked again)
 
-Flow: dispatch -> one `member` node per agent, in parallel (Send) -> `judge` (claude, anonymized, shuffled).
+Members: by default the best model of every family that can answer (agentkit/fit.py); --private keeps only
+models whose data stays on this machine. Flow: dispatch -> one `member` node per model, in parallel (Send) ->
+`judge` (the best judge by traits; answers anonymized and shuffled).
 Checkpoints: ~/.local/state/ageha/council.db (SqliteSaver), thread = council id, so a crash or Ctrl-C mid-way
 resumes where it stopped. Why: independent answers plus evidence-weighted aggregation beat multi-round debate,
-whose gains are mostly voting and which drifts toward conformity (docs/ARCHITECTURE.md). Cloud members receive
-the question and context: give them non-secret material only.
+whose gains are mostly voting and which drifts toward conformity (docs/ARCHITECTURE.md). Members with egress
+send the question and context to their vendor: give them non-secret material only, or use --private.
 Runs with the venv from `ageha setup` (LangGraph); the `ageha` launcher re-executes with it.
 """
 
@@ -23,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Annotated, TypedDict
 
-from agentkit import registry, store
+from agentkit import fit, registry, store
 
 from . import members as M
 
@@ -42,7 +44,7 @@ class CouncilState(TypedDict, total=False):
 
 def _member(state: dict) -> dict:
     name = state["name"]
-    result = M.ask(name, M.member_prompt(state["question"], state.get("context", "")), M.ANSWER_SCHEMA,
+    result = M.ask(registry.get(name), M.member_prompt(state["question"], state.get("context", "")), M.ANSWER_SCHEMA,
                    STATE / "councils" / state["id"])
     if isinstance(result, dict) and not M._valid_answer(result):
         result = f"{name} answered outside the schema"
@@ -55,7 +57,7 @@ def _judge(state: CouncilState) -> dict:
         return {"verdict": "no member could answer: " + "; ".join(f"{n}: {a}" for n, a in state["answers"].items())}
     order = sorted(good)
     random.Random(state["id"]).shuffle(order)  # deterministic per council, so a resumed judge sees the same order
-    verdict = M.ask("claude", M.judge_prompt(state["question"], good, order), M.VERDICT_SCHEMA,
+    verdict = M.ask(fit.judge("judge", registry.load()), M.judge_prompt(state["question"], good, order), M.VERDICT_SCHEMA,
                     STATE / "councils" / state["id"] / "judge")
     return {"verdict": verdict, "order": order}
 
@@ -124,7 +126,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("question", nargs="?")
     ap.add_argument("--context", type=Path, action="append", default=[])
     ap.add_argument("--members", help="comma separated (default: every agent with the council role)")
-    ap.add_argument("--local-only", action="store_true", help="only local agents (sends nothing to a cloud vendor)")
+    ap.add_argument("--private", action="store_true", help="only models whose data stays on this machine")
     ap.add_argument("--resume")
     a = ap.parse_args(argv)
     if not a.question and not a.resume:
@@ -132,9 +134,9 @@ def main(argv: list[str]) -> int:
     if a.members:
         names = [n.strip() for n in a.members.split(",") if n.strip()]
     else:
-        names = [x.name for x in registry.for_role("council", allow_cloud=not a.local_only)]
+        names = [m.name for m in fit.council(registry.load(), private=a.private)]
     if not names and not a.resume:
-        print("合議に参加できるエージェントがいません（--local-only では、ローカルに council の役割を持つものが必要です）。",
+        print("合議に参加できるモデルがいません（--private では、データが手元から出ないモデルだけが対象です）。",
               file=sys.stderr)
         return 2
     context = "\n\n".join(f"--- {p}\n{p.read_text()}" for p in a.context)

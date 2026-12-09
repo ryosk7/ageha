@@ -1,0 +1,14 @@
+{
+  "_comment": "Model profiles for tests: commands come from AGENTKIT_* env vars pointing at fakes (tests/fake_agent.py, tests/fake_vendor.py).",
+  "models": {
+    "impl":   {"runtime": "claude-code", "command_env": "AGENTKIT_IMPLEMENTER", "family": "f-impl",
+               "reasoning": 1, "calibration": 2, "structured": 2, "tool_use": 2, "cost": 0, "concurrency": 2,
+               "max_output_tokens": 16384, "thinking_runaway": true, "good_diff_lines": 300},
+    "claude": {"runtime": "claude-code", "command_env": "AGENTKIT_CLAUDE", "family": "f-claude",
+               "reasoning": 3, "calibration": 3, "structured": 3, "tool_use": 3, "cost": 2, "concurrency": 4},
+    "codex":  {"runtime": "codex-cli", "command_env": "AGENTKIT_CODEX", "family": "f-codex",
+               "reasoning": 3, "calibration": 2, "structured": 3, "tool_use": 3, "cost": 2, "concurrency": 4},
+    "agy":    {"runtime": "agy-cli", "command_env": "AGENTKIT_AGY", "family": "f-agy",
+               "reasoning": 3, "calibration": 2, "structured": 2, "tool_use": 2, "cost": 2, "concurrency": 4}
+  }
+}

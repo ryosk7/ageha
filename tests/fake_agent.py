@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in for claude / ageha-local in agentkit tests.
+"""Stand-in for a claude-code model (implementer or judge) in agentkit tests.
 
 Role comes from FAKE_ROLE (implement|claude). Script dir FAKE_DIR holds, per call number n (1-based, per kind):
   implement-<n>.sh            shell run in the cwd (the worktree) to simulate implementation

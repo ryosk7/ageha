@@ -48,7 +48,8 @@ class Task:
     status: Status = Status.RUNNING
     branch: str = ""
     worktree: str = ""
-    implementer: str | None = None          # registry name of the agent that implemented (agents.json)
+    implementer: str | None = None          # the model that implemented (models.json)
+    team: dict = field(default_factory=dict)  # role -> model chosen for this task (agentkit/fit.py)
     implementer_session: str | None = None
     rounds: list[dict] = field(default_factory=list)
     contract: dict | None = None

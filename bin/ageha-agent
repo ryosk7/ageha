@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Interactive Claude Code session on any claude-code model of models.json.
+
+  ageha-agent MODEL [claude args...]
+  ALIAS [claude args...]          an alias from the model's profile (`ageha setup` links it to this script)
+
+Sets up exactly what the pipeline uses for that model (agentkit/runtimes.claude_code_env): its config dir, and
+for a model behind an `endpoint` the Anthropic adapter, the served model id and the thinking cap its traits call
+for (agentkit/fit.py).
+"""
+
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from agentkit import fit, registry, runtimes  # noqa: E402
+
+
+def main() -> int:
+    invoked = Path(sys.argv[0]).name
+    args = sys.argv[1:]
+    name = registry.aliases().get(invoked)
+    if name is None:
+        if not args or args[0].startswith("-"):
+            print(__doc__, file=sys.stderr)
+            return 2
+        name, args = args[0], args[1:]
+    model = registry.get(name)
+    if model.runtime != "claude-code":
+        print(f"ageha-agent: {name} runs on {model.runtime}; start that CLI directly", file=sys.stderr)
+        return 2
+    env = runtimes.claude_code_env(model, fit.settings(model, "implement").thinking_budget)
+    cmd = model.command()
+    os.execvpe(cmd, [cmd, *args], env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

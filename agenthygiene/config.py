@@ -11,25 +11,19 @@ from pathlib import Path
 DEFAULT = Path(__file__).resolve().parent.parent / "hygiene.json"
 
 
-def _local() -> dict[str, str]:
-    """Machine-local agent settings (local.env), so paths like $AGEHA_LOCAL_CONFIG_DIR/CLAUDE.md resolve."""
+def expand(p: str) -> Path:
+    return Path(os.path.expanduser(p))
+
+
+def model_config_dirs() -> list[Path]:
+    """Dedicated Claude Code config dirs of the models in models.json (their CLAUDE.md and memory count too)."""
     try:
         import sys
         sys.path.insert(0, str(DEFAULT.parent))
         from agentkit import registry
-        return registry.local_env()
+        return sorted({m.dedicated_config_dir() for m in registry.load().values() if m.dedicated_config_dir()})
     except Exception:
-        return {}
-
-
-def _expand_str(p: str, local: dict[str, str]) -> str:
-    for k, v in local.items():
-        p = p.replace(f"${k}", v).replace(f"${{{k}}}", v)
-    return os.path.expanduser(p)
-
-
-def expand(p: str) -> Path:
-    return Path(_expand_str(p, _local()))
+        return []
 
 
 @dataclass(frozen=True)
@@ -51,16 +45,20 @@ class Config:
 def load(path: Path | None = None) -> Config:
     path = path or Path(os.environ.get("AGENT_HYGIENE_CONFIG", DEFAULT))
     d = json.loads(path.read_text())
-    local = _local()
+    extra_dirs = model_config_dirs()
     dirs: list[Path] = []
-    for g in d["memory_globs"]:
-        if "$" in _expand_str(g, local):
-            continue  # a machine-local setting this machine does not have
-        dirs += [Path(p) for p in sorted(glob.glob(_expand_str(g, local))) if Path(p).is_dir()]
-    aliases = local.get("AGEHA_LOCAL_ALIASES", "").split()
+    for g in [*d["memory_globs"], *(str(c / "projects/*/memory") for c in extra_dirs)]:
+        dirs += [Path(p) for p in sorted(glob.glob(os.path.expanduser(g))) if Path(p).is_dir()]
+    entrypoints = {expand(k): int(v) for k, v in d["entrypoints"].items()}
+    for c in extra_dirs:
+        entrypoints.setdefault(c / "CLAUDE.md", int(d.get("model_entrypoint_budget", 2400)))
+    try:
+        from agentkit import registry
+        aliases = set(registry.aliases())
+    except Exception:
+        aliases = set()
     return Config(
-        entrypoints={Path(_expand_str(k, local)): int(v) for k, v in d["entrypoints"].items()
-                     if "$" not in _expand_str(k, local)},
+        entrypoints=entrypoints,
         memory_dirs=tuple(dirs),
         memory_index_budget=int(d["memory_index_budget"]),
         memory_max_age_days=int(d["memory_max_age_days"]),
