@@ -236,7 +236,7 @@ def claude_code_pane(model: Model, req: Request) -> Reply:
     started = time.time()
     try:
         record = panes.run(cmd, claude_code_env(model, req.thinking_budget, child_env()), req.cwd, done, req.pane,
-                           req.timeout_s)
+                           req.timeout_s, panes.session_started(model.config_dir(), req.cwd, started))
     except TimeoutError as e:
         raise AgentError(f"{model.name}: {e}", "timeout") from e
     except RuntimeError as e:

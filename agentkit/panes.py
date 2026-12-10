@@ -20,6 +20,7 @@ import json
 import os
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -32,6 +33,7 @@ EXEC = ROOT / "agentkit" / "pane_exec.py"
 ARGV_LIMIT = 100_000  # one argv word may not exceed 128 KiB on Linux; a longer prompt runs headless
 POLL_S = 0.5
 START_GRACE_S = 30
+SESSION_GRACE_S = 90  # the transcript appears with the first message, before the model answers
 GONE_CHECKS = 3
 
 OpenPane = Callable[[list[str], Path], "str | None"]  # (argv, cwd) -> the new pane's block id, None when it failed
@@ -89,9 +91,35 @@ def unusable(config_dir: Path | None, cwd: Path, prompt: str) -> str | None:
         return "not a Claude Code model"
     if len(prompt.encode()) > ARGV_LIMIT:
         return "the prompt is too long for a command-line argument"
-    if not trusted(config_dir, cwd.resolve()):
-        return f"{config_dir} does not trust {cwd} (run `ageha setup`)"
+    for place in (cwd.resolve(), repository(cwd)):
+        if place is not None and not trusted(config_dir, place):
+            return f"{config_dir} does not trust {place} (run `ageha setup`, or trust it once in Claude Code)"
     return None
+
+
+def repository(cwd: Path) -> Path | None:
+    """The repository a worktree belongs to, as Claude Code names it when it asks for trust: the folder holding
+    the common git directory (a worktree in a trusted place still asks when its repository is elsewhere)."""
+    try:
+        p = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(p.stdout.strip()).resolve().parent if p.returncode == 0 and p.stdout.strip() else None
+
+
+def project_dir(config_dir: Path, cwd: str) -> Path:
+    """Claude Code keeps a project's transcripts under projects/<cwd with / and . replaced by ->."""
+    return config_dir / "projects" / cwd.replace("/", "-").replace(".", "-")
+
+
+def session_started(config_dir: Path, cwd: Path, since: float) -> Callable[[], bool]:
+    """Whether a session in `cwd` has written its transcript since `since` (it does on its first message; one
+    that has not is held by a dialog or failed)."""
+    def started() -> bool:
+        d = project_dir(config_dir, str(cwd))
+        return d.is_dir() and any(f.stat().st_mtime >= since for f in d.glob("*.jsonl"))
+    return started
 
 
 def stop_hook(done: Path) -> dict:
@@ -130,7 +158,8 @@ def usage(transcript: Path, since: float = 0.0) -> dict:
     return {"usage": total, "num_turns": len(seen)}
 
 
-def run(cmd: list[str], env: dict, cwd: Path, done: Path, host: Host, timeout_s: int) -> dict:
+def run(cmd: list[str], env: dict, cwd: Path, done: Path, host: Host, timeout_s: int,
+        started: Callable[[], bool] = lambda: True) -> dict:
     """Start `cmd` (an interactive Claude Code whose settings include stop_hook(done)) in a new pane and wait
     for its stop record. Returns the record (session_id, transcript_path, last_assistant_message).
 
@@ -158,6 +187,9 @@ def run(cmd: list[str], env: dict, cwd: Path, done: Path, host: Host, timeout_s:
             pid = _pid(pidfile)
             if pid is None and time.monotonic() - start > START_GRACE_S:
                 raise RuntimeError(f"Claude Code did not start in the implementer's pane within {START_GRACE_S}s")
+            if not started() and time.monotonic() - start > SESSION_GRACE_S:
+                raise RuntimeError(f"the implementer's session did not start within {SESSION_GRACE_S}s (Claude Code "
+                                   "may be showing a dialog in the pane)")
             if pid is not None and not _running(pid) and _record(done) is None:
                 raise RuntimeError("Claude Code exited in the implementer's pane before the agent finished")
             time.sleep(POLL_S)

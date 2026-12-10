@@ -60,6 +60,21 @@ class TrustTest(unittest.TestCase):
             self.assertEqual(panes.state_file(Path.home() / ".claude"), Path.home() / ".claude.json")
         self.assertEqual(panes.state_file(self.cfg), self.cfg / ".claude.json")
 
+    def test_a_worktree_of_an_untrusted_repository_is_not_usable(self):
+        repo, wt = Path(self.tmp.name) / "elsewhere" / "repo", Path(self.tmp.name) / "trusted" / "wt"
+        repo.mkdir(parents=True)
+        for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+                                      "-m", "x"], ["worktree", "add", "-q", str(wt)]):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+        (self.cfg / ".claude.json").write_text(json.dumps({"projects": {str(wt.parent.resolve()): {
+            "hasTrustDialogAccepted": True}}}))
+        self.assertEqual(panes.repository(wt), repo.resolve())
+        self.assertIn(str(repo.resolve()), panes.unusable(self.cfg, wt, "do it"))
+        data = json.loads((self.cfg / ".claude.json").read_text())
+        data["projects"][str(repo.resolve())] = {"hasTrustDialogAccepted": True}
+        (self.cfg / ".claude.json").write_text(json.dumps(data))
+        self.assertIsNone(panes.unusable(self.cfg, wt, "do it"))
+
     def test_why_a_pane_cannot_be_used(self):
         (self.cfg / ".claude.json").write_text(json.dumps({"projects": {"/w": {"hasTrustDialogAccepted": True}}}))
         self.assertIsNone(panes.unusable(self.cfg, Path("/w/t"), "do it"))
@@ -160,6 +175,14 @@ class RunTest(unittest.TestCase):
             panes.run(self.cmd("exit"), dict(os.environ), self.dir, self.done, fake.host(), 20)
         self.wait(fake)
 
+    def test_a_session_that_never_starts_is_an_error_not_a_long_wait(self):
+        fake = FakeHost()
+        with mock.patch.object(panes, "SESSION_GRACE_S", 0.2):
+            with self.assertRaisesRegex(RuntimeError, "dialog"):
+                panes.run(self.cmd("wait"), dict(os.environ), self.dir, self.done, fake.host(), 20,
+                          started=lambda: False)
+        self.wait(fake)
+
     def test_a_closed_pane_is_an_error(self):
         fake = FakeHost(closed_after=0.0)
         with self.assertRaisesRegex(RuntimeError, "closed"):
@@ -201,7 +224,7 @@ class RuntimeTest(unittest.TestCase):
         return runtimes.Request(prompt, cwd, self.base / "logs" / "implement-1.txt", access="edit", system="sys",
                                 pane=host)
 
-    def fake_run(self, cmd, env, cwd, done, host, timeout_s):
+    def fake_run(self, cmd, env, cwd, done, host, timeout_s, started=None):
         self.seen.update(cmd=cmd, done=done)
         return {"session_id": "s9", "transcript_path": str(self.base / "none"), "last_assistant_message": "report"}
 

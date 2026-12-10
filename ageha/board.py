@@ -11,6 +11,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agentkit import panes
 from agentkit.events import Event
 from agentkit.store import Task
 from agentkit.text import say
@@ -212,5 +213,4 @@ def _ts(value: str | None) -> float:
 
 
 def project_dir(config_dir: Path, worktree: str) -> Path:
-    """Claude Code keeps a project's transcripts under projects/<cwd with / and . replaced by ->."""
-    return config_dir / "projects" / worktree.replace("/", "-").replace(".", "-")
+    return panes.project_dir(config_dir, worktree)
