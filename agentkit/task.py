@@ -269,7 +269,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
                            **tracing.metadata(agent=cast.implementer.name, round=n)):
             try:
                 reply = agents.implement(cast.implementer, wt, prompt, t.dir / "logs" / f"implement-{n}.txt",
-                                         resume=t.implementer_session)
+                                         resume=t.implementer_session, pane=rexui.agent_host(t))
             finally:
                 gitutil.commit_all(wt, f"agent-task {t.id} round {n}")  # keep partial work even when the agent fails
             tracing.annotate(output=reply.text[-4000:])

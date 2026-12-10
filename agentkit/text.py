@@ -141,6 +141,8 @@ def _ask_model(lang: str, batch: list[str]) -> dict:
     prompt = (f"Translate these interface strings of a developer tool (a coding-agent harness) from English into the "
               f"language with code {lang!r}. Keep every {{placeholder}} exactly as written, keep commands, paths, "
               "identifiers, `backticks` and product names unchanged, keep it short and natural for a terminal UI. "
+              "Use the established terms of terminal software: a pane is a split region of a terminal window "
+              "(transliterate the English word pane; do not confuse it with bread), a tab is a whole window. "
               "Return one entry per string with the exact source.\n\n" + json.dumps(batch, ensure_ascii=False, indent=0))
     with tempfile.TemporaryDirectory() as tmp:
         reply = runtimes.call(model, runtimes.Request(prompt=prompt, cwd=Path(tmp), log=Path(tmp) / "log",

@@ -8,9 +8,10 @@ when whoever started it (an agent's session) ends. In the tab the pipeline lays 
   ┌───────────────────────────────┬────────────────────┐
   │ ageha watch ID                │ ageha watch ID     │
   │ steps, rounds, findings       │   --feed           │
-  │                               │ live agent actions │
-  │                               ├────────────────────┤
-  │                               │ shell in the       │
+  ├───────────────────────────────┤ live agent actions │
+  │ implementer (one per round):  │                    │
+  │ an interactive Claude Code    ├────────────────────┤
+  │ session (agentkit/panes.py)   │ shell in the       │
   │                               │ task's worktree    │
   ├───────────────────────────────┴────────────────────┤
   │ the pipeline itself (its log; Ctrl-C stops the task) │
@@ -31,7 +32,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from . import store
+from . import panes, store
 from .store import Status, Task
 from .text import say
 
@@ -42,6 +43,7 @@ REPORT = "AGEHA_REPORT"      # where that process writes its result for the wait
 CALLER = "AGEHA_CALLER_PID"  # the waiting caller; when it is gone, the pipeline closes its own finished tab
 PASSED_ENV = ("AGENTKIT_", "AGEHA_", "AGENTTRACE_", "AGENT_TO_AGENT")  # settings the pipeline must see too
 _laid_out: list[str] = []    # panes this process added around itself (a resumed task in the same tab replaces them)
+_anchor: list[str] = []      # the task's progress pane; the implementer's pane opens below it
 DASHBOARD = "ageha"
 GLYPH = {Status.RUNNING: "●", Status.MERGED: "✓", Status.NEEDS_HUMAN: "⏸", Status.DISCARDED: "·"}
 TITLE_COLUMNS = 28
@@ -156,6 +158,7 @@ def open_task(t: Task) -> None:
                         "--json", "--", AGEHA, "watch", t.id)
         if progress and progress.get("block_ids"):
             _laid_out.append(progress["block_ids"][0])
+            _anchor[:] = [progress["block_ids"][0]]
             _laid_out.extend(_beside(progress["block_ids"][0], t))
         if t.rex_window:
             _rex("window", "rename", t.rex_window, label(t))
@@ -166,7 +169,42 @@ def open_task(t: Task) -> None:
         return
     t.rex_window = w.get("window_id")
     t.save()
+    _anchor[:] = [w["block_ids"][0]]
     _beside(w["block_ids"][0], t)
+
+
+def agent_host(t: Task) -> panes.Host | None:
+    """Where the implementer may work interactively: a pane below the task's progress, one per round (the
+    previous round's pane closes). None without Rex or before the task's tab is laid out."""
+    if not available() or not _anchor:
+        return None
+    anchor = _anchor[0]
+
+    def open_pane(argv: list[str], cwd: Path) -> str | None:
+        if t.agent_block:
+            _rex("block", "close", t.agent_block)
+        made = _rex("run", "-b", anchor, "--split=below", "--ratio", "70", "--focus=false", "--keep-open",
+                    "--shell=none", "--label", "implementer", "-c", str(cwd), "--json", "--", *argv)
+        t.agent_block = (made or {}).get("block_ids", [None])[0]
+        t.save()
+        return t.agent_block
+
+    return panes.Host(open=open_pane, alive=block_alive)
+
+
+def block_alive(block: str) -> bool:
+    return bool(block) and _rex("block", "inspect", block, "--json") is not None
+
+
+def focus(target: str) -> bool:
+    """Switch the Rex client to a tab (window id) or pane (block id)."""
+    return _rex("focus", target) is not None
+
+
+def send(block: str, text: str) -> bool:
+    """Type one line into a pane and press Enter (an instruction to the agent working there)."""
+    line = " ".join(text.splitlines())
+    return _rex("send", "-b", block, "--", line) is not None and _rex("send-key", "-b", block, "enter") is not None
 
 
 def finish(t: Task) -> None:

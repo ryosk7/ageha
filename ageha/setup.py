@@ -25,7 +25,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentkit import fit, registry, text
+from agentkit import fit, panes, registry, store, text
 
 REPO = Path(__file__).resolve().parent.parent
 LIVE = Path.home() / ".config/agents"
@@ -140,6 +140,30 @@ def _workmux() -> Step:
     return Step("workmux", off and pinned in v, detail)
 
 
+def trust_roots() -> list[Path]:
+    """Where task worktrees are made: beside a bare repository under ~/dev (workmux), else the state directory."""
+    return [Path.home() / "dev", store.ROOT / "worktrees"]
+
+
+def _trust(apply: bool) -> list[Step]:
+    """The implementer works interactively in a Rex pane only where its Claude Code config trusts the worktree
+    (agentkit/panes.py); otherwise Claude Code would first ask whether to trust the folder, and nobody answers."""
+    steps, seen = [], set()
+    for m in registry.load().values():
+        cfg = m.config_dir()
+        if cfg is None or cfg in seen:
+            continue
+        seen.add(cfg)
+        roots = [r for r in trust_roots() if not panes.trusted(cfg, r)]
+        if roots and apply:
+            panes.trust(cfg, roots)
+            steps.append(Step(f"trust {cfg}", True, "now trusts " + ", ".join(map(str, roots))))
+        else:
+            steps.append(Step(f"trust {cfg}", not roots, "untrusted: " + ", ".join(map(str, roots)) if roots
+                              else "trusts the worktree roots"))
+    return steps
+
+
 def _connections() -> list[Step]:
     """A model behind an endpoint needs the adapter's port and the id the server serves (overlay values)."""
     steps = []
@@ -212,6 +236,7 @@ def run(apply: bool) -> list[Step]:
     steps = [_link(n, t, apply) for n, t in links().items()]
     steps += _connections()
     steps += _edit_hooks(apply)
+    steps += _trust(apply)
     try:
         steps.append(_venv(apply))
     except (subprocess.CalledProcessError, OSError, ValueError) as e:

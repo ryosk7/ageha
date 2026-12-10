@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import fit
+from . import fit, panes
 from .registry import Model
 from .runtimes import AgentError, Reply, Request, call  # noqa: F401  (AgentError and Reply are part of this API)
 
@@ -123,14 +123,15 @@ def brief_section(brief: str | None) -> str:
     return f"PROJECT BRIEF (what this project values; from {BRIEF_FILE}):\n{text}\n\n"
 
 
-def implement(model: Model, worktree: Path, prompt: str, log_path: Path, resume: str | None = None) -> Reply:
+def implement(model: Model, worktree: Path, prompt: str, log_path: Path, resume: str | None = None,
+              pane: panes.Host | None = None) -> Reply:
     s = fit.settings(model, "implement")
     system = IMPLEMENTER_PROMPT
     if s.diff_limit:
         system += (f"\n- Keep the diff within about {s.diff_limit} changed lines. If the spec needs more, implement the "
                    "smallest coherent part and say in your report that the task should be split.")
     return call(model, Request(prompt, worktree, log_path, access="edit", system=system, resume=resume,
-                               thinking_budget=s.thinking_budget, timeout_s=s.timeout_s))
+                               thinking_budget=s.thinking_budget, timeout_s=s.timeout_s, pane=pane))
 
 
 def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dict, log_path: Path,

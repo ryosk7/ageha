@@ -22,7 +22,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import tracing
+from . import panes, tracing
 from .registry import Model
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,6 +51,7 @@ class Request:
     web: bool = False
     thinking_budget: int = 0
     timeout_s: int = 3600
+    pane: panes.Host | None = None  # the implementer may run interactively in a pane there (agentkit/panes.py)
 
 
 @dataclass(frozen=True)
@@ -176,25 +177,37 @@ def claude_code_env(model: Model, thinking_budget: int = 0, base: dict | None = 
     return env
 
 
-def claude_code(model: Model, req: Request) -> Reply:
-    cmd = [model.command(), "-p", "--output-format", "json", "--strict-mcp-config"]
-    if req.schema is not None:
-        cmd += ["--json-schema", json.dumps(req.schema)]
+def _claude_code_args(model: Model, req: Request, permission_mode: str, extra_settings: dict | None = None) -> list[str]:
+    """Flags shared by a headless call and an interactive session in a pane."""
+    cmd = ["--strict-mcp-config"]
     if req.system:
         cmd += ["--append-system-prompt", req.system]
     if req.access == "edit":
-        cmd += ["--tools", EDIT_TOOLS, "--permission-mode", "acceptEdits", "--allowedTools", ",".join(EDIT_ALLOWED)]
+        cmd += ["--tools", EDIT_TOOLS, "--permission-mode", permission_mode, "--allowedTools", ",".join(EDIT_ALLOWED)]
     else:
         tools = ACCESS_TOOLS[req.access] + (",WebSearch" if req.web else "")
         cmd += ["--tools", tools, "--allowedTools", tools]
     for d in req.add_dirs:
         cmd += ["--add-dir", str(d)]
     if req.access in ("edit", "probe"):
-        cmd += ["--settings", json.dumps(sandbox_settings(req))]
+        cmd += ["--settings", json.dumps({**sandbox_settings(req), **(extra_settings or {})})]
     if model.model_id and not model.endpoint:
         cmd += ["--model", model.model_id]
     if req.resume:
         cmd += ["--resume", req.resume]
+    return cmd
+
+
+def claude_code(model: Model, req: Request) -> Reply:
+    if req.access == "edit" and req.pane is not None:
+        why = panes.unusable(model.config_dir(), req.cwd, req.prompt)
+        if why is None:
+            return claude_code_pane(model, req)
+        print(f"[agent-task] the implementer runs headless: {why}", flush=True)
+    cmd = [model.command(), "-p", "--output-format", "json"]
+    if req.schema is not None:
+        cmd += ["--json-schema", json.dumps(req.schema)]
+    cmd += _claude_code_args(model, req, "acceptEdits")
     p = _exec(cmd, req, claude_code_env(model, req.thinking_budget, child_env()))
     lines = [line for line in p.stdout.strip().splitlines() if line.startswith("{")]
     if not lines:
@@ -210,6 +223,29 @@ def claude_code(model: Model, req: Request) -> Reply:
     usage = {k: d.get(k) for k in ("usage", "total_cost_usd", "duration_ms", "duration_api_ms", "num_turns")}
     tracing.annotate(**tracing.usage_attrs(usage), **tracing.metadata(agent_session=d.get("session_id")))
     return Reply(d.get("session_id"), d.get("result") or "", d.get("structured_output"), str(req.log), usage)
+
+
+def claude_code_pane(model: Model, req: Request) -> Reply:
+    """The implementer as an interactive session in a pane (agentkit/panes.py): same tools, permissions and
+    sandbox as headless, but anything outside the allow list is refused without asking (dontAsk)."""
+    assert req.pane is not None
+    done = req.log.with_suffix(".stop.json")
+    req.log.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [model.command(), *_claude_code_args(model, req, "dontAsk", panes.stop_hook(done)), "--", req.prompt]
+    req.log.write_text(f"$ {' '.join(cmd[:-1])} PROMPT\n--- prompt\n{req.prompt}\n--- interactive, in a Rex pane\n")
+    started = time.time()
+    try:
+        record = panes.run(cmd, claude_code_env(model, req.thinking_budget, child_env()), req.cwd, done, req.pane,
+                           req.timeout_s)
+    except TimeoutError as e:
+        raise AgentError(f"{model.name}: {e}", "timeout") from e
+    except RuntimeError as e:
+        raise AgentError(f"{model.name}: {e}") from e
+    with req.log.open("a") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    usage = panes.usage(Path(record.get("transcript_path") or "/nonexistent"), since=started)
+    tracing.annotate(**tracing.usage_attrs(usage), **tracing.metadata(agent_session=record.get("session_id")))
+    return Reply(record.get("session_id"), record.get("last_assistant_message") or "", None, str(req.log), usage)
 
 
 # ---------------------------------------------------------------- codex-cli

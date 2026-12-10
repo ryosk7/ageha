@@ -170,7 +170,8 @@ def open_findings(t: Task) -> list[dict]:
 class Action:
     ts: float
     who: str
-    text: str
+    text: str       # one line
+    body: str = ""  # the whole thought or message, for the detail view (empty for tool calls)
 
 
 def transcript_actions(path: Path, who: str, worktree: str, limit: int = 400) -> list[Action]:
@@ -193,10 +194,10 @@ def transcript_actions(path: Path, who: str, worktree: str, limit: int = 400) ->
                 arg = i.get("file_path") or i.get("command") or i.get("pattern") or i.get("description") or ""
                 arg = str(arg).replace(worktree + "/", "").replace(worktree, ".").replace("\n", " ")
                 out.append(Action(ts, who, f"{c.get('name')} {arg}".strip()))
-            elif c.get("type") == "thinking":
-                out.append(Action(ts, who, say("thinking…")))
+            elif c.get("type") == "thinking":  # Claude's own models leave the text out; others keep it
+                out.append(Action(ts, who, say("thinking…"), str(c.get("thinking") or "").strip()))
             elif c.get("type") == "text" and c.get("text", "").strip():
-                out.append(Action(ts, who, "💬 " + c["text"].strip().splitlines()[0]))
+                out.append(Action(ts, who, "💬 " + c["text"].strip().splitlines()[0], c["text"].strip()))
     return out
 
 

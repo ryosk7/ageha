@@ -1,29 +1,40 @@
 """Live views of the pipeline, drawn with rich: the dashboard (`ageha watch`), one task (`ageha watch ID`) and the
 agents' live actions in a task (`ageha watch ID --feed`). Rex shows them in a tab per task (agentkit/rexui.py).
 
+In a terminal, `ageha watch` is interactive: the agents at work (tasks and Claude Code subagents), a detail view of
+the selected one's actions and thoughts, jumps to its Rex tab or pane, and instructions typed to an interactive
+implementer (what each key does: ageha/fleet.py).
+
 Everything shown comes from ageha/board.py; this module only lays it out. Without a terminal (or with --once)
 it prints one frame and exits.
 """
 
 from __future__ import annotations
 
+import codecs
+import os
 import re
+import select
+import sys
+import termios
 import time
+import tty
 from pathlib import Path
 
 from rich import box
 from rich.console import Console, Group
+from rich.layout import Layout
 from rich.live import Live
 from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-from agentkit import events, registry, store
+from agentkit import events, registry, rexui, store
 from agentkit.store import Task
 from agentkit.text import say
 
-from . import board
+from . import board, fleet
 from .board import ACTIVE, DONE, FAILED, PENDING, WARN
 
 ICON = {DONE: ("✓", "green"), ACTIVE: ("●", "cyan"), FAILED: ("✗", "red"), WARN: ("!", "yellow"),
@@ -164,6 +175,8 @@ def dashboard(tasks: list[Task], now: float | None = None) -> Group:
     return Group(*parts)
 
 
+REFRESH_S = 1.0   # how often the interactive dashboard reloads tasks and transcripts
+TICK_S = 0.25     # how often it redraws (and so how fast keys take effect at most)
 SIDE_WIDTH = 70  # narrower than this, the dashboard is the slim side view (a pane beside the orchestrator)
 
 
@@ -197,17 +210,23 @@ def side(tasks: list[Task], now: float | None = None) -> Group:
     if waiting:
         parts += [Text(), _line(say("Waiting"), "bold yellow")]
         parts += [_line(f"⏸ {t.title}", "yellow") for t in waiting]
-    recent = sorted((t for t in tasks if t.status.value not in ("running", "needs_human")), key=lambda t: t.updated)[-10:]
-    if recent:
-        parts += [Text(), _line(say("Recent"), "bold")]
-        for t in reversed(recent):
-            icon, color = {"merged": ("✓", "green"), "discarded": ("·", "grey50")}.get(t.status.value, ("✗", "red"))
-            line = Text(no_wrap=True, overflow="ellipsis")
-            line.append(f"{icon} ", style=color)
-            line.append(f"{clock(t.updated)} ", style="grey50")
-            line.append(t.title, style="grey50" if t.status.value == "discarded" else "")
-            parts.append(line)
+    parts += _recent(tasks, 10)
     return Group(*parts)
+
+
+def _recent(tasks: list[Task], n: int) -> list[Text]:
+    recent = sorted((t for t in tasks if t.status.value not in ("running", "needs_human")), key=lambda t: t.updated)[-n:]
+    if not recent:
+        return []
+    out = [Text(), _line(say("Recent"), "bold")]
+    for t in reversed(recent):
+        icon, color = {"merged": ("✓", "green"), "discarded": ("·", "grey50")}.get(t.status.value, ("✗", "red"))
+        line = Text(no_wrap=True, overflow="ellipsis")
+        line.append(f"{icon} ", style=color)
+        line.append(f"{clock(t.updated)} ", style="grey50")
+        line.append(t.title, style="grey50" if t.status.value == "discarded" else "")
+        out.append(line)
+    return out
 
 
 # ---------------------------------------------------------------- one task
@@ -267,6 +286,114 @@ def feed_view(t: Task, now: float | None = None, rows: int = 40) -> Group:
     return Group(head, *lines)
 
 
+# ---------------------------------------------------------------- the interactive dashboard
+
+def _entry_rows(e: fleet.Entry, selected: bool, now: float) -> list[Text]:
+    mark = "▶ " if selected else "  "
+    style = "reverse bold" if selected else ""
+    if e.kind == "task" and e.task is not None:
+        head = _line(f"{mark}● {e.title}", style or "bold cyan")
+        steps, _ = _steps(e.task)
+        cur = steps[-1] if steps else None
+        doing = f"{cur.name} {dur(now - cur.start)}" if cur and cur.state == ACTIVE else ""
+    else:
+        head = _line(f"{mark}◆ {e.title}", style or "bold magenta")
+        doing = e.who
+    acts = fleet.detail(e, rows=1)
+    if acts:
+        doing += f"  {acts[-1].who}: {acts[-1].text}"
+    return [head, _line(doing, "grey70", 4)]
+
+
+def detail_lines(e: fleet.Entry, width: int, height: int, console: Console) -> list[Text]:
+    """The agent's latest actions, thoughts and words, wrapped to `width`; the newest `height` lines."""
+    lines: list[Text] = []
+    for a in fleet.detail(e):
+        head = Text(no_wrap=True, overflow="ellipsis")
+        head.append(f"{clock(a.ts) if a.ts else '     '} ", style="grey50")
+        head.append(f"{a.who[:8]} ", style="cyan")
+        thinking = a.text == say("thinking…")
+        head.append(a.text, style="grey62" if thinking else "")
+        lines.append(head)
+        if a.body and (thinking or len(a.body.splitlines()) > 1 or len(a.body) > width):
+            body = Text(a.body[-2000:], style="italic grey62" if thinking else "grey85")
+            lines += list(body.wrap(console, max(10, width - 2)))
+    if not lines:
+        lines = [Text(say("No activity yet."), style="grey50")]
+    return lines[-max(1, height):]
+
+
+def screen(items: list[fleet.Entry], tasks: list[Task], state: fleet.State, console: Console,
+           now: float | None = None) -> Layout:
+    now = now or time.time()
+    cur = fleet.current(state, items)
+    top: list = []
+    head = Text(no_wrap=True)
+    head.append(" ageha ", style="bold black on cyan")
+    head.append(f" {time.strftime('%H:%M:%S', time.localtime(now))}  ")
+    head.append(say("{n} at work", n=len(items)), style="cyan")
+    top += [head, Text()]
+    for e in items:
+        top += _entry_rows(e, cur is not None and e.key == cur.key, now)
+    if not items:
+        top.append(_line(say("No agents at work"), "grey50"))
+    waiting = [t for t in tasks if t.status.value == "needs_human"]
+    if waiting:
+        top += [Text(), _line(say("Waiting"), "bold yellow")] + [_line(f"⏸ {t.title}", "yellow") for t in waiting]
+    top += _recent(tasks, 6)
+    if state.typing:
+        foot = Text(no_wrap=True, overflow="ellipsis")
+        foot.append("› ", style="bold cyan")
+        foot.append(state.buffer)
+        foot.append("▏", style="cyan")
+        foot_help = _line(say("Enter: send to the implementer   Esc: cancel"), "grey50")
+    else:
+        foot = _line(state.note, "yellow") if state.note else Text()
+        foot_help = _line(say("↑↓ select  Enter details  t tab  p pane  i instruct  q quit"), "grey50")
+    layout = Layout()
+    parts = [Layout(Group(*top), name="list")]
+    if state.open and cur is not None:
+        h = max(6, console.height * 55 // 100)
+        body = Group(*detail_lines(cur, console.width - 2, h - 2, console))
+        parts.append(Layout(Panel(body, title=Text(cur.title, style="bold"), title_align="left",
+                                  border_style="magenta" if cur.kind == "subagent" else "cyan", box=box.ROUNDED),
+                            name="detail", size=h))
+    parts.append(Layout(Group(foot, foot_help), name="footer", size=2))
+    layout.split_column(*parts)
+    return layout
+
+
+def interactive() -> int:
+    """`ageha watch` in a terminal: the agents at work, refreshed live, driven by keys (ageha/fleet.py)."""
+    console = Console()
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
+    state, items, tasks, loaded = fleet.State(), [], [], 0.0
+    try:
+        tty.setcbreak(fd)
+        with Live(console=console, screen=True, auto_refresh=False) as live:
+            while True:
+                if time.time() - loaded >= REFRESH_S:
+                    items, tasks, loaded = fleet.entries(), _tasks(), time.time()
+                live.update(screen(items, tasks, state, console), refresh=True)
+                ready, _, _ = select.select([fd], [], [], TICK_S)
+                if not ready:
+                    continue
+                for key in fleet.decode(decoder.decode(os.read(fd, 4096))):
+                    for fx in fleet.press(state, key, items, rexui.block_alive):
+                        if fx.action == "quit":
+                            return 0
+                        if fx.action == "focus" and not rexui.focus(fx.target):
+                            state.note = say("Rex could not switch there.")
+                        if fx.action == "send" and not rexui.send(fx.target, fx.text):
+                            state.note = say("Rex could not send it.")
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
 # ---------------------------------------------------------------- loop
 
 def _tasks() -> list[Task]:
@@ -282,6 +409,8 @@ def frame(task_id: str | None, feed: bool, width: int = 120) -> Group:
 
 def watch(task_id: str | None = None, feed: bool = False, once: bool = False) -> int:
     console = Console()
+    if not task_id and not once and console.is_terminal and sys.stdin.isatty():
+        return interactive()
     if once or not console.is_terminal:
         console.print(frame(task_id, feed, console.width))
         return 0
