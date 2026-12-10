@@ -196,7 +196,7 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
         return _stop(t, "interrupted", Status.ERROR, f"interrupted by {e}; work saved, worktree kept")
     except agents.AgentError as e:
         return _stop(t, e.kind, Status.ERROR, f"AgentError: {e}")
-    except (gitutil.GitError, GateFailure, OSError) as e:
+    except (gitutil.GitError, GateFailure, OSError, config.ConfigError) as e:
         return _stop(t, "gate_failure" if isinstance(e, GateFailure) else "error", Status.ERROR,
                      f"{type(e).__name__}: {e}")
     finally:
@@ -210,6 +210,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     t.save()
     wt = Path(t.worktree)
     rexui.open_task(t)
+    budget = config.get("task_token_budget")  # read before any model runs: a broken settings file costs nothing
     brief = _brief(repo, t.base_sha)
     models = registry.load()
     cast = fit.team(models)
@@ -280,7 +281,6 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
                       head=gitutil.rev(wt, "HEAD"))
         t.tokens_used += fresh_tokens(reply.usage)
         t.save()
-        budget = config.get("task_token_budget")
         if budget and t.tokens_used > budget:
             return _stop(t, "budget", Status.ESCALATED,
                          f"the implementer used {t.tokens_used} tokens, over the task budget of {budget} "

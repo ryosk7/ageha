@@ -592,11 +592,12 @@ class RiskGatedReviewersTest(RepoFixture):
         self.assertIn("extra_review_when", r["message"])
 
     def test_malformed_config_file_is_an_error(self):
-        # review_when() parses the config file even when AGENTKIT_REVIEWERS is set
+        # the settings are read before any model runs, even when AGENTKIT_REVIEWERS is set
         (Path(self.tmp.name) / "agentkit.json").write_text("{ not json")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (1, "error"), r)
-        self.assertIn("extra_review_when", r["message"])
+        self.assertIn(f"cannot read task_token_budget from {Path(self.tmp.name) / 'agentkit.json'}", r["message"])
+        self.assertEqual(self.calls("implement"), 0)
 
 
 class ReviewWhenPrecedenceTest(RepoFixture):
