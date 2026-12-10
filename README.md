@@ -30,8 +30,9 @@ spec ─► spec review ─► implement ─► verify (make verify) ─► revi
 ## Watching and steering
 
 Inside the Rex terminal multiplexer each task gets its own tab: progress, the agents' actions, a shell in the worktree,
-and the implementer itself as an interactive session you can read and type to. `ageha watch` lists every agent at
-work (tasks, interactive Claude Code sessions, subagents):
+and the implementer itself as an interactive session you can read and type to. The task also reports its state to
+Rex, so the tab shows a spinner while it works, and Rex marks it and notifies you when it is done or needs you.
+`ageha watch` lists every agent at work (tasks, interactive Claude Code sessions, subagents):
 
 | Key | |
 |---|---|

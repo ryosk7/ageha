@@ -41,6 +41,7 @@ def _say(msg: str) -> None:
 def _step(t: Task, kind: str, msg: str, **detail) -> None:
     """A pipeline step starts (contract, implement, verify, review, merge, ci): recorded for the live views."""
     events.append(t.id, "step", kind=kind, **detail)
+    rexui.status(t, "working", msg)
     _say(msg)
 
 

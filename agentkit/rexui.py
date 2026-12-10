@@ -21,18 +21,26 @@ The tab's name carries the state (● running, ✓ merged, ⏸ waiting for a per
 task's tab closes; the others stay for reading. Tabs are units of work to switch to; what is looked at together is
 panes. So the dashboard of every task is not a tab but a slim pane right of the pane that started the work (the
 orchestrator's), always in view while talking to it. Everything here is best effort: Rex being absent or failing never affects a task. AGEHA_REX=0 turns it off.
+
+The pipeline also reports the task's state to Rex itself (Rex's program status, OSC 7501, `status`), so Rex shows
+it without anyone looking: a spinner on the tab while the task works, and a mark in the session picker and a
+notification (as the person's Rex settings say) once it is done or stopped. Rex keeps `done` and `error` after the
+pipeline exits but drops `working` and `blocked` (checked 2026-12-10 in a tab opened with --keep-open, as
+run_in_tab opens it), so a task waiting for approval is reported `done` with the next step, not `blocked`.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
-from . import panes, store
+from . import decide, panes, store
 from .store import Status, Task
 from .text import say
 
@@ -47,10 +55,40 @@ _anchor: list[str] = []      # the task's progress pane; the implementer's pane 
 DASHBOARD = "ageha"
 GLYPH = {Status.RUNNING: "●", Status.MERGED: "✓", Status.NEEDS_HUMAN: "⏸", Status.DISCARDED: "·"}
 TITLE_COLUMNS = 28
+STATUS_APP = "ageha"
+STATUS_ID = "task"           # one record per pipeline pane: a task resumed in the same pane replaces it
+STATUS_TITLE_BYTES, STATUS_MSG_BYTES = 192, 2048  # Rex's limits on the decoded title and msg
+OUTCOME = {Status.MERGED: "done", Status.NEEDS_HUMAN: "done", Status.ESCALATED: "error",
+           Status.CONTRACT_REJECTED: "error", Status.ERROR: "error", Status.DISCARDED: "clear"}
 
 
 def available() -> bool:
     return bool(os.environ.get("REX_BLOCK")) and os.environ.get("AGEHA_REX", "1") != "0" and bool(shutil.which("rex"))
+
+
+def _b64(text: str, limit: int) -> str:
+    """Rex's free-text encoding: base64 of UTF-8 without control characters, cut to `limit` bytes on a
+    character boundary."""
+    clean = "".join(ch if ch.isprintable() else " " for ch in text)
+    return base64.b64encode(clean.encode()[:limit].decode(errors="ignore").encode()).decode()
+
+
+def status(t: Task, state: str, msg: str = "") -> None:
+    """Report the task's state to Rex (OSC 7501) on the pipeline's own terminal. Only the process that runs the
+    task reports (`ageha discard` or `approve` in another terminal must not mark that one), and only to a terminal
+    inside Rex, never to a pipe (tests, a waiting caller)."""
+    if not available() or t.pid != os.getpid() or not sys.stdout.isatty():
+        return
+    pairs = [f"state={state}", f"app={STATUS_APP}", f"id={STATUS_ID}"]
+    if state != "clear":
+        pairs.append(f"title={_b64(t.title, STATUS_TITLE_BYTES)}")
+        if msg:
+            pairs.append(f"msg={_b64(msg, STATUS_MSG_BYTES)}")
+    try:
+        sys.stdout.write(f"\x1b]7501;{':'.join(pairs)}\x1b\\")
+        sys.stdout.flush()
+    except OSError:
+        pass
 
 
 def _rex(*args: str) -> dict | None:
@@ -146,6 +184,7 @@ def _beside(progress: str, t: Task) -> list[str]:
 def open_task(t: Task) -> None:
     if not available():
         return
+    status(t, "working", say("preparing"))
     if os.environ.get(IN_TAB):  # the pipeline runs in this tab: lay the views out around it
         me = os.environ["REX_BLOCK"]
         info = _rex("block", "inspect", me, "--json") or {}
@@ -220,6 +259,12 @@ def send(block: str, text: str) -> bool:
 def finish(t: Task) -> None:
     """Show the outcome in the tab's name; close it when nothing is left to look at (merged or discarded). A tab
     the pipeline itself runs in is closed by the waiting caller, after the pipeline has exited."""
+    if t.status in OUTCOME:
+        try:
+            msg = decide.assess(t.status.value, t.stop_reason, t.rounds, True).next_step
+        except KeyError:  # a stop reason without a written next step: the task's own message says enough
+            msg = t.message or ""
+        status(t, OUTCOME[t.status], msg)
     if not t.rex_window or not available():
         return
     if t.status in (Status.MERGED, Status.DISCARDED) and not os.environ.get(IN_TAB):
