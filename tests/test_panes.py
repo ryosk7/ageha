@@ -401,6 +401,19 @@ class ScreenTest(unittest.TestCase):
             console.print(tui.screen([entry("t1")], [], fleet.State(typing=True, buffer="テストも"), console, now=10.0))
         self.assertIn("› テストも", console.export_text())
 
+    def test_the_empty_list_says_what_would_appear_here(self):
+        hint = "Running ageha tasks, Claude Code sessions in Rex panes and subagents appear here."
+        console = Console(width=120, height=20, record=True, file=io.StringIO())
+        with mock.patch.object(fleet, "detail", return_value=[]), mock.patch.object(tui, "_steps", return_value=([], [])):
+            console.print(tui.screen([], [], fleet.State(), console, now=10.0))
+        out = console.export_text()
+        self.assertIn("No agents at work", out)
+        self.assertIn(hint, out)
+        console = Console(width=120, height=20, record=True, file=io.StringIO())
+        with mock.patch.object(fleet, "detail", return_value=[]), mock.patch.object(tui, "_steps", return_value=([], [])):
+            console.print(tui.screen([entry("t1")], [], fleet.State(), console, now=10.0))
+        self.assertNotIn(hint, console.export_text())
+
 
 if __name__ == "__main__":
     unittest.main()

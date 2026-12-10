@@ -340,6 +340,7 @@ def screen(items: list[fleet.Entry], tasks: list[Task], state: fleet.State, cons
         top += _entry_rows(e, cur is not None and e.key == cur.key, now)
     if not items:
         top.append(_line(say("No agents at work"), "grey50"))
+        top.append(_line("Running ageha tasks, Claude Code sessions in Rex panes and subagents appear here.", "grey50"))
     waiting = [t for t in tasks if t.status.value == "needs_human"]
     if waiting:
         top += [Text(), _line(say("Waiting"), "bold yellow")] + [_line(f"⏸ {t.title}", "yellow") for t in waiting]
