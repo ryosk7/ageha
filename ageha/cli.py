@@ -101,6 +101,14 @@ def cmd_approve(task_id: str | None, ask=input) -> int:
             print(say("Not approved (left as is)."))
             continue
         code = task.approve(t.id)
+        t = store.load(t.id)
+        if t.status.value == "needs_human" and t.stop_reason == "rebase_conflict":
+            # the base moved with a conflicting change: the approval came back at once, nothing merged,
+            # and the work is handed back to the implementer. This is not a failure of the approval.
+            print(say("Approved, but {base} moved and conflicts with this change. "
+                      "Hand it back to the implementer with `ageha resume {task_id}` (or ask your orchestrator).",
+                      base=t.base, task_id=t.id))
+            continue
         print(say("Merged.") if code == 0 else
               say("Approved, but the merge failed (exit code {code}). See why with `ageha status {task_id}`.",
                   code=code, task_id=t.id))

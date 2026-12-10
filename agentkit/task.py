@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, config, decide, notify, events, fit, gitutil, pins, policy, registry, reviewers, rexui, settings, store, tracing, verify, worktrees
+from . import agents, config, decide, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, settings, store, tracing, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -468,6 +468,12 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
         events.append(t.id, "merged", commit=head, human=approved_by_human)
     except RebaseConflict as e:
         t.stop_reason = "rebase_conflict"
+        if approved_by_human:  # a person's approval returns at once: the conflict is handed back, not chased in-process
+            t.status, t.message = Status.NEEDS_HUMAN, \
+                f"approved, but {t.base} moved and conflicts with this change: hand it back to the implementer with `ageha resume {t.id}`"
+            t.save()
+            events.append(t.id, "needs_human", reasons=[str(e)], gate_failure=True)
+            return _report(t, notify=False)  # the person is at the terminal: no notification, nothing waits on it
         if _resumed_after_conflict(t):  # the base keeps moving under the resumed work: stop instead of chasing it
             t.status, t.message = Status.NEEDS_HUMAN, str(e)
             t.save()
@@ -625,15 +631,19 @@ def reconcile_stale() -> list[str]:
     return fixed
 
 
-def _report(t: Task) -> int:
+def _report(t: Task, notify: bool = True) -> int:
     rexui.finish(t)
-    if t.status in (Status.NEEDS_HUMAN, Status.ESCALATED, Status.ERROR, Status.CONTRACT_REJECTED):
+    if notify and t.status in (Status.NEEDS_HUMAN, Status.ESCALATED, Status.ERROR, Status.CONTRACT_REJECTED):
         a = decide.assess(t.status.value, t.stop_reason, t.rounds, store.pid_alive(t.pid))
-        notify.send(f"ageha: {t.title}", a.next_step, Path(t.repo))
-    tracing.close_root(output={"status": t.status.value, "message": t.message, "rounds": len(t.rounds),
-                               "human_reasons": t.human_reasons},
-                       level={"error": "ERROR", "escalated": "WARNING", "needs_human": "WARNING"}.get(t.status.value),
-                       **tracing.metadata(status=t.status.value, rounds=len(t.rounds), merge_commit=t.merge_commit))
+        notify_mod.send(f"ageha: {t.title}", a.next_step, Path(t.repo))
+    if notify:
+        tracing.close_root(output={"status": t.status.value, "message": t.message, "rounds": len(t.rounds),
+                                   "human_reasons": t.human_reasons},
+                           level={"error": "ERROR", "escalated": "WARNING", "needs_human": "WARNING"}.get(t.status.value),
+                           **tracing.metadata(status=t.status.value, rounds=len(t.rounds), merge_commit=t.merge_commit))
+    elif tracing.current is not None:
+        # the person is at the terminal: return at once, so drop the trace rather than wait on the Langfuse export
+        tracing.current = None
     text = json.dumps({"task": t.id, "status": t.status.value, "message": t.message, "rounds": len(t.rounds),
                        "human_reasons": t.human_reasons, "merge_commit": t.merge_commit, "pr": t.pr_url,
                        "worktree": t.worktree if Path(t.worktree).exists() else None,

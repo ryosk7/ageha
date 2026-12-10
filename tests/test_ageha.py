@@ -25,8 +25,11 @@ class AgehaFixture(RepoFixture):
         from agentkit import store
         self.store, self._root = store, store.ROOT
         store.ROOT = self.state
-        self._env = mock.patch.dict(os.environ, {k: v for k, v in self.env.items()
-                                                  if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))})
+        env = {k: v for k, v in self.env.items()
+               if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))}
+        env.update({k: "" for k in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")})
+        # in-process runs must not reach the real Langfuse: scrub any ambient LANGFUSE_*
+        self._env = mock.patch.dict(os.environ, env)
         self._env.start()
 
     def tearDown(self):
@@ -87,6 +90,29 @@ class ApproveTest(AgehaFixture):
         self.assertIn("[y/N/q]", prompts[0])
         self.assertEqual(self.store.load(tid).status.value, "merged")
         self.assertEqual(self.git("rev-list", "--count", "main"), "2")
+
+    def test_conflicting_approval_says_how_to_hand_the_work_back_and_moves_on(self):
+        # the base moved with a conflicting change after both tasks were waiting: the first approval comes
+        # back at once with a pointer to `ageha resume` (not counted as a failure), and the loop goes on to
+        # the next candidate, which merges
+        tid = self.waiting_task()
+        n = self.calls("implement") + 1
+        self.script(f"implement-{n}.sh", "echo 'x = 1' > other2.py\n")  # other2.py: not allowed, and main's move does not touch it
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (3, "needs_human"), r)
+        tid2 = r["task"]
+        (self.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n# main\n")
+        self.git("commit", "-qam", "main moved")
+        prompts = []
+        rc, out = self.ageha("approve", ask=lambda p: prompts.append(p) or "y")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Approved, but main moved and conflicts with this change", out)
+        self.assertIn(f"`ageha resume {tid}`", out)
+        self.assertNotIn("merge failed", out)
+        t = self.store.load(tid)
+        self.assertEqual((t.status.value, t.stop_reason), ("needs_human", "rebase_conflict"))
+        self.assertEqual(self.store.load(tid2).status.value, "merged")
+        self.assertEqual(len(prompts), 2)  # went on to the next candidate
 
     def test_default_answer_keeps_the_task_waiting(self):
         tid = self.waiting_task()

@@ -1,12 +1,15 @@
 """Integration tests for the agent-task loop with fake agents and real git repositories."""
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -328,6 +331,68 @@ class TaskLoopTest(RepoFixture):
         self.assertIn("conflict markers", prompt)
         self.assertIn("calc.py", prompt)
         self.assertIn("main and mine", self.git("show", "main:calc.py"))
+
+    def test_human_approval_that_conflicts_returns_at_once_and_hands_the_work_back(self):
+        # a person approves while the base has moved with a conflicting change: the approval does not chase the
+        # conflict in-process (no resume is started); the task waits again as needs_human / rebase_conflict,
+        # and the message says how to hand the work back
+        self.script("implement-1.sh", "printf 'def add(a, b):\\n    return a + b  # mine\\n' > calc.py\n"
+                    "echo 'x = 1' > other.py\n")  # other.py: not allowed, so the task waits for a human
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (3, "needs_human"), r)
+        tid = r["task"]
+        (self.repo / "calc.py").write_text("def add(a, b):\n    return b + a  # main\n")
+        self.git("commit", "-qam", "main moved")
+        # the first run already notified (legitimately); the approval must not, so the overlay comes after it
+        sent = Path(self.tmp.name) / "sent.txt"
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"notify_command": ["sh", "-c", f"touch {sent}"]}))
+        from agentkit import events, store, task
+        env = {k: v for k, v in self.env.items()
+               if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))}
+        env.update({"LANGFUSE_HOST": "https://langfuse.test", "LANGFUSE_PUBLIC_KEY": "pk-test",
+                    "LANGFUSE_SECRET_KEY": "sk-test"})  # synthetic keys: tracing is on, but the export must stay mocked
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen") as urlopen, \
+                redirect_stdout(out):
+            store.ROOT, old_root = self.state, store.ROOT
+            try:
+                code = task.approve(tid)
+                t = store.load(tid)
+                gate = [e for e in events.for_task(tid)
+                        if e.type == "needs_human" and e.payload.get("gate_failure")]
+            finally:
+                store.ROOT = old_root
+        self.assertEqual(code, 3)
+        self.assertEqual((t.status.value, t.stop_reason), ("needs_human", "rebase_conflict"))
+        self.assertIn(f"ageha resume {tid}", t.message)
+        self.assertIn(f"ageha resume {tid}", out.getvalue())  # the hand-back instruction reaches the terminal
+        self.assertTrue(gate)  # the conflicting approval is logged as a needs_human gate failure
+        self.assertFalse(urlopen.called)  # no trace export: the approval returned at once, nothing waited on Langfuse
+        self.assertEqual(len(list((self.state / "tasks").iterdir())), 1)  # no resumed task was started
+        self.assertEqual(self.calls("implement"), 1)
+        self.assertEqual(self.git("rev-list", "--count", "main"), "2")  # nothing was merged
+        self.assertFalse(sent.exists())  # the person is at the terminal: no notification was sent, nothing waited on one
+
+    def test_a_resumed_tasks_second_conflict_stops_instead_of_chasing(self):
+        # the base keeps moving under the resumed work: the second conflict stops the task for a human
+        # (needs_human / rebase_conflict) instead of starting another in-process resume
+        self.script("implement-1.sh", "printf 'def add(a, b):\\n    return a + b  # mine\\n' > calc.py\n"
+                    f"printf 'def add(a, b):\\n    return b + a  # main\\n' > {self.repo}/calc.py\n"
+                    f"git -C {self.repo} commit -qam 'main moved'\n")
+        self.script("implement-2.sh", "printf 'def add(a, b):\\n    return b + a  # main and mine\\n' > calc.py\n"
+                    f"printf 'def add(a, b):\\n    return b + a  # main again\\n' > {self.repo}/calc.py\n"
+                    f"git -C {self.repo} commit -qam 'main moved again'\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["stop_reason"]), (3, "needs_human", "rebase_conflict"), r)
+        self.assertIn("rebase onto", r["message"])
+        state = self.task_state(r)
+        self.assertIsNotNone(state["resumed_from"])  # the stopped task is the resumed one
+        first = json.loads((self.state / "tasks" / state["resumed_from"] / "task.json").read_text())
+        self.assertEqual(first["stop_reason"], "rebase_conflict")
+        self.assertEqual(len(list((self.state / "tasks").iterdir())), 2)  # no third task was started
+        self.assertEqual(self.calls("implement"), 2)
+        self.assertEqual(self.git("rev-list", "--count", "main"), "3")  # nothing was merged
 
     def test_policy_routes_test_weakening_to_human(self):
         (self.repo / "test_calc.py").write_text("assert True\nassert 1 == 1\n")
