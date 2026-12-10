@@ -106,6 +106,32 @@ EDIT_ALLOWED = (
 )
 ACCESS_TOOLS = {"read": "Read,Grep,Glob", "probe": "Bash,Read,Grep,Glob"}
 
+# Where a sandboxed command may still read under $HOME: language toolchains, never credentials or config.
+TOOLCHAIN_READ = ("~/.local/bin", "~/.cache/uv", "~/.cargo", "~/.rustup", "~/go", "~/.nvm", "~/.npm", "~/.bun")
+# Files the Read/Edit tools (which run outside the OS sandbox) must never open, even in an added directory.
+SECRET_PATHS = ("~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.config/**", "~/.netrc", "~/.git-credentials", "**/.env",
+                "**/.env.*", "**/*.env")
+
+
+def sandbox_settings(req: Request) -> dict:
+    """Claude Code settings that confine an agent that runs commands (the implementer; a reviewer that probes).
+
+    Its commands run in an OS sandbox (bubblewrap): no network, writes only in the working directory and the
+    added directories, no reads under $HOME except those and the toolchains. failIfUnavailable: no sandbox,
+    no run (the default would run unconfined). The Read/Edit tools are outside the sandbox: they may read only
+    the working directories (by default they read anywhere, checked 2026-12-10), with deny rules for credentials
+    and config besides. Why: the implementer runs arbitrary commands (python3, make) chosen by a
+    model that reads untrusted text (specs, code, issue content); one injected instruction could otherwise read
+    keys and send them anywhere (2026-12-10 survey: Claude Code, Codex, Copilot all confine their agents)."""
+    allow = [str(req.cwd), *map(str, req.add_dirs), *TOOLCHAIN_READ]
+    return {
+        "sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
+                    "network": {"allowedDomains": []},
+                    "filesystem": {"denyRead": ["~/"], "allowRead": allow}},
+        "permissions": {"blockReadsOutsideWorkingDirectories": True,
+                        "deny": [f"{tool}({p})" for p in SECRET_PATHS for tool in ("Read", "Edit")]},
+    }
+
 
 def _port_open(port: int) -> bool:
     with socket.socket() as s:
@@ -163,6 +189,8 @@ def claude_code(model: Model, req: Request) -> Reply:
         cmd += ["--tools", tools, "--allowedTools", tools]
     for d in req.add_dirs:
         cmd += ["--add-dir", str(d)]
+    if req.access in ("edit", "probe"):
+        cmd += ["--settings", json.dumps(sandbox_settings(req))]
     if model.model_id and not model.endpoint:
         cmd += ["--model", model.model_id]
     if req.resume:

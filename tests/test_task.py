@@ -130,6 +130,26 @@ class TaskLoopTest(RepoFixture):
             self.assertIn("--strict-mcp-config", json.loads((self.fake / f"argv-{kind}-1.json").read_text()))
         self.assertNotIn("Bash(rm", allowed)
 
+    def test_the_implementer_runs_confined_and_never_unconfined(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.run_task()
+        argv = json.loads((self.fake / "argv-implement-1.json").read_text())
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        box = settings["sandbox"]
+        self.assertEqual((box["enabled"], box["failIfUnavailable"], box["allowUnsandboxedCommands"]), (True, True, False))
+        self.assertEqual(box["network"]["allowedDomains"], [])
+        self.assertEqual(box["filesystem"]["denyRead"], ["~/"])
+        self.assertIn("/worktrees/", box["filesystem"]["allowRead"][0])  # its own worktree
+        self.assertFalse(any(".ssh" in d or ".config" in d for d in box["filesystem"]["allowRead"]))
+        self.assertTrue(settings["permissions"]["blockReadsOutsideWorkingDirectories"])  # Read is outside the sandbox
+        deny = settings["permissions"]["deny"]
+        for rule in ("Read(~/.ssh/**)", "Read(~/.config/**)", "Edit(~/.config/**)", "Read(**/.env)"):
+            self.assertIn(rule, deny)
+        self.assertNotIn("Read(~/.local/state/**)", deny)  # worktrees and scratch dirs live there
+        for kind in ("contract", "review"):  # reviewers that probe run commands too: confined the same way
+            other = json.loads((self.fake / f"argv-{kind}-1.json").read_text())
+            self.assertTrue(json.loads(other[other.index("--settings") + 1])["sandbox"]["failIfUnavailable"])
+
     def test_contract_rejection_stops_before_implementation(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": ["no acceptance criteria"]}))
         rc, r = self.run_task()
