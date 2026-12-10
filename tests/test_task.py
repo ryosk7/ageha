@@ -150,6 +150,35 @@ class TaskLoopTest(RepoFixture):
             other = json.loads((self.fake / f"argv-{kind}-1.json").read_text())
             self.assertTrue(json.loads(other[other.index("--settings") + 1])["sandbox"]["failIfUnavailable"])
 
+    def _with_test_runner(self):
+        (self.repo / "Makefile").write_text("verify:\n\t@test ! -e BROKEN\n\t@[ ! -e test_calc.py ] || python3 test_calc.py\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "test runner")
+
+    def test_tests_that_pass_on_the_original_code_are_reported_to_the_reviewer(self):
+        self._with_test_runner()
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n"
+                                      "echo 'print(1)' > test_calc.py\n")
+        rc, r = self.run_task()
+        self.assertIs(self.task_state(r)["rounds"][0]["tests_catch_change"], False)
+        self.assertIn("also PASS on the original code", (self.fake / "prompt-review-1.txt").read_text())
+        self.assertIn("adds or edits (test_calc.py) also PASS", (self.fake / "prompt-review-1.txt").read_text())
+
+    def test_tests_that_fail_on_the_original_code_count_as_evidence(self):
+        self._with_test_runner()
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a / b\\n' >> calc.py\n"
+                                      "echo 'import calc; assert calc.div(4, 2) == 2' > test_calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"))
+        self.assertIs(self.task_state(r)["rounds"][0]["tests_catch_change"], True)
+        self.assertNotIn("also PASS on the original code", (self.fake / "prompt-review-1.txt").read_text())
+        self.assertEqual(self.git("worktree", "list").count("ageha-strength"), 0)  # the side worktree is gone
+
+    def test_a_change_without_tests_is_not_measured(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertNotIn("tests_catch_change", self.task_state(r)["rounds"][0])
+
     def test_contract_rejection_stops_before_implementation(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": ["no acceptance criteria"]}))
         rc, r = self.run_task()

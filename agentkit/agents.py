@@ -150,6 +150,14 @@ def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path
     return normalize_contract(judge_call(model, "contract", worktree, prompt, CONTRACT_SCHEMA, log_path, scratch))
 
 
+def weak_tests_section(tests: tuple[str, ...]) -> str:
+    return (f"\n\nMeasured, not opinion: the tests this change adds or edits ({', '.join(tests)}) also PASS on the "
+            "original code (they were "
+            "run there with the same verification). So they do not demonstrate the change. If the spec asks for new or "
+            "changed behaviour, that is a blocking finding (basis: acceptance-criterion): ask for a test that fails "
+            "without the change. If the spec is behaviour-preserving (a refactor), it is expected; ignore it.")
+
+
 def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Path, brief: str | None = None,
                        follow_up: str = "") -> str:
     return REVIEW_PROMPT.format(brief=brief_section(brief), spec=spec_text, base=base, verify=verify_label,

@@ -315,6 +315,12 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
             continue
         if spec.acceptance:
             events.append(t.id, "verified", round=n, ok=True, label="acceptance", summary=f"{len(spec.acceptance)} passed")
+        strength = verify.test_strength(wt, t.base_sha)
+        if strength is not None:
+            rnd["tests_catch_change"] = strength.catches
+            rnd["changed_tests"] = list(strength.tests)
+            events.append(t.id, "verified", round=n, ok=strength.catches, label="tests on the original code",
+                          summary=strength.detail)
 
         review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief, models, cast)
         rnd["review"] = review
@@ -367,6 +373,8 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
     _step(t, "review", f"round {n}: {'follow-up' if follow_up else 'adversarial'} review "
           f"(independent {cast.reviewer.name}{''.join(', ' + e for e in names if run_extra)})...", round=n,
           who=[cast.reviewer.name] + (names if run_extra else []))
+    if rnd.get("tests_catch_change") is False:
+        follow_up += agents.weak_tests_section(tuple(rnd.get("changed_tests", ())))
     review_prompt = agents.code_review_prompt(spec.visible, t.base_sha, v.label, scratch, brief, follow_up)
     with tracing.phase(f"round {n}: review ({cast.reviewer.name})", "evaluator",
                        **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
