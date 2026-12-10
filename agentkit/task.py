@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, config, decide, events, fit, gitutil, pins, policy, registry, reviewers, rexui, store, tracing, verify, worktrees
+from . import agents, config, decide, notify, events, fit, gitutil, pins, policy, registry, reviewers, rexui, store, tracing, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -621,6 +621,9 @@ def reconcile_stale() -> list[str]:
 
 def _report(t: Task) -> int:
     rexui.finish(t)
+    if t.status in (Status.NEEDS_HUMAN, Status.ESCALATED, Status.ERROR, Status.CONTRACT_REJECTED):
+        a = decide.assess(t.status.value, t.stop_reason, t.rounds, store.pid_alive(t.pid))
+        notify.send(f"ageha: {t.title}", a.next_step)
     tracing.close_root(output={"status": t.status.value, "message": t.message, "rounds": len(t.rounds),
                                "human_reasons": t.human_reasons},
                        level={"error": "ERROR", "escalated": "WARNING", "needs_human": "WARNING"}.get(t.status.value),

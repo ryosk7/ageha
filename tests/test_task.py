@@ -200,6 +200,28 @@ class TaskLoopTest(RepoFixture):
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"], self.task_state(r)["tokens_used"]), (0, "merged", 500))
 
+    def test_a_task_that_needs_a_person_sends_the_configured_notification(self):
+        sent = Path(self.tmp.name) / "sent.txt"
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"notify_command": ["sh", "-c", f'printf "%s|%s" "$0" "$1" > {sent}', "{title}", "{body}"]}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        for i in (1, 2, 3):
+            self.script(f"review-{i}.json", json.dumps(fail_review(1)))
+        rc, r = self.run_task()
+        self.assertNotEqual(r["status"], "merged")
+        title, body = sent.read_text().split("|", 1)
+        self.assertEqual(title, "ageha: Add div")
+        self.assertTrue(body.strip())
+
+    def test_a_merged_task_sends_nothing(self):
+        sent = Path(self.tmp.name) / "sent.txt"
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"notify_command": ["sh", "-c", f"touch {sent}"]}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged")
+        self.assertFalse(sent.exists())
+
     def test_contract_rejection_stops_before_implementation(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": ["no acceptance criteria"]}))
         rc, r = self.run_task()
