@@ -44,7 +44,10 @@ class AgehaFixture(RepoFixture):
     def ageha(self, *args, ask=None, tty=True):
         from ageha import cli
         out = io.StringIO()
-        with redirect_stdout(out), mock.patch.object(cli, "human_terminal", return_value=tty):
+        # rich sizes its output to COLUMNS: pin a wide terminal so the views do not depend on where tests run
+        # (a narrow caller got the slim side view and cut step names; 2026-12-10, the Stop hook's verify)
+        with redirect_stdout(out), mock.patch.object(cli, "human_terminal", return_value=tty), \
+                mock.patch.dict(os.environ, {"COLUMNS": "120", "LINES": "50"}):
             if args[0] == "approve":
                 rc = cli.cmd_approve(args[1] if len(args) > 1 else None, ask=ask or (lambda _: "n"))
             else:

@@ -71,6 +71,10 @@ class TrustTest(unittest.TestCase):
         self.assertEqual(panes.repository(wt), repo.resolve())
         self.assertIn(str(repo.resolve()), panes.unusable(self.cfg, wt, "do it"))
         data = json.loads((self.cfg / ".claude.json").read_text())
+        data["projects"][str(repo.parent.parent.resolve())] = {"hasTrustDialogAccepted": True}  # a folder above it
+        (self.cfg / ".claude.json").write_text(json.dumps(data))
+        self.assertIn("repository", panes.unusable(self.cfg, wt, "do it"))  # Claude Code still asks for the repo
+        data = json.loads((self.cfg / ".claude.json").read_text())
         data["projects"][str(repo.resolve())] = {"hasTrustDialogAccepted": True}
         (self.cfg / ".claude.json").write_text(json.dumps(data))
         self.assertIsNone(panes.unusable(self.cfg, wt, "do it"))
@@ -109,7 +113,8 @@ FAKE_SESSION = """import json, os, sys, time
 mode, done = sys.argv[1], sys.argv[2]
 if mode == "finish":
     open(done + ".tmp", "w").write(json.dumps({"session_id": "s1", "transcript_path": "/none",
-                                               "last_assistant_message": "DONE " + os.environ.get("SEEN", "")}))
+                                               "last_assistant_message": "DONE " + os.environ.get("SEEN", ""),
+                                               "rex": os.environ.get("REX_BLOCK", "")}))
     os.replace(done + ".tmp", done)
 elif mode == "exit":
     sys.exit(0)
@@ -126,7 +131,7 @@ class FakeHost:
     def open(self, argv, cwd):
         spec = Path(argv[-1])
         self.spawned.append((json.loads(spec.read_text()), stat.S_IMODE(spec.stat().st_mode)))
-        self.procs.append(subprocess.Popen(argv, cwd=cwd))
+        self.procs.append(subprocess.Popen(argv, cwd=cwd, env={**os.environ, "REX_BLOCK": "block:pane"}))
         return "block:p1"
 
     def alive(self, block):
@@ -160,7 +165,9 @@ class RunTest(unittest.TestCase):
 
     def test_returns_the_stop_record_ends_the_session_and_removes_the_launch_file(self):
         fake = FakeHost()
-        record = panes.run(self.cmd("finish"), {**os.environ, "SEEN": "env"}, self.dir, self.done, fake.host(), 20)
+        record = panes.run(self.cmd("finish"), {**os.environ, "SEEN": "env", "REX_BLOCK": "block:pipeline"}, self.dir,
+                           self.done, fake.host(), 20)
+        self.assertEqual(record["rex"], "block:pane")  # the session knows its own pane, not the pipeline's
         self.assertEqual(record["session_id"], "s1")
         self.assertEqual(record["last_assistant_message"], "DONE env")  # the environment reached the session
         spec, mode = fake.spawned[0]

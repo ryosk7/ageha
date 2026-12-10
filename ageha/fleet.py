@@ -45,8 +45,9 @@ def task_entry(t: Task) -> Entry:
     cur = steps[-1] if steps else None
     since = cur.start if cur and cur.state == board.ACTIVE else t.created
     implementing = bool(cur and cur.state == board.ACTIVE and cur.kind == "implement")
-    return Entry(t.id, "task", t.title, (t.team or {}).get("implementer") or t.implementer or "", t.rex_window,
-                 t.agent_block, tuple(_task_transcripts(t, since)), t.worktree, since, implementing, t)
+    return Entry(t.id, "task", t.title, (t.team or {}).get("implementer") or t.implementer or "", window=t.rex_window,
+                 block=t.agent_block, transcripts=tuple(_task_transcripts(t, since)), worktree=t.worktree, since=since,
+                 implementing=implementing, task=t)
 
 
 def _events(task_id: str):
@@ -135,7 +136,9 @@ def entries() -> list[Entry]:
                if t.status.value == "running" and store.pid_alive(t.pid)]
     cfgs = _config_dirs()
     implementers = {t.agent_block for t in running if t.agent_block}
-    return ([task_entry(t) for t in running] + sessions(cfgs, implementers, rexui.block_windows())
+    worktrees = {t.worktree for t in running if t.worktree}
+    return ([task_entry(t) for t in running]
+            + [s for s in sessions(cfgs, implementers, rexui.block_windows()) if s.worktree not in worktrees]
             + subagents([cfg for _, cfg in cfgs]))
 
 

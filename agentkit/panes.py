@@ -55,13 +55,14 @@ def state_file(config_dir: Path) -> Path:
     return config_dir / ".claude.json"
 
 
-def trusted(config_dir: Path, path: Path) -> bool:
-    """Whether Claude Code with `config_dir` trusts `path`: it or a folder above it was accepted once."""
+def trusted(config_dir: Path, path: Path, inherit: bool = True) -> bool:
+    """Whether Claude Code with `config_dir` trusts `path`: it, or (inherit) a folder above it, was accepted once.
+    A repository is trusted only by its own entry: Claude Code asks for it even under a trusted folder."""
     try:
         projects = json.loads(state_file(config_dir).read_text()).get("projects") or {}
     except (OSError, ValueError):
         return False
-    for p in (path, *path.parents):
+    for p in (path, *path.parents) if inherit else (path,):
         if (projects.get(str(p)) or {}).get("hasTrustDialogAccepted"):
             return True
     return False
@@ -91,9 +92,12 @@ def unusable(config_dir: Path | None, cwd: Path, prompt: str) -> str | None:
         return "not a Claude Code model"
     if len(prompt.encode()) > ARGV_LIMIT:
         return "the prompt is too long for a command-line argument"
-    for place in (cwd.resolve(), repository(cwd)):
-        if place is not None and not trusted(config_dir, place):
-            return f"{config_dir} does not trust {place} (run `ageha setup`, or trust it once in Claude Code)"
+    if not trusted(config_dir, cwd.resolve()):
+        return f"{config_dir} does not trust {cwd} (run `ageha setup`)"
+    repo = repository(cwd)
+    if repo is not None and not trusted(config_dir, repo, inherit=False):
+        return (f"{config_dir} does not trust the repository {repo}: start that model's Claude Code in the "
+                "repository once and answer Yes")
     return None
 
 

@@ -13,4 +13,7 @@ os.unlink(spec)
 with open(d["pidfile"], "w") as f:
     f.write(str(os.getpid()))
 os.chdir(d["cwd"])
-os.execvpe(d["cmd"][0], d["cmd"], d["env"])
+# The environment is the pipeline's, except where it is about this pane: Rex's own variables name this pane.
+env = {**{k: v for k, v in d["env"].items() if not k.startswith("REX_")},
+       **{k: v for k, v in os.environ.items() if k.startswith("REX_")}}
+os.execvpe(d["cmd"][0], d["cmd"], env)
