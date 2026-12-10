@@ -1,7 +1,10 @@
 """Live views and where tasks live: the step timeline, transcripts, the Rex tab per task, workmux worktrees."""
 
+import base64
+import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -148,6 +151,86 @@ class RexTabTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"REX_BLOCK": ""}):
             rexui.open_task(task(worktree="/w"))
         self.assertFalse(self.log.exists())
+
+
+class Tty(io.StringIO):
+    def isatty(self):
+        return True
+
+
+STATUS = re.compile(r"\x1b\]7501;([^\x1b]*)\x1b\\")
+
+
+class RexStatusTest(unittest.TestCase):
+    """The pipeline reports the task's state to Rex (OSC 7501) on its own terminal."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        recorder(base, "rex", base / "rex.log", '{"window_id":"window:w1","block_ids":["block:b1"]}')
+        self.env = mock.patch.dict(os.environ, {"REX_BLOCK": "block:me", "AGEHA_REX": "1", "AGEHA_IN_TAB": "1",
+                                                "PATH": f"{base}:{os.environ['PATH']}"})
+        self.env.start()
+        self.out = Tty()
+        self.patches = [mock.patch.object(sys, "stdout", self.out),
+                        mock.patch.object(rexui, "_laid_out", []), mock.patch.object(rexui, "_anchor", [])]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def reports(self):
+        out = []
+        for body in STATUS.findall(self.out.getvalue()):
+            pairs = dict(p.split("=", 1) for p in body.split(":"))
+            for k in ("title", "msg"):
+                if k in pairs:
+                    pairs[k] = base64.b64decode(pairs[k]).decode()
+            out.append(pairs)
+        return out
+
+    def test_working_while_it_runs_then_the_outcome_with_the_next_step(self):
+        t = task(worktree="/w", status=Status.RUNNING, pid=os.getpid())
+        with mock.patch.object(Task, "save"):
+            rexui.open_task(t)
+            rexui.status(t, "working", "round 1/3: implementing")
+            t.status = Status.NEEDS_HUMAN
+            rexui.finish(t)
+        r = self.reports()
+        self.assertEqual([x["state"] for x in r], ["working", "working", "done"])
+        self.assertTrue(all(x["app"] == "ageha" and x["id"] == "task" and x["title"] == "Add div" for x in r))
+        self.assertEqual(r[1]["msg"], "round 1/3: implementing")
+        self.assertIn("ageha approve", r[2]["msg"])  # waiting for a person: `done` survives the pipeline's exit
+
+    def test_a_stopped_task_is_an_error_and_a_discarded_one_is_cleared(self):
+        rexui.finish(task(status=Status.ESCALATED, stop_reason="not_fixed", pid=os.getpid()))
+        rexui.finish(task(status=Status.ERROR, stop_reason="no_such_reason", message="boom", pid=os.getpid()))
+        rexui.finish(task(status=Status.DISCARDED, pid=os.getpid()))
+        r = self.reports()
+        self.assertEqual([x["state"] for x in r], ["error", "error", "clear"])
+        self.assertIn("previous round", r[0]["msg"])
+        self.assertEqual(r[1]["msg"], "Read the log to find the cause")
+        self.assertEqual(r[2], {"state": "clear", "app": "ageha", "id": "task"})
+
+    def test_only_the_pipeline_running_the_task_reports_and_only_to_a_terminal(self):
+        rexui.finish(task(status=Status.MERGED, pid=os.getpid() + 1))  # `ageha approve` in another terminal
+        with mock.patch.object(Tty, "isatty", return_value=False):
+            rexui.status(task(pid=os.getpid()), "working", "x")
+        with mock.patch.dict(os.environ, {"AGEHA_REX": "0"}):
+            rexui.status(task(pid=os.getpid()), "working", "x")
+        self.assertEqual(self.out.getvalue(), "")
+
+    def test_text_is_cut_to_rex_limits_without_control_characters(self):
+        t = task(title="é" * 200, pid=os.getpid())
+        rexui.status(t, "working", "line\x1b]0;x\x07one\nline two")
+        (r,) = self.reports()
+        self.assertEqual(r["title"], "é" * 96)  # 192 bytes, never half a character
+        self.assertEqual(r["msg"], "line ]0;x one line two")
+        self.assertNotIn("\x07", self.out.getvalue())
 
 
 FAKE_REX = """#!/usr/bin/env python3
