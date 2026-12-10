@@ -36,6 +36,12 @@ def after_round(rounds: list[dict], max_rounds: int) -> Decision:
     outcome = last.get("outcome")
     if outcome == "approve":
         return Decision(MERGE, "approved")
+    # A reviewer shows the spec cannot be met as written: no implementation can pass, so stop for a redesign
+    # before any other rule (even the round limit); only a new spec can fix it.
+    conflicts = [f for f in open_blocking(last) if f.get("basis") == "spec-conflict"]
+    if conflicts:
+        return Decision(STOP, "spec_conflict",
+                        "the spec contradicts itself: " + "; ".join(f.get("summary", "") for f in conflicts))
     reason = {"no changes": "no_changes", "verify failed": "verify_failed"}.get(outcome, "changes_requested")
     if n >= max_rounds:
         return Decision(STOP, "max_rounds", f"no clean review after {max_rounds} rounds")
@@ -64,7 +70,8 @@ def open_blocking(rnd: dict) -> list[dict]:
 
 # States with a next step for people (text: next_step()).
 NEXT_STEP_STATES = ("running", "stale", "needs_human", "contract_rejected", "not_fixed", "no_progress", "max_rounds",
-                    "timeout", "output_cap", "budget", "interrupted", "agent_error", "gate_failure", "merged", "discarded", "error")
+                    "spec_conflict", "timeout", "output_cap", "budget", "interrupted", "agent_error", "gate_failure",
+                    "merged", "discarded", "error")
 
 
 @dataclass(frozen=True)
@@ -88,6 +95,8 @@ def next_step(state: str) -> str:
         "no_progress": say("The findings did not decrease. Split the spec, or describe the input domain more fully, "
                            "and resubmit as a new task"),
         "max_rounds": say("Read the open findings, then fix the spec and resubmit as a new task, or discard"),
+        "spec_conflict": say("The spec contradicts itself (see the findings). Redesign the spec, then continue the "
+                             "saved work with `ageha resume ID --spec NEW_SPEC`"),
         "timeout": say("Timed out. Look at the saved diff, split the task into smaller ones and resubmit"),
         "budget": say("The implementer used more tokens than the task budget allows. Look at the saved diff; split the task or sharpen the spec, then resubmit"),
         "output_cap": say("The implementer's output exceeded the limit. Split the task into smaller ones and resubmit"),
