@@ -54,10 +54,14 @@ The deterministic checks (`{verify}`) already pass; look for what they miss.
   the behaviour, scope creep, unsafe patterns, and anti-patterns future agents would copy.
 - Do not approve on reasoning alone; cite evidence (command + observed output, or file:line).
 basis: what the finding violates - "acceptance-criterion", "spec" (behaviour the spec states), "regression"
-(breaks existing behaviour or tests), "security", or "out-of-spec" (a case or quality the spec does not address).
+(breaks existing behaviour or tests), "security", "out-of-spec" (a case or quality the spec does not address), or
+"spec-conflict" (the spec cannot be met as written: two of its requirements, or a requirement and the defect that
+meeting it causes, exclude each other, so no implementation can satisfy both). A spec-conflict finding names both
+sides in "evidence" (quote the spec text, and the other requirement or the failure) and gives the input under
+which they collide in "reproduction".
 severity: "blocking" = must be fixed before merge; "minor" = worth noting, does not block. Only a violation of
-the spec, a regression or a security problem may block; an "out-of-spec" finding is always minor (suggest a
-spec change instead), because demanding unspecified behaviour pushes the implementer into scope creep.
+the spec, a regression, a security problem or a spec conflict may block; an "out-of-spec" finding is always minor
+(suggest a spec change instead), because demanding unspecified behaviour pushes the implementer into scope creep.
 A blocking finding needs a realistic failure: an input inside the spec's input domain (as a real caller would
 send it) and the wrong result it produces. Put that in "reproduction" (a command or a call and its observed
 output). Inputs the spec declares out of scope, pathological values no real caller produces (huge ints,
@@ -73,7 +77,8 @@ SPEC:
 FINDING = {"type": "object", "additionalProperties": False,
            "required": ["severity", "basis", "category", "summary", "evidence", "reproduction"],
            "properties": {"severity": {"enum": ["blocking", "minor"]},
-                          "basis": {"enum": ["acceptance-criterion", "spec", "regression", "security", "out-of-spec"]},
+                          "basis": {"enum": ["acceptance-criterion", "spec", "regression", "security",
+                                              "out-of-spec", "spec-conflict"]},
                           "category": {"type": "string"},
                           "summary": {"type": "string"}, "evidence": {"type": "string"},
                           "reproduction": {"type": "string"}}}
@@ -102,8 +107,9 @@ previous round:
 1. For each numbered finding, report in "previous" whether it is now fixed (run the reproduction again; cite the
    result as evidence).
 2. New blocking findings are allowed only for (a) a regression introduced by the changes since the previous round
-   (`git diff {prev_head}..HEAD`), or (b) an acceptance criterion that is still not met. Do not re-explore code
-   that did not change for fresh edge cases: the review has to converge, not restart."""
+   (`git diff {prev_head}..HEAD`), (b) an acceptance criterion that is still not met, or (c) a spec conflict
+   ("spec-conflict"). Do not re-explore code that did not change for fresh edge cases: the review has to
+   converge, not restart."""
 
 
 def follow_up_section(round_no: int, previous: list[dict], prev_head: str) -> str:

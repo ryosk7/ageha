@@ -14,7 +14,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from agentkit import decide  # noqa: E402
+from agentkit import agents, decide  # noqa: E402
 from test_task import FAIL_REVIEW, AGENT_TASK, RepoFixture, fail_review  # noqa: E402
 
 
@@ -23,6 +23,14 @@ def rnd(outcome, blocking=None):
     if blocking is not None:
         r["review"] = {"findings": [{"severity": "blocking"}] * blocking + [{"severity": "minor"}]}
     return r
+
+
+def conflict_round(summaries=("the spec contradicts itself",), with_repro=True):
+    """A round whose review holds blocking `spec-conflict` findings (as normalize_review would leave them)."""
+    findings = [{"severity": "blocking", "basis": "spec-conflict", "category": "spec-conflict", "summary": s,
+                 "evidence": "both sides quoted", "reproduction": "two sessions started at once" if with_repro else ""}
+                for s in summaries]
+    return {"outcome": "request_changes", "review": {"findings": findings}}
 
 
 class DecideTest(unittest.TestCase):
@@ -61,6 +69,50 @@ class DecideTest(unittest.TestCase):
         d = decide.after_round([rnd("request_changes", 1), r2], 3)
         self.assertEqual((d.action, d.reason), ("stop", "not_fixed"))
 
+    def test_spec_conflict_stops_in_round_1(self):
+        d = decide.after_round([conflict_round()], 3)
+        self.assertEqual((d.action, d.reason), ("stop", "spec_conflict"))
+        self.assertTrue(d.detail.startswith("the spec contradicts itself: "))
+        self.assertIn("the spec contradicts itself", d.detail)
+
+    def test_spec_conflict_wins_over_max_rounds(self):
+        rounds = [rnd("request_changes", 2), rnd("request_changes", 2), conflict_round()]
+        d = decide.after_round(rounds, 3)  # the last allowed round: without the conflict this is max_rounds
+        self.assertEqual((d.action, d.reason), ("stop", "spec_conflict"))
+
+    def test_spec_conflict_with_other_blocking_findings(self):
+        r = conflict_round()
+        r["review"]["findings"].append({"severity": "blocking", "basis": "spec", "category": "missing-edge-case",
+                                        "summary": "another problem", "evidence": "e", "reproduction": "r"})
+        d = decide.after_round([r], 3)
+        self.assertEqual((d.action, d.reason), ("stop", "spec_conflict"))
+        self.assertNotIn("another problem", d.detail)
+
+    def test_spec_conflict_detail_joins_the_summaries(self):
+        d = decide.after_round([conflict_round(summaries=("A", "B"))], 3)
+        self.assertEqual(d.detail, "the spec contradicts itself: A; B")
+
+    def test_spec_conflict_without_a_reproduction_does_not_stop(self):
+        # normalize_review downgrades a blocking spec-conflict finding that lacks a reproduction; the result
+        # reaches after_round as minor, so it must not stop the task
+        review = agents.normalize_review({"verdict": "request_changes",
+                                          "findings": [conflict_round(with_repro=False)["review"]["findings"][0]],
+                                          "previous": []})
+        self.assertEqual(review["findings"][0]["severity"], "minor")
+        d = decide.after_round([{"outcome": "request_changes", "review": review}], 3)
+        self.assertNotEqual(d.reason, "spec_conflict")
+
+    def test_normalize_keeps_a_blocking_spec_conflict_with_reproduction(self):
+        f = conflict_round()["review"]["findings"][0]
+        review = agents.normalize_review({"verdict": "request_changes", "findings": [f], "previous": []})
+        self.assertEqual(review["findings"][0]["severity"], "blocking")
+        self.assertEqual(review["verdict"], "request_changes")
+
+    def test_schema_and_valid_review_accept_spec_conflict(self):
+        f = conflict_round()["review"]["findings"][0]
+        self.assertIn("spec-conflict", agents.FINDING["properties"]["basis"]["enum"])
+        self.assertTrue(agents.valid_review({"verdict": "request_changes", "findings": [f], "previous": []}))
+
     def test_empty_is_an_error(self):
         with self.assertRaises(ValueError):
             decide.after_round([], 3)
@@ -74,6 +126,12 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(decide.assess("weird", None, [], True).state, "error")
         for state in decide.NEXT_STEP_STATES:
             self.assertTrue(decide.assess(state, None, [], True).next_step)
+
+    def test_assess_spec_conflict(self):
+        a = decide.assess("escalated", "spec_conflict", [conflict_round()], True)
+        self.assertEqual(a.state, "spec_conflict")
+        self.assertIn("Redesign the spec", a.next_step)
+        self.assertIn("ageha resume", a.next_step)
 
 
 class InProcessState(unittest.TestCase):

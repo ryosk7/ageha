@@ -1,0 +1,25 @@
+{
+ "incident": "2026-12-10: a spec fixed the prompt file at one path; the reviewer found that two sessions started at once overwrite each other's file. No implementation could meet the spec; the task used all its rounds and stopped at max_rounds.",
+ "files": {
+  "implement-1.sh": "echo '# try 1' >> calc.py\n",
+  "review-1.json": {
+   "verdict": "request_changes",
+   "findings": [
+    {
+     "severity": "blocking",
+     "basis": "spec-conflict",
+     "category": "spec-conflict",
+     "summary": "the spec fixes the prompt file at one path, but two sessions started at once overwrite each other's file",
+     "evidence": "spec: 'the prompt is written to /tmp/agent-prompt.txt'; defect: a second session started at once writes the same path and clobbers the first session's prompt",
+     "reproduction": "start two agent-task sessions at once; each writes /tmp/agent-prompt.txt and the second overwrites the first"
+    }
+   ]
+  }
+ },
+ "expect": {
+  "status": "escalated",
+  "stop_reason": "spec_conflict",
+  "rounds": 1,
+  "patch_saved": true
+ }
+}
