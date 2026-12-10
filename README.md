@@ -89,3 +89,7 @@ Changes to ageha itself go through ageha. The interface is English.
 
 A personal project, used daily by its author and shaped by the failures it met; interfaces change without
 notice.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
