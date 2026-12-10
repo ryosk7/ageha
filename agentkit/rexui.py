@@ -192,6 +192,16 @@ def agent_host(t: Task) -> panes.Host | None:
     return panes.Host(open=open_pane, alive=block_alive)
 
 
+def block_windows() -> dict[str, str]:
+    """Every pane of the session and the tab (window) it is in; empty when Rex cannot say."""
+    out = {}
+    for w in (_rex("window", "ls", "--json") or {}).get("windows", []):
+        for layer in w.get("layers", []):
+            for b in layer.get("blocks", []):
+                out[b.get("block_id", "")] = w.get("window_id", "")
+    return out
+
+
 def block_alive(block: str) -> bool:
     return bool(block) and _rex("block", "inspect", block, "--json") is not None
 

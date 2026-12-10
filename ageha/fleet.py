@@ -1,9 +1,11 @@
 """The agents at work, for the interactive dashboard (`ageha watch`): what is listed, what the detail view shows,
 and what each key does. No drawing and no terminal here (ageha/tui.py), so all of it is testable as data.
 
-Listed: the running ageha tasks (their implementer may work interactively in a Rex pane: agentkit/panes.py) and
-the Claude Code subagents working right now in any Claude Code config dir (the Agent tool's; they run inside
-their parent session, so they have no tab or pane of their own and take no instructions from here).
+Listed: the running ageha tasks (their implementer may work interactively in a Rex pane: agentkit/panes.py), the
+interactive Claude Code sessions running in Rex panes (an orchestrator, a session someone started by hand; each
+takes instructions in its pane), and the Claude Code subagents working right now in any Claude Code config dir
+(the Agent tool's; they run inside their parent session, so they have no tab or pane of their own and take no
+instructions from here).
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from agentkit import registry, store
+from agentkit import panes, registry, rexui, store
 from agentkit.store import Task
 from agentkit.text import say
 
@@ -25,7 +27,7 @@ SUBAGENT_IDLE_S = 600  # a subagent whose transcript has not moved for this long
 @dataclass(frozen=True)
 class Entry:
     key: str                         # task id, or the subagent's transcript path
-    kind: str                        # "task" | "subagent"
+    kind: str                        # "task" | "session" | "subagent"
     title: str
     who: str                         # the implementer model, or the subagent type
     window: str | None = None        # Rex tab
@@ -34,6 +36,7 @@ class Entry:
     worktree: str = ""
     since: float = 0.0               # what the detail shows starts here
     implementing: bool = False       # the implementer is at work now (so its pane takes instructions)
+    state: str = ""                  # a session's own status: busy or idle
     task: Task | None = field(default=None, compare=False)
 
 
@@ -90,10 +93,50 @@ def subagents(config_dirs: list[Path], now: float | None = None) -> list[Entry]:
     return out
 
 
+def sessions(config_dirs: list[tuple[str, Path]], skip_blocks: set[str], windows: dict[str, str]) -> list[Entry]:
+    """Interactive Claude Code sessions in Rex panes: Claude Code records each running one in
+    <config>/sessions/<pid>.json; its pane is the REX_BLOCK in its environment. Sessions in `skip_blocks` (a
+    task's implementer, listed with its task) are left out."""
+    out = []
+    for who, cfg in config_dirs:
+        for f in sorted((cfg / "sessions").glob("*.json")):
+            try:
+                s = json.loads(f.read_text())
+                pid = int(s["pid"])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if s.get("kind") != "interactive" or not store.pid_alive(pid):
+                continue
+            block = _rex_block(pid)
+            if not block or block in skip_blocks:
+                continue
+            cwd = str(s.get("cwd") or "")
+            log = panes.project_dir(cfg, cwd) / f"{s.get('sessionId')}.jsonl"
+            title = str(s.get("name") or Path(cwd).name or f"session {pid}")
+            out.append(Entry(f"session:{pid}", "session", title, who, window=windows.get(block), block=block,
+                             transcripts=(log,), worktree=cwd, state=str(s.get("status") or "")))
+    return out
+
+
+def _rex_block(pid: int) -> str | None:
+    """The Rex pane a process runs in (its REX_BLOCK), None outside Rex or when it cannot be read."""
+    try:
+        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return None
+    for item in env:
+        if item.startswith(b"REX_BLOCK="):
+            return item[len(b"REX_BLOCK="):].decode(errors="replace") or None
+    return None
+
+
 def entries() -> list[Entry]:
     running = [t for t in sorted(store.all_tasks(), key=lambda t: t.created)
                if t.status.value == "running" and store.pid_alive(t.pid)]
-    return [task_entry(t) for t in running] + subagents([cfg for _, cfg in _config_dirs()])
+    cfgs = _config_dirs()
+    implementers = {t.agent_block for t in running if t.agent_block}
+    return ([task_entry(t) for t in running] + sessions(cfgs, implementers, rexui.block_windows())
+            + subagents([cfg for _, cfg in cfgs]))
 
 
 def detail(e: Entry, rows: int = 60) -> list[board.Action]:
@@ -130,7 +173,8 @@ def current(state: State, items: list[Entry]) -> Entry | None:
 
 
 def can_instruct(e: Entry) -> bool:
-    return e.kind == "task" and e.implementing and bool(e.block)
+    """A session takes a line any time (Claude Code queues it while busy); a task only while its implementer works."""
+    return bool(e.block) and (e.kind == "session" or (e.kind == "task" and e.implementing))
 
 
 def press(state: State, key: str, items: list[Entry], pane_alive=lambda block: True) -> list[Effect]:
@@ -143,7 +187,7 @@ def press(state: State, key: str, items: list[Entry], pane_alive=lambda block: T
         elif key == "enter":
             text, state.typing, state.buffer = state.buffer.strip(), False, ""
             if text and e and can_instruct(e) and e.block:
-                state.note = say("Sent to {who}.", who=e.who or e.title)
+                state.note = say("Sent to {who}.", who=e.title if e.kind == "session" else e.who or e.title)
                 return [Effect("send", e.block, text)]
         elif key == "backspace":
             state.buffer = state.buffer[:-1]
@@ -164,7 +208,8 @@ def press(state: State, key: str, items: list[Entry], pane_alive=lambda block: T
     elif key == "t" and e:
         if e.window:
             return [Effect("focus", e.window)]
-        state.note = say("A subagent has no tab; it works inside its parent session.")
+        state.note = (say("A subagent has no tab; it works inside its parent session.") if e.kind == "subagent"
+                      else say("Rex did not say which tab this pane is in."))
     elif key == "p" and e:
         if e.block and pane_alive(e.block):  # between rounds the last pane stays for reading
             return [Effect("focus", e.block)]

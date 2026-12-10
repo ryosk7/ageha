@@ -288,6 +288,34 @@ class SubagentListTest(unittest.TestCase):
         self.assertIsNone(got[0].window)
 
 
+class SessionListTest(unittest.TestCase):
+    def test_lists_live_interactive_sessions_in_rex_panes_but_not_task_implementers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp)
+            (cfg / "sessions").mkdir()
+            me = os.getpid()
+            rows = {"1.json": {"pid": me, "kind": "interactive", "sessionId": "s1", "cwd": "/home/u/dev",
+                               "name": "dev-1", "status": "busy"},
+                    "2.json": {"pid": me, "kind": "sdk-cli", "sessionId": "s2", "cwd": "/x"},     # headless
+                    "3.json": {"pid": 2 ** 22 + 7, "kind": "interactive", "sessionId": "s3", "cwd": "/y"},  # gone
+                    "4.json": {"pid": me, "kind": "interactive", "sessionId": "s4", "cwd": "/w/task"},
+                    "5.json": "not json"}
+            for name, row in rows.items():
+                (cfg / "sessions" / name).write_text(row if isinstance(row, str) else json.dumps(row))
+            blocks = iter(["block:a", "block:impl"])
+            with mock.patch.object(fleet, "_rex_block", side_effect=lambda pid: next(blocks)):
+                got = fleet.sessions([("claude", cfg)], {"block:impl"}, {"block:a": "window:1"})
+        self.assertEqual([(e.kind, e.title, e.who, e.state, e.block, e.window) for e in got],
+                         [("session", "dev-1", "claude", "busy", "block:a", "window:1")])
+        self.assertEqual(got[0].transcripts[0], cfg / "projects" / "-home-u-dev" / "s1.jsonl")
+
+    def test_a_process_outside_rex_has_no_pane(self):
+        with mock.patch.object(Path, "read_bytes", return_value=b"HOME=/h\0PATH=/b\0"):
+            self.assertIsNone(fleet._rex_block(1))
+        with mock.patch.object(Path, "read_bytes", return_value=b"HOME=/h\0REX_BLOCK=block:z\0"):
+            self.assertEqual(fleet._rex_block(1), "block:z")
+
+
 class KeysTest(unittest.TestCase):
     def test_decode(self):
         self.assertEqual(fleet.decode("\x1b[A\x1b[Bj\r\x7f"), ["up", "down", "j", "enter", "backspace"])
@@ -334,6 +362,17 @@ class KeysTest(unittest.TestCase):
         st = fleet.State()
         fleet.press(st, "i", [entry("t4")], pane_alive=lambda b: False)
         self.assertFalse(st.typing)
+
+    def test_a_session_takes_an_instruction_whether_busy_or_idle(self):
+        s = fleet.Entry("session:1", "session", "dev-1", "claude", window="window:w", block="block:s", state="idle")
+        st = fleet.State()
+        fleet.press(st, "i", [s])
+        self.assertTrue(st.typing)
+        fleet.press(st, "x", [s])
+        self.assertEqual(fleet.press(st, "enter", [s]), [fleet.Effect("send", "block:s", "x")])
+        self.assertIn("dev-1", st.note)
+        self.assertEqual(fleet.press(st, "p", [s]), [fleet.Effect("focus", "block:s")])
+        self.assertEqual(fleet.press(st, "t", [s]), [fleet.Effect("focus", "window:w")])
 
     def test_nothing_listed(self):
         st = fleet.State()

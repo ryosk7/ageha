@@ -296,6 +296,9 @@ def _entry_rows(e: fleet.Entry, selected: bool, now: float) -> list[Text]:
         steps, _ = _steps(e.task)
         cur = steps[-1] if steps else None
         doing = f"{cur.name} {dur(now - cur.start)}" if cur and cur.state == ACTIVE else ""
+    elif e.kind == "session":
+        head = _line(f"{mark}◇ {e.title}", style or "bold green")
+        doing = f"{e.who} {e.state}".strip()
     else:
         head = _line(f"{mark}◆ {e.title}", style or "bold magenta")
         doing = e.who
@@ -346,7 +349,7 @@ def screen(items: list[fleet.Entry], tasks: list[Task], state: fleet.State, cons
         foot.append("› ", style="bold cyan")
         foot.append(state.buffer)
         foot.append("▏", style="cyan")
-        foot_help = _line(say("Enter: send to the implementer   Esc: cancel"), "grey50")
+        foot_help = _line(say("Enter: send   Esc: cancel"), "grey50")
     else:
         foot = _line(state.note, "yellow") if state.note else Text()
         foot_help = _line(say("↑↓ select  Enter details  t tab  p pane  i instruct  q quit"), "grey50")
