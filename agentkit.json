@@ -1,1 +1,5 @@
-{"extra_review_when": "risky"}
+{
+ "extra_review_when": "risky",
+ "task_token_budget": 1000000,
+ "_comment_task_token_budget": "Implementer input+output tokens per task (cache reads excluded). Set 2026-12-10 from 16 measured tasks: the largest used ~300k. A runaway stops with stop_reason 'budget'."
+}

@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, decide, events, fit, gitutil, pins, policy, registry, reviewers, rexui, store, tracing, verify, worktrees
+from . import agents, config, decide, events, fit, gitutil, pins, policy, registry, reviewers, rexui, store, tracing, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -137,6 +137,12 @@ def _save_patch(t: Task) -> None:
         f = t.dir / "final.patch"
         f.write_text(text + "\n")
         t.final_patch = str(f)
+
+
+def fresh_tokens(usage: dict | None) -> int:
+    """Input + output tokens of one call; cache reads are excluded (cheap, and they grow with every turn)."""
+    u = (usage or {}).get("usage") or {}
+    return int(u.get("input_tokens") or 0) + int(u.get("output_tokens") or 0)
 
 
 def _stop(t: Task, reason: str, status: Status, message: str) -> int:
@@ -272,6 +278,13 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         t.save()
         events.append(t.id, "implemented", round=n, session=reply.session_id, usage=reply.usage,
                       head=gitutil.rev(wt, "HEAD"))
+        t.tokens_used += fresh_tokens(reply.usage)
+        t.save()
+        budget = config.get("task_token_budget")
+        if budget and t.tokens_used > budget:
+            return _stop(t, "budget", Status.ESCALATED,
+                         f"the implementer used {t.tokens_used} tokens, over the task budget of {budget} "
+                         f"(task_token_budget in agentkit.json); the work so far is saved")
         if gitutil.rev(wt, "HEAD") == t.base_sha:
             rnd["outcome"] = "no changes"
             d = decide.after_round(t.rounds, MAX_ROUNDS)

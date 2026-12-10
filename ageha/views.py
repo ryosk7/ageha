@@ -18,7 +18,7 @@ from agentkit.text import say
 from . import board
 
 # Stop reasons that get a label here; any other reason is shown as is.
-STOP_REASONS = ("not_fixed", "no_progress", "max_rounds", "timeout", "output_cap", "interrupted", "agent_error",
+STOP_REASONS = ("not_fixed", "no_progress", "max_rounds", "timeout", "output_cap", "budget", "interrupted", "agent_error",
                 "gate_failure", "contract_rejected", "error")
 
 

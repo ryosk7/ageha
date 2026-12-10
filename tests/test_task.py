@@ -179,6 +179,27 @@ class TaskLoopTest(RepoFixture):
         rc, r = self.run_task()
         self.assertNotIn("tests_catch_change", self.task_state(r)["rounds"][0])
 
+    def test_an_implementer_over_the_token_budget_stops_with_its_own_reason_and_keeps_the_work(self):
+        Path(self.env["AGENTKIT_CONFIG"]).write_text(json.dumps({"task_token_budget": 1000}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.result.json", json.dumps({
+            "type": "result", "is_error": False, "session_id": "s", "result": "done",
+            "usage": {"input_tokens": 900, "output_tokens": 200, "cache_read_input_tokens": 50000}}))
+        rc, r = self.run_task()
+        st = self.task_state(r)
+        self.assertEqual((r["status"], st["stop_reason"], st["tokens_used"]), ("escalated", "budget", 1100))
+        self.assertIn("x = 1", Path(st["final_patch"]).read_text())
+        self.assertEqual(self.calls("review"), 0)
+
+    def test_within_the_budget_cache_reads_do_not_count(self):
+        Path(self.env["AGENTKIT_CONFIG"]).write_text(json.dumps({"task_token_budget": 1000}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.result.json", json.dumps({
+            "type": "result", "is_error": False, "session_id": "s", "result": "done",
+            "usage": {"input_tokens": 400, "output_tokens": 100, "cache_read_input_tokens": 500000}}))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], self.task_state(r)["tokens_used"]), (0, "merged", 500))
+
     def test_contract_rejection_stops_before_implementation(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": ["no acceptance criteria"]}))
         rc, r = self.run_task()

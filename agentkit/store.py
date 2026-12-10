@@ -59,6 +59,7 @@ class Task:
     merge_commit: str | None = None
     pr_url: str | None = None
     message: str = ""
+    tokens_used: int = 0             # the implementer's fresh tokens (input + output, cache reads excluded)
     stop_reason: str | None = None   # typed stop (docs/ARCHITECTURE.md): no_progress, max_rounds, timeout, ...
     final_patch: str | None = None   # the work as a patch, saved on every stop so nothing is lost
     pid: int | None = None           # the `run` process; a running task whose pid is gone was killed
