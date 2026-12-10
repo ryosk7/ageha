@@ -287,6 +287,11 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
                       head=gitutil.rev(wt, "HEAD"))
         t.tokens_used += fresh_tokens(reply.usage)
         t.save()
+        consult = agents.parse_consult(reply.text)
+        if consult is not None:
+            rnd["consult"] = consult
+            events.append(t.id, "consulted", round=n, kind=consult["kind"])
+            return _stop(t, "consult", Status.ESCALATED, f"{consult['kind']}: {consult['proposal']}")
         if budget and t.tokens_used > budget:
             return _stop(t, "budget", Status.ESCALATED,
                          f"the implementer used {t.tokens_used} tokens, over the task budget of {budget} "
