@@ -4,6 +4,7 @@ are normalized. Which model takes a role is agentkit/fit.py's decision; how it i
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from . import fit, panes
@@ -21,8 +22,45 @@ reviewer will adversarially review your diff and deterministic checks gate the m
   the verification entrypoint (such changes are routed to a human and block auto-merge).
 - Run the project's verification (`make verify` or as the spec says) and fix failures properly.
 - Do not commit, push, create branches or touch files outside the current directory; the pipeline commits.
-- If the spec is ambiguous, do the safe minimal thing and state the question in your report.
-- End with: files changed, verification run and result, open questions, Status."""
+- If any of these is true, stop and consult instead of working around the spec: two requirements of the spec
+  exclude each other; the spec rests on a wrong assumption about the code; meeting it needs clearly more than the
+  diff limit or more than one task; or information the Goal needs is missing. For a small ambiguity, do the safe
+  minimal thing and state it in the report.
+- To consult, stop working (verification and the usual report are then not required) and end the report with one
+  line:
+  CONSULT {"kind": ..., "evidence": ..., "proposal": ...}
+  kind is spec-conflict (evidence quotes both conflicting parts of the spec), wrong-assumption (it quotes the spec
+  and cites the file:line or a command and its output that shows otherwise), too-big (what the spec needs and an
+  estimate of its size), or missing-info (the part of the Goal and the fact that is missing). proposal says what
+  change to the spec or plan would unblock it. The usual verify-and-report instructions apply when not consulting.
+- When not consulting, end with: files changed, verification run and result, open questions, Status."""
+
+CONSULT_KINDS = ("spec-conflict", "wrong-assumption", "too-big", "missing-info")
+
+
+def parse_consult(report: str) -> dict | None:
+    """The implementer's consult: the report's last non-empty line starts with `CONSULT ` at column 0 (trailing
+    whitespace is fine; an indented example is not a consult), and the rest is a JSON object with str fields kind,
+    evidence and proposal, a known kind, and evidence and proposal non-blank. Malformed is None (no consult); it
+    cannot judge whether the evidence proves the claim."""
+    for line in reversed(report.splitlines()):
+        line = line.rstrip()
+        if not line:
+            continue
+        if not line.startswith("CONSULT "):
+            return None
+        try:
+            data = json.loads(line[len("CONSULT "):])
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), str) for k in ("kind", "evidence", "proposal")):
+            return None
+        if data["kind"] not in CONSULT_KINDS:
+            return None
+        if not data["evidence"].strip() or not data["proposal"].strip():
+            return None
+        return data
+    return None
 
 REVIEWER_ROLE = """ROLE OVERRIDE: you are the independent REVIEWER in agent-task, not the orchestrator. This instruction takes
 precedence over any role file in CLAUDE.md. Do not delegate, do not call agent-task, ageha or another agent, and do not edit
@@ -134,8 +172,8 @@ def implement(model: Model, worktree: Path, prompt: str, log_path: Path, resume:
     s = fit.settings(model, "implement")
     system = IMPLEMENTER_PROMPT
     if s.diff_limit:
-        system += (f"\n- Keep the diff within about {s.diff_limit} changed lines. If the spec needs more, implement the "
-                   "smallest coherent part and say in your report that the task should be split.")
+        system += (f"\n- Keep the diff within about {s.diff_limit} changed lines. If the spec needs clearly more, "
+                   "consult with kind `too-big` instead of implementing part of it.")
     return call(model, Request(prompt, worktree, log_path, access="edit", system=system, resume=resume,
                                thinking_budget=s.thinking_budget, timeout_s=s.timeout_s, pane=pane))
 

@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -13,7 +14,8 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from agentkit.agents import CONTRACT_PROMPT, normalize_contract  # noqa: E402
+from agentkit import decide  # noqa: E402
+from agentkit.agents import CONTRACT_PROMPT, CONSULT_KINDS, normalize_contract, parse_consult  # noqa: E402
 AGENT_TASK = HERE.parent / "bin" / "agent-task"
 SPEC = "---\ntitle: Add div\nallowed_paths:\n  - calc.py\n  - test_calc.py\n---\n\nAdd div(a, b).\n"
 FAIL_REVIEW = {"verdict": "request_changes", "findings": [
@@ -46,7 +48,8 @@ class RepoFixture(unittest.TestCase):
             w.write_text(f"#!/bin/sh\nFAKE_VENDOR={vendor} exec {sys.executable} {HERE / 'fake_vendor.py'} \"$@\"\n")
             w.chmod(0o755)
         self.env = {**{k: v for k, v in os.environ.items()
-                       if k not in ("CLAUDECODE", "TRACEPARENT", "AGENTKIT_EXTRA_REVIEW_WHEN")
+                       if k not in ("CLAUDECODE", "TRACEPARENT", "AGENTKIT_EXTRA_REVIEW_WHEN", "AGEHA_REPORT",
+                                    "AGEHA_IN_TAB", "AGEHA_CALLER_PID")  # never touch the user's reports or tabs
                        and not k.startswith("LANGFUSE_")},
                     "AGENTKIT_IMPLEMENTER": str(wrapper / "implement"), "AGENTKIT_CLAUDE": str(wrapper / "claude"),
                     "AGENTKIT_STATE_DIR": str(self.state), "FAKE_DIR": str(self.fake),
@@ -477,6 +480,160 @@ class TaskLoopTest(RepoFixture):
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 2)
         self.assertEqual(self.calls("contract"), 0)
+
+
+class ConsultStopTest(RepoFixture):
+    """The implementer's typed consult stop: a valid final CONSULT line ends the round with reason consult,
+    before verification and review, and keeps the work so far."""
+
+    def events(self, task_id):
+        con = sqlite3.connect(self.state / "events.db")
+        return con.execute("SELECT type, payload FROM events WHERE task_id = ? ORDER BY seq",
+                           (task_id,)).fetchall()
+
+    def consult(self, **over):
+        c = {"kind": "too-big", "evidence": "the spec needs two new modules (~600 changed lines)",
+             "proposal": "split into two tasks"}
+        c.update(over)
+        return "CONSULT " + json.dumps(c)
+
+    def result_json(self, text, usage=None):
+        r = {"type": "result", "is_error": False, "session_id": "s", "result": text}
+        if usage:
+            r["usage"] = usage
+        return json.dumps(r)
+
+    def test_a_valid_consult_in_round_1_stops_before_verification_and_review(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.result.json", self.result_json(
+            "The spec needs clearly more than the diff limit.\n" + self.consult(
+                kind="spec-conflict", evidence='spec line 3 says "A" and line 5 says "not A"',
+                proposal="drop requirement A from the spec")))
+        rc, r = self.run_task()
+        st = self.task_state(r)
+        self.assertEqual((rc, r["status"], st["stop_reason"]), (4, "escalated", "consult"), r)
+        self.assertEqual(st["rounds"][0]["consult"]["kind"], "spec-conflict")
+        self.assertIn("spec-conflict: drop requirement A from the spec", r["message"])
+        types = [t for t, _ in self.events(r["task"])]
+        self.assertNotIn("verified", types)
+        self.assertNotIn("decided", types)
+        self.assertEqual([(t, json.loads(p)) for t, p in self.events(r["task"]) if t == "consulted"],
+                         [("consulted", {"round": 1, "kind": "spec-conflict"})])
+        self.assertEqual(self.calls("review"), 0)
+        self.assertFalse((self.state / "tasks" / r["task"] / "logs" / "review-1.txt").exists())
+        self.assertIn("x = 1", Path(st["final_patch"]).read_text())  # the work so far is kept
+
+    def test_a_consult_without_changes_stops_before_the_no_changes_check(self):
+        self.script("implement-1.result.json", self.result_json(self.consult(
+            kind="missing-info", evidence="the Goal needs the DB schema, which the spec does not give",
+            proposal="add the schema to the spec")))
+        rc, r = self.run_task()
+        st = self.task_state(r)
+        self.assertEqual((rc, st["stop_reason"]), (4, "consult"), r)
+        self.assertNotIn("outcome", st["rounds"][0])  # the no-changes check never ran
+        types = [t for t, _ in self.events(r["task"])]
+        self.assertNotIn("decided", types)
+        self.assertNotIn("verified", types)
+        self.assertEqual(self.calls("review"), 0)
+        self.assertFalse(st.get("final_patch"))  # no work, no patch
+
+    def test_a_consult_in_round_2_runs_no_second_verify_or_review(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("review-1.json", json.dumps(FAIL_REVIEW))
+        self.script("implement-2.result.json", self.result_json(self.consult(
+            kind="wrong-assumption", evidence="the spec cites calc.py:3, but add is defined at calc.py:1",
+            proposal="fix the file:line citation in the spec")))
+        rc, r = self.run_task()
+        st = self.task_state(r)
+        self.assertEqual((rc, r["status"], st["stop_reason"], r["rounds"]), (4, "escalated", "consult", 2), r)
+        self.assertEqual(st["rounds"][1]["consult"]["kind"], "wrong-assumption")
+        self.assertEqual(self.calls("review"), 1)  # only the blocking review of round 1
+        self.assertFalse((self.state / "tasks" / r["task"] / "logs" / "review-2.txt").exists())
+        self.assertEqual([json.loads(p)["round"] for t, p in self.events(r["task"]) if t == "verified"],
+                         [1])  # no verify for round 2
+
+    def test_a_consult_wins_over_the_token_budget_and_usage_is_still_saved(self):
+        Path(self.env["AGENTKIT_CONFIG"]).write_text(json.dumps({"task_token_budget": 1000}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.result.json", self.result_json(
+            self.consult(kind="spec-conflict", evidence="the spec requires both A and not A",
+                         proposal="drop requirement A"),
+            usage={"input_tokens": 900, "output_tokens": 200, "cache_read_input_tokens": 50000}))
+        rc, r = self.run_task()
+        st = self.task_state(r)
+        self.assertEqual((r["status"], st["stop_reason"], st["tokens_used"]), ("escalated", "consult", 1100))
+        self.assertIn("x = 1", Path(st["final_patch"]).read_text())
+        self.assertEqual(self.calls("review"), 0)
+
+    def test_a_malformed_consult_line_is_not_a_consult(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-1.result.json", self.result_json("CONSULT {this is not json"))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)  # the round proceeds as before
+        self.assertEqual(self.calls("review"), 1)
+        self.assertNotIn("consult", self.task_state(r)["rounds"][0])
+
+
+class ParseConsultTest(unittest.TestCase):
+    """parse_consult (pure function): only a well-formed last non-empty CONSULT line is a consult."""
+
+    def line(self, **over):
+        c = {"kind": "spec-conflict", "evidence": "spec A vs B", "proposal": "drop B"}
+        c.update(over)
+        return "CONSULT " + json.dumps(c)
+
+    def test_valid_line_at_the_end_is_a_consult(self):
+        self.assertEqual(parse_consult("report text\n" + self.line()),
+                         {"kind": "spec-conflict", "evidence": "spec A vs B", "proposal": "drop B"})
+
+    def test_every_known_kind_is_accepted(self):
+        for kind in CONSULT_KINDS:
+            self.assertEqual(parse_consult(self.line(kind=kind))["kind"], kind)
+
+    def test_trailing_whitespace_and_blank_lines_still_count(self):
+        self.assertEqual(parse_consult(self.line() + "  \n\n"),
+                         {"kind": "spec-conflict", "evidence": "spec A vs B", "proposal": "drop B"})
+
+    def test_indented_consult_line_is_not_a_consult(self):
+        self.assertIsNone(parse_consult("  " + self.line()))
+        self.assertIsNone(parse_consult("report text\n  " + self.line()))
+
+    def test_consult_not_on_the_last_non_empty_line_is_none(self):
+        self.assertIsNone(parse_consult(self.line() + "\nmore report text"))
+
+    def test_malformed_json_is_none(self):
+        self.assertIsNone(parse_consult("CONSULT {not json"))
+
+    def test_non_object_json_is_none(self):
+        self.assertIsNone(parse_consult("CONSULT [1, 2]"))
+
+    def test_non_str_fields_are_none(self):
+        self.assertIsNone(parse_consult("CONSULT " + json.dumps({"kind": 3, "evidence": "e", "proposal": "p"})))
+        self.assertIsNone(parse_consult("CONSULT " + json.dumps({"kind": "too-big", "evidence": 3, "proposal": "p"})))
+        self.assertIsNone(parse_consult("CONSULT " + json.dumps({"kind": "too-big", "evidence": "e", "proposal": 42})))
+        self.assertIsNone(parse_consult("CONSULT " + json.dumps({"kind": "too-big", "proposal": "p"})))
+
+    def test_unknown_kind_is_none(self):
+        self.assertIsNone(parse_consult(self.line(kind="too-late")))
+
+    def test_blank_evidence_or_proposal_is_none(self):
+        self.assertIsNone(parse_consult(self.line(evidence="   ")))
+        self.assertIsNone(parse_consult(self.line(proposal="")))
+
+    def test_no_consult_line_is_none(self):
+        for report in ("just a report", "", "\n  \n"):
+            self.assertIsNone(parse_consult(report))
+
+
+class DecideConsultTest(unittest.TestCase):
+    def test_next_step_names_the_consult_state_and_assess_maps_onto_it(self):
+        self.assertIn("consult", decide.NEXT_STEP_STATES)
+        text = decide.next_step("consult")
+        self.assertIn("The implementer stopped to consult", text)
+        self.assertIn("rounds[-1].consult", text)
+        self.assertIn("ageha resume ID --spec NEW_SPEC", text)
+        a = decide.assess("escalated", "consult", [], pid_alive=False)
+        self.assertEqual((a.state, a.next_step), ("consult", text))
 
 
 class ContractNormalizationTest(unittest.TestCase):
