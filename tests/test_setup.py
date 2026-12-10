@@ -23,8 +23,7 @@ class SetupTest(unittest.TestCase):
         self.write_overlay({"impl": {"config_dir": str(self.config_dir), "aliases": ["my-local"]}})
         from ageha import setup
         self.setup = setup
-        env = {**os.environ, "AGEHA_REGISTRY": str(HERE / "models.test.json"), "AGEHA_MODELS_OVERLAY": str(self.overlay),
-               "AGEHA_TRANSLATE": "0"}
+        env = {**os.environ, "AGEHA_REGISTRY": str(HERE / "models.test.json"), "AGEHA_MODELS_OVERLAY": str(self.overlay)}
         self.patches = [mock.patch.object(setup, "BIN", base / "bin"), mock.patch.dict(os.environ, env, clear=True),
                         mock.patch.object(setup, "VENV", base / "venv"),
                         mock.patch.object(setup, "SYSTEMD", base / "systemd"),

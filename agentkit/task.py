@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, config, decide, notify, events, fit, gitutil, pins, policy, registry, reviewers, rexui, store, tracing, verify, worktrees
+from . import agents, config, decide, notify, events, fit, gitutil, pins, policy, registry, reviewers, rexui, settings, store, tracing, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -52,6 +52,11 @@ def _gh(*args: str, cwd: Path, check: bool = True) -> subprocess.CompletedProces
 
 
 def detect_mode(repo: Path) -> str:
+    """The person's choice (merge_mode, agentkit/settings.py), else remote when the repository is on GitHub and
+    gh is signed in."""
+    chosen = settings.get("merge_mode", repo)
+    if chosen in ("local", "remote"):
+        return chosen
     url = gitutil.remote_url(repo) or ""
     if "github.com" in url and shutil.which("gh"):
         if subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0:
@@ -72,7 +77,7 @@ def _squash_message(t: Task, spec: Spec) -> str:
     who = ", ".join((last.get("review") or {}).get("reviewers", [t.team.get("reviewer", "?")]))
     return (f"{spec.title}\n\nImplemented by {t.implementer}, adversarially reviewed by {who} "
             f"({len(t.rounds)} round(s)), verified with {last.get('verify_label', '?')}.\n\n"
-            f"Agent-Task: {t.id}\n{registry.squash_trailer()}").rstrip()
+            f"Agent-Task: {t.id}\n{settings.get('extra_trailer', Path(t.repo))}").rstrip()
 
 
 def _unavailable_reasons(t: Task) -> list[str]:
@@ -623,7 +628,7 @@ def _report(t: Task) -> int:
     rexui.finish(t)
     if t.status in (Status.NEEDS_HUMAN, Status.ESCALATED, Status.ERROR, Status.CONTRACT_REJECTED):
         a = decide.assess(t.status.value, t.stop_reason, t.rounds, store.pid_alive(t.pid))
-        notify.send(f"ageha: {t.title}", a.next_step)
+        notify.send(f"ageha: {t.title}", a.next_step, Path(t.repo))
     tracing.close_root(output={"status": t.status.value, "message": t.message, "rounds": len(t.rounds),
                                "human_reasons": t.human_reasons},
                        level={"error": "ERROR", "escalated": "WARNING", "needs_human": "WARNING"}.get(t.status.value),

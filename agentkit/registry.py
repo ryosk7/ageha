@@ -111,7 +111,3 @@ def aliases() -> dict[str, str]:
     """Interactive command name -> model name."""
     return {alias: m.name for m in load().values() for alias in m.aliases}
 
-
-def squash_trailer() -> str:
-    """Extra trailer for squash commits (e.g. crediting this machine's orchestrator); machine-local."""
-    return overlay().get("squash_trailer", "")

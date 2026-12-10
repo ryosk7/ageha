@@ -40,8 +40,13 @@ CO_AUTHOR_TRAILER = f"Co-authored-by: {AGENT_NAME} <{AGENT_EMAIL}>"
 
 
 def identity_args(cwd: Path) -> list[str]:
-    """Commit as the repository's configured user (the agent is credited as co-author in the message);
-    fall back to the agent identity when the repository has no user configured."""
+    """Commit as the person chosen in the settings (commit_name and commit_email, per project or overall), else
+    as the repository's configured user; the agent is credited as co-author in the message. Fall back to the
+    agent identity when neither is there."""
+    from . import settings
+    name, email = settings.get("commit_name", cwd), settings.get("commit_email", cwd)
+    if name and email:
+        return ["-c", f"user.name={name}", "-c", f"user.email={email}"]
     if git(cwd, "config", "user.email", check=False) and git(cwd, "config", "user.name", check=False):
         return []
     return ["-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}"]

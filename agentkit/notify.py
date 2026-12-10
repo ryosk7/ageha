@@ -2,9 +2,9 @@
 
 Two channels, both best effort (a failed notification never changes a task):
   * the terminal the pipeline runs in (its Rex tab): an OSC 9 desktop notification and a bell;
-  * notify_command in the machine overlay (~/.config/ageha/models.local.json), an argv list whose items may hold
-    {title} and {body}, e.g. ["curl", "-s", "-d", "{body}", "-H", "Title: {title}", "https://ntfy.example/ageha"]
-    to reach a phone. Machine-local because it names this person's own endpoint.
+  * the notify_command setting (agentkit/settings.py, per project or overall; `ageha config`), an argv list whose
+    items may hold {title} and {body}, e.g. ["curl", "-s", "-d", "{body}", "-H", "Title: {title}",
+    "https://ntfy.example/ageha"] to reach a phone. Kept on this machine because it names this person's endpoint.
 Why: needs_human waited unseen until someone looked (2026-12-10 survey: Jules, Copilot, Conductor all notify).
 """
 
@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 TIMEOUT_S = 15
 
@@ -34,11 +35,15 @@ def _command(argv: list[str], title: str, body: str) -> None:
         print(f"ageha: notification failed: {e}", file=sys.stderr)
 
 
-def send(title: str, body: str) -> None:
+def send(title: str, body: str, repo: Path | None = None) -> None:
     if os.environ.get("AGEHA_NOTIFY") == "0":
         return
-    from . import registry
+    from . import settings
     _terminal(title, body)
-    argv = registry.overlay().get("notify_command")
+    try:
+        argv = settings.get("notify_command", repo)
+    except settings.SettingsError as e:
+        print(f"ageha: notification command not read: {e}", file=sys.stderr)
+        return
     if isinstance(argv, list) and argv and all(isinstance(a, str) for a in argv):
         _command(argv, title, body)

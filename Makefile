@@ -1,5 +1,5 @@
 export AGEHA_LANG = en
-export AGEHA_TRANSLATE = 0
+export AGEHA_SETTINGS_DIR = /nonexistent/ageha-test-settings
 
 verify:
 	python3 -m py_compile agentkit/*.py agenthygiene/*.py agenttrace/*.py ageha/*.py agentoptimize/*.py hooks/*.py tests/*.py adapters/*.py bin/ageha-agent bin/automode-off

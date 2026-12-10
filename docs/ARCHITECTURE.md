@@ -65,7 +65,8 @@
 | 他社のレビュアー | `agentkit/reviewers.py` | 同じモデルの系統的な見落とし |
 | `ageha` コマンド | `ageha/` | 操作が多くて分かりにくい |
 | 進捗の表示 | `ageha watch`、`ageha/board.py`（出来事から段階を組む純粋な関数）、`ageha/tui.py`（rich） | 何が起きているか見えない |
-| 利用者に見せる文言 | `agentkit/text.py`（`say("English", ...)`）、`ageha translate` | 文言が処理に混ざる・散らばる・言語ごとのファイルを人が保守する。コードには英文を書き、表示時に利用者の言語（`AGEHA_LANG` か手元の設定の `language`）へ訳す。訳は `fit.translator` が選ぶモデル（データが手元に留まるものを優先）が作り、手元に保存して使い回す。差し込み位置が崩れた訳は使わず、訳がない間は英語で出す。`tests/test_text.py` がコードの日本語と、`say()` の第 1 引数が文字列そのものであることを検査する |
+| 利用者に見せる文言 | `agentkit/text.py`（`say()` は英語のテンプレートに値を入れるだけ） | 画面は英語だけ（2026-12-10 に決定）。実行時にモデルが訳して手元に保存する方式は、訳がレビューもテストも通らずマシンごとにずれた（pane が「パン」になった）のでやめた。利用者の言語（`language` 設定）は、エージェントが利用者に向けて書く報告や回答のプロンプトにだけ使う。`tests/test_text.py` がコードに日本語がないことを検査する |
+| 利用者の設定とオンボーディング | `agentkit/settings.py`、`ageha/onboarding.py`、`ageha config` | 言語、commit の作成者、追加の trailer、merge の既定、通知先を毎回どこかに書き散らす。初めて端末で `ageha` を使ったときに一度だけ聞き、`ageha config` で直す。プロジェクトごとの上書きは手元（`~/.config/ageha/projects/`）にだけ置き、リポジトリには入れない。判定に関わる設定（agentkit.json、policy）はここでは変えられない |
 | 実装担当の閉じ込め | `agentkit/runtimes.py`（`sandbox_settings`） | 仕様やコードに紛れた指示で、鍵を読む・外へ送る。コマンドは OS の sandbox（bubblewrap）で通信なし・書き込みは作業ツリーだけ・$HOME は読めない。Read/Edit は作業ディレクトリの外を読めない。sandbox が使えなければ実行しない |
 | テストの効き目 | `agentkit/verify.py`（`test_strength`） | 足したテストが何も確かめていない。変更のテストを元のコードに載せて検証し、通ってしまうならレビュアーに事実として渡す |
 | トークンの上限 | `agentkit.json` の `task_token_budget`、`agentkit/config.py` | 暴走したタスクが際限なく使う。超えたら `budget` で止める（作業は保存） |

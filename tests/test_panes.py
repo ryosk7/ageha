@@ -21,17 +21,6 @@ from agentkit.registry import Model  # noqa: E402
 from rich.console import Console  # noqa: E402
 
 
-_english = mock.patch.dict(os.environ, {"AGEHA_LANG": "en", "AGEHA_TRANSLATE": "0"})
-
-
-def setUpModule():
-    _english.start()
-
-
-def tearDownModule():
-    _english.stop()
-
-
 def iso(ts: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts)) + ".000Z"
 

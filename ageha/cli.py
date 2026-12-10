@@ -13,12 +13,13 @@
   ageha import                 load tasks from before the event log into it
   ageha resume ID [--spec S]   continue a stopped task's saved work (optionally with an amended spec)
   ageha setup [--check]        make this machine match the repository (launchers, model connections, hooks, venv)
+  ageha config [show|set|unset] [--project]  your settings (asked once at first run): report language, commit
+                               author, trailer, merge mode, notifications; per project with --project
   ageha council "QUESTION"     independent answers from claude / codex / agy, aggregated by evidence
   ageha compete SPEC.md [-n 2] implement a spec n times in parallel, keep the best by evidence
   ageha eval [--real [SPEC -C REPO] -k 3]  replay the regression suite (or pass^k with real agents)
   ageha deps [try NAME==VER [--apply]]  pinned dependencies; validated upgrades
   ageha models [observe [--check]]  model profiles and the cast; observe: what the records suggest changing
-  ageha translate [LANG]       translate the interface text into LANG (default: the configured language)
   ageha trace|hygiene|optimize ...   the tracing, hygiene and optimizer tools
 """
 
@@ -186,7 +187,15 @@ def main(argv: list[str] | None = None) -> int:
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return 0
+    from . import onboarding
+    if onboarding.needed(argv):
+        try:
+            onboarding.onboard()
+        except (EOFError, KeyboardInterrupt):
+            print("\nageha: the questions were skipped; they come again next time (or `ageha config`).")
     cmd, rest = argv[0], argv[1:]
+    if cmd == "config":
+        return onboarding.main(rest)
     if cmd == "run":
         return agentkit_cli.main(["run", *rest])
     if cmd == "discard":
@@ -235,9 +244,6 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "setup":
         from . import setup
         return setup.main(rest)
-    if cmd == "translate":
-        from agentkit import text
-        return text.main(rest)
     if cmd == "import":
         print(say("Imported {n} tasks into the event log.", n=events.import_legacy()))
         return 0

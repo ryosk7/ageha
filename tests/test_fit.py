@@ -10,7 +10,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from agentkit import fit, registry  # noqa: E402
+from agentkit import fit, registry, settings  # noqa: E402
 
 
 def models(**profiles) -> dict:
@@ -68,13 +68,14 @@ class ProfilesTest(unittest.TestCase):
             overlay = Path(tmp) / "o.json"
             overlay.write_text(json.dumps({"models": {"claude": {"model_id": "m-1", "aliases": ["c1"]},
                                                       "codex": {"disabled": True}}, "squash_trailer": "T: x"}))
-            env = {"AGEHA_REGISTRY": str(HERE / "models.test.json"), "AGEHA_MODELS_OVERLAY": str(overlay)}
+            env = {"AGEHA_REGISTRY": str(HERE / "models.test.json"), "AGEHA_MODELS_OVERLAY": str(overlay),
+                   "AGEHA_SETTINGS_DIR": tmp}
             with mock.patch.dict(os.environ, env):
                 ms = registry.load()
                 self.assertEqual(ms["claude"].model_id, "m-1")
                 self.assertNotIn("codex", ms)
                 self.assertEqual(registry.aliases(), {"c1": "claude"})
-                self.assertEqual(registry.squash_trailer(), "T: x")
+                self.assertEqual(settings.get("extra_trailer"), "T: x")  # its older place is still read
 
     def test_shipped_profiles_give_a_complete_team(self):
         with mock.patch.dict(os.environ, {"AGEHA_REGISTRY": str(HERE.parent / "models.json"),
