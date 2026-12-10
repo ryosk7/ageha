@@ -21,7 +21,7 @@ import sys
 
 JP_RATIO = 0.3
 MIN_LETTERS = 20
-JP = re.compile(r"[぀-ヿ㐀-鿿ｦ-ﾟ]")  # text-ok: the Japanese ranges this gate detects
+JP = re.compile("[\u3040-\u30ff\u3400-\u9fff\uff66-\uff9f]")  # kana, kanji, half-width kana
 LATIN = re.compile(r"[A-Za-z]")
 NOISE = (re.compile(r"```.*?```", re.S), re.compile(r"`[^`\n]*`"), re.compile(r"https?://\S+"),
          re.compile(r"\S*[/\\]\S*"))

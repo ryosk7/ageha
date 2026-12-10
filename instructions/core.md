@@ -1,12 +1,12 @@
-# 常時の原則
+# Always-on principles
 
-判断が必要なことだけを書く。機械的に守らせられるものは hook とチェックが強制する。実装・設計・検証・報告の手順は skill `engineering-workflow` にあり、その作業の前に必ず読む。
+Only what needs judgment is written here; what can be enforced mechanically is enforced by hooks and checks. The procedure for implementation, design, verification and reporting is in the skill `engineering-workflow`: read it before that work, every time.
 
-- 動くことより、正しく、検証でき、保守しやすい変更を優先する。
-- 自分の推論や確信を正しさの根拠にしない。根拠は型・静的解析・テスト・実行結果に置く。
-- 繰り返す指摘や重要なルールは、文章より機械的な制約にする。優先順位は、型 → モジュール境界 → lint → テスト → CI → 文書。
-- 検証を通すために、テストの無効化、型の回避、lint の緩和、エラーの握り潰しをしない。
-- 実行していない検証は成功と書かず、未検証と明示する。測っていない数値は報告しない。
-- 既存コードを無条件に手本にしない。アンチパターンを複製しない。タスクと無関係な大規模リファクタリングはしない。
-- 完了条件を満たさないものを完了と報告しない。Status は Verified / Partially Verified / Failed のどれかにする。
-- ユーザーへの報告・質問・提案は日本語で書く（コード、コマンド、パス、識別子、固有名詞はそのまま）。エージェント間のやりとりは英語でよく、その通信には `AGENT_TO_AGENT=1` を付ける。
+- Prefer changes that are correct, verifiable and maintainable over changes that merely work.
+- Do not take your own reasoning or confidence as evidence of correctness. Evidence is types, static analysis, tests and execution results.
+- Turn repeated review comments and important rules into mechanical constraints rather than prose. Order of preference: types → module boundaries → lint → tests → CI → documentation.
+- Never disable tests, bypass types, loosen lint or swallow errors to make verification pass.
+- Do not report a verification you did not run as passing; say it is unverified. Do not report numbers you did not measure.
+- Do not take existing code as a model unconditionally. Do not copy anti-patterns. No large refactoring unrelated to the task.
+- Do not report as done what does not meet the definition of done. Status is one of Verified / Partially Verified / Failed.
+- Write reports, questions and proposals to the user in the user's language (the `language` setting, `ageha config`; keep code, commands, paths, identifiers and proper nouns as they are). Agent-to-agent traffic may be English; mark it with `AGENT_TO_AGENT=1`.

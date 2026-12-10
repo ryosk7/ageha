@@ -3,62 +3,77 @@ name: agent-task
 description: How the orchestrator (claude) delegates code changes in a git repository to the implementer model through the ageha pipeline (`ageha run`, formerly agent-task) - writing the spec (front matter title/allowed_paths, Goal, Input domain, Out of scope), running it, reading typed stops, and handling each exit code (merged, contract_rejected, escalated, needs_human, error). Use whenever code inside a git repository must change.
 ---
 
-# ageha による委任
+# Delegating through ageha
 
-実装とレビューの担当は、モデルの特徴から `agentkit/fit.py` が決める（実装は安くてツールを扱えるモデル、レビューは前提を共有しない別系統の強いモデル、リスクが高い変更ではさらに別系統のモデルも）、
-merge の判定はスクリプトが行う（`~/.config/agents/agentkit/`、設計は `docs/ARCHITECTURE.md`）。
-git リポジトリ内のドキュメント以外のファイルは、Edit / Write で直接編集できない（hook `delegate_gate.py`）。シェルで回避しない。
-`agent-task` は `ageha` の旧名で、同じように動く。
+Who implements and who reviews is decided from the models' traits by `agentkit/fit.py` (the implementer: a cheap
+model that handles tools well; the reviewers: a strong model of another lineage that shares none of the
+implementer's assumptions, plus yet another lineage for risky changes). Whether to merge is decided by scripts
+(`~/.config/agents/agentkit/`; the design is `docs/ARCHITECTURE.md`).
+Files other than documentation in a git repository cannot be edited directly with Edit / Write (hook
+`delegate_gate.py`). Do not work around it with the shell. Do not hand implementation to Agent-tool subagents
+either: they run inside your session, out of the person's sight. `agent-task` is the old name of `ageha` and works
+the same way.
 
-## 手順
+## Steps
 
-1. **調査と設計**：要件、既存コード、影響範囲を調べ、設計を決める。
-2. **方向の共有**：リポジトリ直下の `AGENT_BRIEF.md`（人が書く、80 行以内）が、実装者とレビュアー全員に毎回渡る。
-   ないリポジトリでは、最初に作ることをユーザーに提案する。
-3. **仕様書**：リポジトリ外（スクラッチパッドなど）に Markdown で書く。先頭の front matter は必須。
+1. **Research and design**: find the requirements, the existing code and what the change touches; settle the design.
+2. **Shared direction**: `AGENT_BRIEF.md` at the repository root (written by a person, at most 80 lines) is given
+   to the implementer and every reviewer, every time. In a repository without one, propose writing it first.
+3. **The spec**: Markdown outside the repository (the scratchpad, for example). The front matter is required.
    ```
    ---
-   title: 1行の要約（squash commit のタイトルになる）
-   allowed_paths:      # 変更してよいファイルの glob。テストも含める。これ以外の変更は人間の判断に回る
+   title: a one-line summary (becomes the squash commit's title)
+   allowed_paths:      # globs of files that may change, tests included; any other change goes to a person
      - src/foo/**
      - tests/test_foo.py
    ---
    ```
-   本文には次を書く。実装担当は会話の文脈を持たないので、仕様書と brief だけで作業できるよう自己完結させる。
-   - **Goal**：目的と、なぜ必要か
-   - 変更箇所（パス、関数名）と期待される動作
-   - **Input domain**：現実に来る入力の範囲。**Out of scope**：扱わない入力（巨大な値、特殊な型など）。
-     レビュアーは範囲外の入力では「重大」にできない。書かないと、ありえない入力への指摘でラウンドを空費する。
-   - 受け入れ条件（入力と期待出力、実行するコマンド）
-   - 実装者に見せたくない最終確認は front matter の `acceptance:`（コマンドの一覧）に書く。実装者とレビュアーには渡らず、
-     検証の後に実行され、失敗すると番号だけが伝わる（見える評価に合わせた過剰適合を防ぐ）。
-   - やってはならないこと
-   大きさの目安は 1〜3 ファイル、150〜300 行。超えるなら分割する。2回差し戻されたら、膨らませずに分割する。
-4. **実行**：`ageha run -C <repo> spec.md` を Bash の run_in_background で実行し、完了通知を待つ。
-   Rex の中で実行すると、タスクは専用のタブで動く（進み・エージェントの操作・作業ツリーのシェル・パイプラインのログ）。
-   全体は「ageha」タブ（`ageha watch`）、1 タスクは `ageha watch ID`。呼んだ側が終わってもタスクは Rex の中で続く。
-   結果は終了コードと最後の JSON（`status`、`stop_reason`、`final_patch`）で分かる。`ageha status <id>` は次の手も示す。
-   - `0` merged：完了。merge された内容を `git show` で確認してから報告する（GitHub の場合は手元も自動で fast-forward される）。
-   - `5` contract_rejected：受け入れ条件を名指しした欠陥だけが差し戻しになる。指摘に沿って仕様を直し、再実行する。
-     一度通った仕様は記録され、同じ内容なら再レビューされない。
-   - `4` escalated：`stop_reason` を見る。`not_fixed`（前の指摘が一つも直らない）は仕様の分割か入力の範囲の追記、
-     `max_rounds` は残った指摘の分析。作業は worktree と `final.patch` に残っている。続けるなら
-     `ageha resume <id> [--spec 直した仕様]`（前の作業と残った指摘を引き継ぐ）、不要なら `ageha discard <id>`。
-     レビューが厳しすぎると判断したら、ユーザーに `ageha approve`（残った指摘を表示して確認する）を案内する。
-   - `3` needs_human：検証とレビューは通ったが、merge の方針上（テストや verify・リント・CI 設定への変更、依存関係、
-     マイグレーション、削除、範囲外の変更）人間の承認が必要。理由と差分を要約してユーザーに伝える。
-   - `1` error：`stop_reason` が `timeout`・`output_cap` ならタスクを小さく分ける。`interrupted` は中断（作業は保存済み）。
-     それ以外はログを読み、原因をユーザーに報告する。
-5. **承認はユーザーだけが行う**。`ageha approve` は人が対話端末で実行するもので、エージェントからは動かない。
-   自分で実行しようとせず、回避もしない。ユーザーには、自分の端末（Rex のペインなど）で `ageha approve` を実行すると、
-   日本語の要約が出て y / N / q で答えられることを伝える。
-6. **報告**：skill `engineering-workflow` の「11. 実装結果の報告形式」で報告する。合わせて次を含める。
-   - 誰が何をしたか（どのモデルが実装したか、独立したレビュアーの判定、決定的チェックの結果）
-   - merge されたかどうか、止まったならその種類
-   - レビューで出た指摘
-7. **その他の道具**：同じ小さな仕様を 2 回並行で実装して良い方を残すなら `ageha compete spec.md`（選ぶのは記録された
-   根拠で、LLM ではない）。設計の判断で意見が欲しいときは `ageha council "質問" --context ファイル`（会社の違うエージェントが
-   独立に答え、根拠で集約する。egress のあるモデルには秘密を含めない。手元から出さないなら `--private`）。
-8. **再発防止**：`ageha stats` で繰り返し出るレビュー指摘を、`ageha optimize run` で週次の指標を確認する。
-   3回以上出た種類は、lint ルール、型、テストにできないかユーザーに提案する。採用するかはユーザーが決める。
-   直した失敗は `evals/cases` に事例として加える（`ageha eval` が `make verify` で毎回再生する）。
+   The body says the following. The implementer has none of the conversation's context, so the spec and the
+   brief must be enough to do the work.
+   - **Goal**: what it is for, and why it is needed
+   - where it changes (paths, function names) and the expected behaviour
+   - **Input domain**: the inputs that really occur. **Out of scope**: inputs it does not handle (huge values,
+     odd types...). A reviewer cannot call a finding on an out-of-scope input blocking; without these, rounds are
+     wasted on inputs that never come.
+   - acceptance criteria (inputs and expected outputs, commands to run)
+   - final checks the implementer must not see go in the front matter's `acceptance:` (a list of commands). The
+     implementer and reviewers never get them; they run after verification, and a failure reports only its
+     number (this keeps the work from overfitting to a visible check).
+   - what must not be done
+   A good size is 1-3 files, 150-300 lines; split anything larger. After two rejections, split rather than grow.
+4. **Run it**: `ageha run -C <repo> spec.md` with Bash's run_in_background, then wait for the notification.
+   Inside Rex the task runs in a tab of its own: its progress, the agents' actions, a shell in the worktree, the
+   pipeline's log, and the implementer itself as an interactive Claude Code session in a pane (when its config
+   trusts the worktree: `ageha setup`). `ageha watch` lists every agent at work (tasks and Claude Code subagents):
+   Enter shows one's actions and thoughts, `t` / `p` jump to its tab or pane, `i` types an instruction to the
+   implementer. `ageha watch ID` shows one task. The task keeps going in Rex when its caller ends.
+   The outcome is the exit code and the last JSON (`status`, `stop_reason`, `final_patch`); `ageha status <id>`
+   also gives the next step.
+   - `0` merged: done. Check what was merged with `git show` before reporting (on GitHub the local branch is
+     fast-forwarded too).
+   - `5` contract_rejected: only defects that name an acceptance criterion send a spec back. Fix the spec as the
+     findings say and run it again. A spec that passed once is recorded; the same text is not reviewed again.
+   - `4` escalated: read `stop_reason`. `not_fixed` (none of the earlier findings got fixed): split the spec or
+     state the input domain. `max_rounds`: analyse the findings left. The work stays in the worktree and in
+     `final.patch`. To go on, `ageha resume <id> [--spec amended spec]` (carries the work and the open findings
+     over); otherwise `ageha discard <id>`. If the review seems too strict, point the person to `ageha approve`
+     (it shows the open findings and asks).
+   - `3` needs_human: verification and review passed, but the merge policy wants a person (changes to tests,
+     verify, lint or CI settings, dependencies, migrations, deletions, out-of-scope changes). Summarise the
+     reasons and the diff for the person.
+   - `1` error: for `stop_reason` `timeout` or `output_cap`, make the task smaller. `interrupted` means it was
+     stopped (the work is saved). Otherwise read the logs and report the cause.
+5. **Only the person approves.** `ageha approve` is run by a person at an interactive terminal; it does not run for
+   agents. Do not try to run it and do not work around it. Tell the person that running `ageha approve` in their
+   own terminal (a Rex pane, for example) shows a summary and takes y / N / q.
+6. **Report** in the format of `engineering-workflow`, "11. Reporting the result", and include:
+   - who did what (which model implemented, the independent reviewers' verdicts, the deterministic checks)
+   - whether it merged, and if it stopped, which kind of stop
+   - the findings raised in review
+7. **Other tools**: to implement one small spec twice in parallel and keep the better, `ageha compete spec.md`
+   (the choice is made on recorded evidence, not by an LLM). For a second opinion on a design decision,
+   `ageha council "question" --context FILE` (agents from different companies answer independently; the answers
+   are aggregated by evidence; never include secrets for models with egress; `--private` keeps it on this machine).
+8. **Prevent recurrence**: `ageha stats` shows review findings that keep coming back; `ageha optimize run` the
+   weekly metrics. For a kind seen three times or more, propose a lint rule, a type or a test; the person decides.
+   Add each fixed failure to `evals/cases` as a case (`ageha eval` replays them in every `make verify`).

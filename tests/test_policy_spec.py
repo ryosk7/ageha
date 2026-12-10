@@ -62,7 +62,7 @@ class PolicyTest(unittest.TestCase):
     def test_updating_an_expected_value_is_fine(self):
         # regression: PR #2 (2026-12-09) changed a displayed text and its expected string; that needed no human
         d = ("diff --git a/test_calc.py b/test_calc.py\n--- a/test_calc.py\n+++ b/test_calc.py\n"
-             "@@ -1,2 +1,2 @@\n-        self.assertIn(\"discarded\", out)\n+        self.assertIn(\"破棄しました\", out)\n")
+             "@@ -1,2 +1,2 @@\n-        self.assertIn(\"discarded\", out)\n+        self.assertIn(\"discarded the task\", out)\n")
         self.assertEqual(reasons([Change("M", "test_calc.py")], d), [])
 
     def test_tautologies_and_lost_test_cases_are_not_fine(self):

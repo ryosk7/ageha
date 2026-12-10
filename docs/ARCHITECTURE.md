@@ -1,163 +1,185 @@
-# ageha アーキテクチャ v5
+# ageha architecture v5
 
-2026-12-09 時点。v2（ベストプラクティス調査）を土台に、同日の実測した失敗から直し（v3）、設計の目標まで実装し（v4）、モデルを特徴で扱う形に作り替えたもの（v5）。
-エージェント向けの短い要約は `AGENT_BRIEF.md`（実装者とレビュアーの全員に毎回渡される）。
+As of 2026-12-09. Built on v2 (a survey of best practices), fixed against the failures measured that day (v3),
+implemented up to the design goals (v4), and reworked to treat models by their traits (v5).
+The short summary for agents is `AGENT_BRIEF.md` (given to the implementer and every reviewer, every time).
 
-## 目的
-個人の開発機で、特徴の異なる複数のモデルを、それぞれが最も力を出せる役割で組み合わせて、
-**人が承認するだけで、正しく検証された小さな変更が継続的に入る**状態を作る。
-量ではなく、検証できる品質と、失敗から仕組みが良くなることを優先する。
+## Purpose
+On one person's development machine, combine several models with different traits, each in the role it does best,
+so that **small, correctly verified changes keep landing, with a person only approving**.
+Verifiable quality, and a system that improves from its failures, come before volume.
 
-## 役割
-| 誰 | 役割 |
+## Roles
+| Who | Role |
 |---|---|
-| ユーザー | 方向を決める。判定の仕組みに触る変更を承認する（承認できるのはユーザーだけ） |
-| Claude（orchestrator） | 調査、設計、仕様、タスクの分割。結果を読んで次の手を決める |
-| 実装担当のモデル | 1タスクを実装する。誰が担うかは特徴から決まる（下の「モデルと特徴」） |
-| レビュー担当のモデル（リスクが高いときは別の系統のモデルも） | 仕様に照らして差分を検証する |
-| 実行による関門（`make verify`） | 合否の主な根拠 |
+| The person | Sets the direction. Approves changes to what produces the verdicts (only they can approve) |
+| Claude (orchestrator) | Research, design, specs, splitting tasks. Reads the results and decides the next step |
+| The implementer model | Implements one task. Which model is chosen from the traits (see "Models and traits") |
+| The reviewer models (another lineage too when the risk is high) | Check the diff against the spec |
+| The execution gate (`make verify`) | The main evidence for pass or fail |
 
-## 流れ（1タスク）
+## Flow (one task)
 ```
-仕様 ─► 仕様のレビュー（一度通った仕様は再レビューしない）
-     ─► 実装 ─► 検証（make verify）─► レビュー ─► 判断の関数 ─┬► merge（自動、または承認待ち）
-                     ▲                                               ├► 次のラウンド
-                     └──────────── 指摘を渡す ◄──────────────────────┴► 打ち切り（理由の種類つき）
+spec ─► spec review (a spec that passed once is not reviewed again)
+     ─► implement ─► verify (make verify) ─► review ─► decision function ─┬► merge (automatic, or waiting for approval)
+                         ▲                                                  ├► next round
+                         └─────────── findings handed back ◄────────────────┴► stop (with a typed reason)
 ```
-すべての出来事は、追記専用の出来事ログ（SQLite）に記録する。状態と次の手は、ログから導く。
+Every event goes into an append-only event log (SQLite). State and the next step are derived from the log.
 
-## 原則
-1. **合否の根拠は実行結果**。LLM のレビューは補助。レビュアーの意見が揃ったことは合格の理由にならない。
-2. **方向を共有する**。実装者とレビュアーには、仕様だけでなく、プロジェクトの短い要約（`AGENT_BRIEF.md`）を毎回渡す。
-   仕様には「なぜ（Goal）」と「入力の範囲（Input domain）」と「範囲外（Out of scope）」を書く。
-3. **重大な指摘には、現実の失敗が要る**。「重大」は、仕様の入力の範囲で実際に起きる失敗と、その再現方法を示せた指摘だけ。
-   それ以外（ありえない入力、好み、仕様にない要求）は「軽微」として記録する（2026-12-09、巨大な整数や特殊な型への
-   指摘で3ラウンドが空回りし、コードが不要に重くなった）。
-4. **仕様のレビューは安定させる**。差し戻せるのは、受け入れ条件を名指しできる欠陥（確かめられない、矛盾、目的に必要な要件の
-   欠落、危険）だけ。ほかは助言。一度通った仕様は、ハッシュで記録して再レビューしない（同じ仕様が通ったり 10 件で差し戻されたり
-   した）。
-5. **タスクは小さく**。目安は 1〜3 ファイル、150〜300 行、20 分以内。実装担当の得意な大きさ（`good_diff_lines`）を超えない（約 700 行のタスクは指摘が減らずに打ち切られた）。
-6. **作業は捨てない**。どんな止まり方でも、差分を保存し、止まった理由を種類つきで記録する。「実行中」のまま放置しない。
-7. **直っていく限り続け、直らないときだけ早く止める**。2ラウンド目以降のレビューは、前のラウンドの重大な指摘それぞれが直ったかを
-   判定する（`previous`）。一つでも直っていれば、新しい指摘が出ても次のラウンドへ進む。一つも直っていなければ止める（`not_fixed`）。
-   件数だけで判断すると、直したうえで新しい指摘が見つかった前進まで止めてしまった（2026-12-09）。
-8. **モデルの弱点は特徴として書き、方針が補う**。たとえば「思考が止まらない」（`thinking_runaway`）モデルには思考量の上限を
-   かける（上限なしでは 16k トークンを思考に使い切って何も書けなかった）。名前で分岐するコードは書かない。
-9. **部品には存在理由を書く**。どのモデルの、どの弱点を補うかを書き、モデルが変わったら外せるか確かめる。
-10. **人が判断するのは、判定を作るものの変更だけ**。merge の方針とその入力（`policy.py`、`verify.py`、`spec.py`、`task.py`、
-   `reviewers.py`、`fit.py`、`models.json`、`agentkit.json`）、検証の入口（`Makefile`、`evals/**`）、関門の hook、回帰テストが
-   使う偽のエージェント、ユーザーの指示。それ以外は検証と独立したレビューを通れば自動で merge する。既存のテストは、期待値が
-   仕様に合わせて変わってよい。テストケースやアサーションが減る、常に真になる、import が差し替わる、skip が足されるときだけ
-   人が見る（行が変わったことだけで止めると、表示を変える仕様で毎回人が呼ばれた。2026-12-09、PR #2）。方針が変わったら
-   `ageha recheck` が承認待ちのタスクを今の方針で判定し直す（人の承認の代わりにはならない）。merge の直前に main が進んで
-   rebase が衝突したら、作業を新しい main に載せ、衝突の印を残したまま実装担当に解かせる（続けて衝突したときだけ人が見る）。
+## Principles
+1. **The verdict rests on execution results.** LLM review is an aid. Reviewers agreeing is no reason to pass.
+2. **Share the direction.** Besides the spec, the implementer and the reviewers get the project's short summary
+   (`AGENT_BRIEF.md`) every time. A spec states "why" (Goal), the input domain (Input domain) and what is out of
+   scope (Out of scope).
+3. **A blocking finding needs a real failure.** "Blocking" is only a finding that shows a failure that really occurs
+   within the spec's input domain, with a way to reproduce it. Anything else (impossible inputs, taste, demands
+   not in the spec) is recorded as minor. (2026-12-09: findings about huge integers and odd types spun three
+   rounds and made the code needlessly heavy.)
+4. **Keep spec review stable.** A spec can be sent back only for a defect that names an acceptance criterion (not
+   checkable, contradictory, missing a requirement the goal needs, dangerous). Everything else is advice. A spec
+   that passed once is recorded by hash and not reviewed again (the same spec once passed and once came back with
+   ten findings).
+5. **Small tasks.** About 1-3 files, 150-300 lines, under 20 minutes; never beyond the size the implementer
+   handles well (`good_diff_lines`). (A ~700-line task stopped with its findings never going down.)
+6. **Never discard work.** However a task stops, the diff is saved and the reason recorded with its type. Nothing
+   is left "running".
+7. **Keep going while things get fixed; stop early only when nothing does.** From round 2 on, the review judges
+   whether each blocking finding of the previous round was fixed (`previous`). If even one was, the task goes to
+   the next round even with new findings. If none was, it stops (`not_fixed`). Judging by counts alone stopped
+   real progress where fixes surfaced new findings (2026-12-09).
+8. **Model weaknesses are written as traits, and the policy compensates.** For example a model whose thinking
+   does not stop (`thinking_runaway`) gets a thinking budget (without one it spent all 16k tokens thinking and
+   wrote nothing). No code branches on model names.
+9. **Every part states why it exists**: which weakness of which model it compensates. When models change, check
+   whether it can go.
+10. **A person judges only changes to what produces the verdicts**: the merge policy and its inputs (`policy.py`,
+   `verify.py`, `spec.py`, `task.py`, `reviewers.py`, `fit.py`, `models.json`, `agentkit.json`), the entry points of
+   verification (`Makefile`, `evals/**`), the gate hooks, the fake agents the regression tests use, and the
+   person's instructions. Everything else merges automatically once verification and an independent review pass.
+   Expected values in existing tests may change with the spec; a person looks only when test cases or assertions
+   disappear, become always true, imports are swapped or skips are added (stopping on any changed line called a
+   person for every spec that changed a displayed text; 2026-12-09, PR #2). When the policy changes, `ageha
+   recheck` re-judges waiting tasks under the current policy (it does not replace a person's approval). When main
+   moves just before the merge and the rebase conflicts, the work is put on the new main with the conflict markers
+   left in and the implementer resolves them (a person looks only if it conflicts again).
 
-## 部品
-| 部品 | 場所 | 補う弱点 |
+## Parts
+| Part | Where | Weakness it compensates |
 |---|---|---|
-| 仕様の解析 | `agentkit/spec.py` | 曖昧な依頼 |
-| 仕様のレビューと記録 | `agentkit/agents.py`, `agentkit/pins.py` | 実装前の欠陥、レビューの判定のばらつき |
-| 実装と検証のループ | `agentkit/task.py` | 一発では正しく書けない |
-| 判断の関数 | `agentkit/decide.py` | 空回り、同じ指摘の繰り返し |
-| 出来事ログ | `agentkit/events.py` | 状態の食い違い、途中で止まった記録の欠落 |
-| 止まり方の記録と差分の保存 | `agentkit/task.py`, `agentkit/store.py` | 作業の喪失 |
-| merge の方針 | `agentkit/policy.py`, `.agent-policy.json` | 判定の仕組みへの自己改変 |
-| 他社のレビュアー | `agentkit/reviewers.py` | 同じモデルの系統的な見落とし |
-| `ageha` コマンド | `ageha/` | 操作が多くて分かりにくい |
-| 進捗の表示 | `ageha watch`、`ageha/board.py`（出来事から段階を組む純粋な関数）、`ageha/tui.py`（rich） | 何が起きているか見えない |
-| 利用者に見せる文言 | `agentkit/text.py`（`say()` は英語のテンプレートに値を入れるだけ） | 画面は英語だけ（2026-12-10 に決定）。実行時にモデルが訳して手元に保存する方式は、訳がレビューもテストも通らずマシンごとにずれた（pane が「パン」になった）のでやめた。利用者の言語（`language` 設定）は、エージェントが利用者に向けて書く報告や回答のプロンプトにだけ使う。`tests/test_text.py` がコードに日本語がないことを検査する |
-| 利用者の設定とオンボーディング | `agentkit/settings.py`、`ageha/onboarding.py`、`ageha config` | 言語、commit の作成者、追加の trailer、merge の既定、通知先を毎回どこかに書き散らす。初めて端末で `ageha` を使ったときに一度だけ聞き、`ageha config` で直す。プロジェクトごとの上書きは手元（`~/.config/ageha/projects/`）にだけ置き、リポジトリには入れない。判定に関わる設定（agentkit.json、policy）はここでは変えられない |
-| 実装担当の閉じ込め | `agentkit/runtimes.py`（`sandbox_settings`） | 仕様やコードに紛れた指示で、鍵を読む・外へ送る。コマンドは OS の sandbox（bubblewrap）で通信なし・書き込みは作業ツリーだけ・$HOME は読めない。Read/Edit は作業ディレクトリの外を読めない。sandbox が使えなければ実行しない |
-| テストの効き目 | `agentkit/verify.py`（`test_strength`） | 足したテストが何も確かめていない。変更のテストを元のコードに載せて検証し、通ってしまうならレビュアーに事実として渡す |
-| トークンの上限 | `agentkit.json` の `task_token_budget`、`agentkit/config.py` | 暴走したタスクが際限なく使う。超えたら `budget` で止める（作業は保存） |
-| 人への通知 | `agentkit/notify.py` | 判断待ちに誰も気づかない。タブの端末への通知と、手元の設定の `notify_command`（スマホなど） |
-| Rex のタスクごとのタブ | `agentkit/rexui.py` | 進みを見に行く手間、終わったタブが残る、呼んだ側のセッションが終わるとタスクも止まる |
-| 実装担当の対話ペイン | `agentkit/panes.py`、`agentkit/pane_exec.py` | 実装中に考えていることが見えない、途中で指示を出せない。Rex の中では実装担当を対話型の Claude Code としてタスクのタブのペインで動かす。最初のメッセージが指示、Stop hook の記録で完了を知り、pid で終える。権限はヘッドレスと同じで、許可外は聞かずに断る（`dontAsk`）。設定が作業ツリーを信頼していないとき（`ageha setup` が信頼を付ける）、Rex の外、指示が長すぎるときはヘッドレスに戻る |
-| 動いているエージェントの一覧 | `ageha watch`（`ageha/fleet.py` がデータとキー、`ageha/tui.py` が描画） | どのエージェントが何をしているか見えない、見に行く・指示する手間。タスクと Claude Code のサブエージェントを並べ、Enter で行動と思考の小窓、`t` タブ、`p` ペイン、`i` で実装担当のペインへ一行送る。サブエージェントは親セッションの中で動くので、見るだけ |
-| 作業ツリーの置き場所 | `agentkit/worktrees.py`（bare リポジトリでは workmux） | 作業ツリーが見えない場所に散る |
-| トレースの週次レポート | `agentoptimize/` | 無駄が見えない |
-| 観測 | Langfuse（`agenttrace/`） | 判断には使わない、観測だけ |
-| 隠した受け入れ検査 | 仕様の `acceptance`（`agentkit/verify.py`） | 見える評価に合わせた過剰適合 |
-| 途中からの再開 | `ageha resume`（`agentkit/task.py`） | 止まった作業のやり直し |
-| 編集ごとの点検 | `hooks/edit_check.py`（実装できるモデルの設定の PostToolUse） | 構文の誤りに何ターンも後で気づく |
-| ハーネスの回帰テスト | `evals/cases`, `ageha eval`（`make verify` に含む） | 直した失敗の再発、最適化による自己採点 |
-| 合議 | `ageha council`（LangGraph、SQLite で再開可能） | 一つのモデルの思い込み |
-| 競争実装 | `ageha compete` | 一回の実装のばらつき |
-| モデルの特徴 | `models.json`, `~/.config/ageha/models.local.json`, `agentkit/registry.py` | モデルへの依存がコードに散る |
-| 特徴から振る舞いを導く方針 | `agentkit/fit.py`（純粋な関数） | 役割と設定の決め打ち |
-| 接続のアダプター | `agentkit/runtimes.py`, `adapters/anthropic_proxy.py`, `bin/ageha-agent` | CLI ごとの違いが全体に漏れる |
-| 環境の再現と依存の固定 | `ageha setup`, `ageha deps`, `deps.json` | 手作業の設定、確かめていない更新 |
-| 改善の提案 | `ageha optimize propose` | 計測が改善につながらない |
+| Spec parsing | `agentkit/spec.py` | Vague requests |
+| Spec review and pinning | `agentkit/agents.py`, `agentkit/pins.py` | Defects before implementation; review verdicts that vary |
+| Implement-and-verify loop | `agentkit/task.py` | Nobody writes it right in one go |
+| Decision function | `agentkit/decide.py` | Spinning, the same finding over and over |
+| Event log | `agentkit/events.py` | State that disagrees; missing records of tasks that stopped midway |
+| Typed stops and saved diffs | `agentkit/task.py`, `agentkit/store.py` | Lost work |
+| Merge policy | `agentkit/policy.py`, `.agent-policy.json` | The system changing its own verdicts |
+| Reviewers from other companies | `agentkit/reviewers.py` | One model's systematic blind spots |
+| The `ageha` command | `ageha/` | Too many operations, hard to follow |
+| Progress views | `ageha watch`, `ageha/board.py` (pure functions that build steps from events), `ageha/tui.py` (rich) | Not seeing what is happening |
+| Interface text | `agentkit/text.py` (`say()` only fills an English template) | The interface is English only (decided 2026-12-10). Model translations made at run time and kept on each machine went unreviewed and drifted ("pane" became "bread"), so they were dropped. The person's language (`language` setting) is used only in prompts whose answer the person reads (reports, answers). `tests/test_text.py` checks there is no Japanese in code |
+| The person's settings and onboarding | `agentkit/settings.py`, `ageha/onboarding.py`, `ageha config` | Language, commit author, extra trailer, default merge mode and notifications scattered around. Asked once, the first time `ageha` runs in a terminal; changed with `ageha config`. Per-project overrides live only on this machine (`~/.config/ageha/projects/`), never in a repository. Settings that decide verdicts (agentkit.json, the policy) cannot be changed here |
+| Confining the implementer | `agentkit/runtimes.py` (`sandbox_settings`) | Instructions hidden in a spec or code making it read keys or send data out. Commands run in an OS sandbox (bubblewrap): no network, writes only in the worktree, no reads of $HOME. Read/Edit cannot read outside the working directory. Without a sandbox it does not run |
+| Test strength | `agentkit/verify.py` (`test_strength`) | Added tests that check nothing. The change's tests run against the original code; if they still pass, the reviewers are told as a fact |
+| Token budget | `task_token_budget` in `agentkit.json`, `agentkit/config.py` | A runaway task spending without limit. Over budget it stops with `budget` (the work is saved) |
+| Notifying the person | `agentkit/notify.py` | Nobody noticing a task waiting for them. A notification to the tab's terminal and the person's `notify_command` setting (a phone, for example) |
+| A Rex tab per task | `agentkit/rexui.py` | Having to go and look; finished tabs left behind; the task dying with its caller's session |
+| The implementer in a pane | `agentkit/panes.py`, `agentkit/pane_exec.py` | Not seeing what the implementer thinks; no way to tell it something midway. Inside Rex the implementer runs as an interactive Claude Code session in a pane of the task's tab: the first message is the instruction, the Stop hook's record says it is done, and it is ended by pid. Same permissions as headless, refusing anything else without asking (`dontAsk`). Falls back to headless when its config does not trust the worktree (`ageha setup` adds that), outside Rex, or when the prompt is too long |
+| The agents at work | `ageha watch` (`ageha/fleet.py` data and keys, `ageha/tui.py` drawing) | Not seeing which agent does what; the effort of going to look or to tell it something. Lists tasks and Claude Code subagents; Enter opens a detail view of actions and thoughts, `t` jumps to the tab, `p` to the pane, `i` types one line to the implementer's pane. Subagents run inside their parent session, so they can only be watched |
+| Where worktrees live | `agentkit/worktrees.py` (workmux for bare repositories) | Worktrees scattered out of sight |
+| Weekly trace report | `agentoptimize/` | Waste nobody sees |
+| Observation | Langfuse (`agenttrace/`) | For observing only, never for verdicts |
+| Hidden acceptance checks | the spec's `acceptance` (`agentkit/verify.py`) | Overfitting to the visible checks |
+| Resuming | `ageha resume` (`agentkit/task.py`) | Redoing stopped work from scratch |
+| Checks on every edit | `hooks/edit_check.py` (PostToolUse in the configs of models that implement) | Noticing a syntax error many turns later |
+| Regression tests of the harness | `evals/cases`, `ageha eval` (part of `make verify`) | Fixed failures coming back; optimization grading itself |
+| Council | `ageha council` (LangGraph, resumable with SQLite) | One model's assumptions |
+| Competing implementations | `ageha compete` | The variance of a single implementation |
+| Model traits | `models.json`, `~/.config/ageha/models.local.json`, `agentkit/registry.py` | Model dependencies scattered through the code |
+| A policy that derives behaviour from traits | `agentkit/fit.py` (pure functions) | Hard-coded roles and settings |
+| Connection adapters | `agentkit/runtimes.py`, `adapters/anthropic_proxy.py`, `bin/ageha-agent` | Differences between CLIs leaking everywhere |
+| Reproducible environment and pinned dependencies | `ageha setup`, `ageha deps`, `deps.json` | Manual setup; unchecked updates |
+| Improvement proposals | `ageha optimize propose` | Measurements that never lead to improvements |
 
-## モデルと特徴
-モデルはどこで動いていても同じものとして扱う。違いは特徴だけで、ハーネスは特徴から振る舞いを決める。
-- **特徴（`models.json`）**：推論の強さ（reasoning）、的外れな差し戻しの少なさ（calibration）、構造化出力の信頼性
-  （structured）、ツール操作の上手さ（tool_use）、出力の上限、確実に仕上げられる差分の大きさ（good_diff_lines）、
-  同時に処理できる数（concurrency）、費用（cost）、思考が止まらない癖（thinking_runaway）、系統（family）。
-  値は観測や実測に基づき、その根拠を `observed` に書く。
-- **接続**：実行方式（claude-code、codex-cli、agy-cli）、コマンド、モデル ID、Anthropic 互換のサーバー（endpoint）。
-  マシン固有の値（アドレス、サーバーが出すモデル ID、設定ディレクトリ、別名、データが外に出るか＝egress）は
-  `~/.config/ageha/models.local.json` に書き、公開リポジトリには入れない。
-- **方針（`agentkit/fit.py`）**：実装は、ツールを扱える中で最も安いモデル。仕様とコードのレビューは、推論が強く
-  calibration の高いモデルで、実装担当と違う系統を優先する（同じ系統は盲点が重なる）。リスクが高い変更では、まだいない
-  系統から一つずつ追加のレビュアーを選ぶ。合議は系統ごとに最良の一つ。呼び出しの設定（思考量の上限、差分の上限、
-  並列数）も特徴から決める。
-- **秘密**：egress のあるモデルには、送ってよいものだけを送る（`ageha council --private` は手元から出ないモデルだけ）。
-- **pass^k**：`ageha eval --real` は、既定の probe（`evals/probe/spec.md`）を新しい小さなリポジトリで k 回実行し、全部 merge できたか
-  と、そのときの配役を `~/.local/state/ageha/pass-k.jsonl` に記録する。定期実行は上書きファイルに
-  `"pass_k": {"on_calendar": "Sun 03:00", "k": 3}` を書いたときだけ `ageha setup` が systemd のタイマーを入れる（本物の
-  モデルを呼ぶので opt-in）。
-- **記録からの見直し**：`ageha models observe` がタスクの記録からモデルごとの実績（重大な指摘のうち根拠不足だった割合、使えな
-  かったレビュー、止まり方、収束した/しなかった差分の大きさ）を集め、`models.json` の見直し案を根拠つきで出す。書き換えは
-  しない。`models.json` は配役を決めるので、変更には人の承認が要る（merge の方針の判定対象）。
-- コードにモデル名を書かないことは `tests/test_no_model_names.py` が検査する。新しいモデルは `models.json` に特徴を
-  書くだけで使えるようにする。
+## Models and traits
+A model is treated the same wherever it runs. Only its traits differ, and the harness derives behaviour from them.
+- **Traits (`models.json`)**: reasoning strength (reasoning), few off-target rejections (calibration), reliability of
+  structured output (structured), skill with tools (tool_use), the output cap, the diff size it reliably finishes
+  (good_diff_lines), how many it handles at once (concurrency), cost, thinking that does not stop
+  (thinking_runaway), lineage (family). Values come from observation or measurement, with the grounds in
+  `observed`.
+- **Connection**: runtime (claude-code, codex-cli, agy-cli), command, model id, an Anthropic-compatible server
+  (endpoint). Machine-specific values (addresses, the model id a server serves, config directory, aliases, whether
+  data leaves the machine = egress) go in `~/.config/ageha/models.local.json`, never in the public repository.
+- **Policy (`agentkit/fit.py`)**: the implementer is the cheapest model that handles tools. Spec and code review
+  go to a model with strong reasoning and high calibration, preferring a lineage other than the implementer's
+  (the same lineage shares blind spots). For risky changes, one more reviewer from each lineage not yet present.
+  The council takes the best of each lineage. Call settings (thinking budget, diff limit, parallelism) also come
+  from the traits.
+- **Secrets**: models with egress get only what may be sent (`ageha council --private` uses only models that keep
+  the data on this machine).
+- **pass^k**: `ageha eval --real` runs the default probe (`evals/probe/spec.md`) k times in a fresh small
+  repository and records whether every run merged, and the cast, in `~/.local/state/ageha/pass-k.jsonl`.
+  Scheduled runs are opt-in (they call real models): only when the overlay file has
+  `"pass_k": {"on_calendar": "Sun 03:00", "k": 3}` does `ageha setup` install a systemd timer.
+- **Review from the records**: `ageha models observe` collects each model's record from the tasks (the share of
+  blocking findings without grounds, unusable reviews, how tasks stopped, the diff sizes that did and did not
+  converge) and proposes changes to `models.json` with the evidence. It writes nothing: `models.json` decides the
+  cast, so changing it needs a person's approval (it is judged by the merge policy).
+- `tests/test_no_model_names.py` checks that no model names are written in code. A new model becomes usable by
+  writing its traits into `models.json`.
 
-## 出来事ログ
-`~/.local/state/agent-task/events.db`、テーブル `events(task_id, seq, ts, type, payload)`。追記のみ。
-種類：`task_started`, `contract_reviewed`, `contract_pinned`, `implemented`, `verified`, `reviewed`, `decided`,
-`stopped`, `merged`, `needs_human`, `approved`, `discarded`, `synced`, `imported`。`task.json` は表示用の写しで、正はログ。
+## Event log
+`~/.local/state/agent-task/events.db`, table `events(task_id, seq, ts, type, payload)`, append-only.
+Types: `task_started`, `contract_reviewed`, `contract_pinned`, `implemented`, `verified`, `reviewed`, `decided`,
+`stopped`, `merged`, `needs_human`, `approved`, `discarded`, `synced`, `imported`. `task.json` is a copy for
+display; the log is the source of truth.
 
-## 止まり方の種類
-`contract_rejected`（仕様を直す）、`not_fixed`（前の指摘が一つも直らない）、`no_progress`（判定がないときの予備：指摘が減らない）、
-`oscillation`（同じ指摘の繰り返し）、`held`（`ageha compete` の候補として保留）、
-`max_rounds`、`timeout`（エージェントの時間切れ）、`output_cap`（出力の上限）、`agent_error`、`interrupted`（シグナル）、
-`stale`（プロセスが消えた）、`gate_failure`（rebase 衝突など）。
-どれも差分を `tasks/<id>/final.patch` に保存し、worktree とブランチを残す。止まったタスクは `ageha resume` で続けるか、
-`ageha approve`（残った指摘を表示して確認する）で人が引き取る。
+## Kinds of stop
+`contract_rejected` (fix the spec), `not_fixed` (none of the previous findings was fixed), `no_progress` (the
+fallback when there is no judgement: findings do not go down), `oscillation` (the same finding again and again),
+`held` (kept as a candidate of `ageha compete`), `max_rounds`, `timeout` (the agent ran out of time), `output_cap`
+(the output cap), `agent_error`, `interrupted` (a signal), `stale` (the process vanished), `gate_failure` (a rebase
+conflict, for example), `budget` (the token budget).
+Every one saves the diff to `tasks/<id>/final.patch` and keeps the worktree and the branch. A stopped task is
+continued with `ageha resume`, or taken over by a person with `ageha approve` (it shows the open findings and asks).
 
-## やらないこと
-- 複数ラウンドの議論、レビュアーの合意だけでの合格、外部の根拠なしの自己修正。
-- 指摘のたびに膨らむ仕様（2回差し戻されたら分割する）。
-- LLM に書かせた長い文脈ファイル（`AGENT_BRIEF.md` は人が書き、80 行以内に保つ）。
+## What it does not do
+- Multi-round debates, passing on reviewer agreement alone, self-correction without outside evidence.
+- Specs that grow with every finding (split after two rejections).
+- Long context files written by an LLM (`AGENT_BRIEF.md` is written by a person and kept within 80 lines).
 
-## 合議と改善の流れ
-- 合議：同じ質問を、会社の違うエージェントにそれぞれ独立に答えさせ（互いの答えは見せない）、判定役が匿名・順不同で読み、
-  根拠のある主張を重く見て結論、全員が支持した点、意見が分かれた点とその決め手をまとめる。多数決や複数ラウンドの議論はしない。
-- 改善：`ageha optimize run`（週次の計測）→ `propose`（根拠つきの提案を仕様として書くだけ）→ 人が選んで `ageha run`。
-  検証に回帰テストが含まれ、`evals/**` と判定の仕組みは人の承認なしに変えられないので、最適化は自分の採点を変えられない。
+## Council and improvement
+- Council: the same question is answered independently by agents from different companies (none sees the others'
+  answers); a judge reads them anonymised and in random order, weighs the claims with evidence, and writes the
+  conclusion, what everyone supported, where they disagreed and what decided it. No majority vote, no multi-round
+  debate.
+- Improvement: `ageha optimize run` (weekly measurement) → `propose` (only writes evidence-backed proposals as
+  specs) → a person picks one and runs `ageha run`. Verification includes the regression tests, and `evals/**` and
+  the verdict machinery cannot change without a person's approval, so optimization cannot change its own grading.
 
-## これから
-| 段階 | 内容 |
+## Roadmap
+| Stage | Content |
 |---|---|
-| 済 | 思考の上限、仕様レビューの判定の絞り込み、方向の共有、レビューの基準、仕様の記録、捨てない、出来事ログと判断の関数、`ageha` コマンド（承認、進捗、merge 後の同期、再開）、隠した受け入れ検査、指摘ごとの収束判定、編集ごとの点検、回帰テスト集、合議、競争実装、エージェントの登録、`ageha setup` / `deps`、改善の提案 |
-| 済（v5） | モデルを特徴で扱う（`models.json`、`fit`、接続のアダプター）、`ageha models observe`（見直し案は月次の hygiene レポートに載る）、pass^k の定期計測の仕組み（`ageha eval --real` の既定の probe と履歴、上書きファイルの `pass_k` で有効にするタイマー） |
-| 済（2026-12-09） | bare リポジトリへの移行（`~/dev/ageha/.bare`、worktree は `main` と `foundation`、`~/.config/agents` は `main` への symlink） |
-| 済（2026-12-09） | pass^k の定期計測（毎週日曜 03:00、k=3） |
-| 済（2026-12-09） | 見せ方と作業場所：rich の画面（`ageha watch` は全体、`ageha watch ID` はタスクの段階ごとの進み、`--feed` はエージェントの操作）、Rex のタスクごとのタブ（進み・操作・作業ツリーのシェル、結果をタブ名に出し、merge したら閉じる）、bare リポジトリでは workmux が作業ツリーを作る（`~/dev/<repo>/<タスク>`、`workmux list` に出る） |
-| 済（2026-12-09） | タスクを Rex の中で動かす：Rex の中では `ageha run` がパイプラインそのものを新しいタブで動かし、`rex wait` で待って結果を受け取る。タスクはタブの中で見え、タブを閉じれば止まり（作業は保存）、呼んだ側（エージェントのセッション）が終わっても続く。呼んだ側がいなくなった merge 済みのタスクは自分のタブを閉じる |
-| 済（2026-12-10） | 実装担当を対話ペインで動かし、`ageha watch` を選んで見て・飛んで・指示できる一覧にした（サブエージェントも載る） |
-| 済（2026-12-10） | 他のハーネスの調査（Claude・Codex・Gemini の独立調査）から、実装担当の閉じ込め、テストの効き目の測定、タスクごとのトークン上限、判断待ちの通知 |
-| 次 | 定期計測と `ageha models observe` の結果を見て、models.json の値を実測で直していく |
+| Done | Thinking budget, narrower spec-review verdicts, shared direction, review criteria, spec pinning, never discarding, the event log and decision function, the `ageha` command (approve, progress, post-merge sync, resume), hidden acceptance checks, per-finding convergence, checks on every edit, the regression suite, council, competing implementations, agent registration, `ageha setup` / `deps`, improvement proposals |
+| Done (v5) | Models by traits (`models.json`, `fit`, connection adapters), `ageha models observe` (proposals appear in the monthly hygiene report), scheduled pass^k (the default probe and history of `ageha eval --real`, a timer enabled by `pass_k` in the overlay file) |
+| Done (2026-12-09) | Moved to a bare repository (`~/dev/ageha/.bare`, worktrees `main` and `foundation`, `~/.config/agents` a symlink to `main`) |
+| Done (2026-12-09) | Scheduled pass^k (Sundays 03:00, k=3) |
+| Done (2026-12-09) | Views and workplaces: rich screens (`ageha watch` for everything, `ageha watch ID` for one task's steps, `--feed` for the agents' actions), a Rex tab per task (progress, actions, a shell in the worktree; the outcome in the tab's name; closed once merged), worktrees made by workmux for bare repositories (`~/dev/<repo>/<task>`, listed by `workmux list`) |
+| Done (2026-12-09) | Tasks run inside Rex: there `ageha run` starts the pipeline itself in a new tab and waits for the result with `rex wait`. The task is visible in its tab, stops when the tab is closed (the work is saved), and keeps going when its caller (an agent's session) ends. A merged task whose caller is gone closes its own tab |
+| Done (2026-12-10) | The implementer runs in an interactive pane, and `ageha watch` became a list you can select, look into, jump from and instruct (subagents included) |
+| Done (2026-12-10) | English-only interface; the person's settings with a one-time onboarding and `ageha config`, per project on this machine |
+| Done (2026-12-10) | From a survey of other harnesses (independent surveys by Claude, Codex and Gemini): confining the implementer, measuring test strength, a token budget per task, notifying when a task waits for a person |
+| Next | Correct the values in models.json with measurements, from the scheduled runs and `ageha models observe` |
 
-### bare リポジトリへの移行の手順
-実行中のタスク（`ageha status` で running）がないときに行う。hook と launcher は `~/.config/agents` を指しているので、そのパスは
-symlink として残す。
-1. `git clone --bare ~/.config/agents ~/dev/ageha/.bare`、`echo 'gitdir: ./.bare' > ~/dev/ageha/.git`、
-   `git -C ~/dev/ageha config remote.origin.url https://github.com/ryosk7/ageha.git`、
+### Moving to a bare repository
+Do it while no task is running (`ageha status` shows none running). Hooks and launchers point at
+`~/.config/agents`, so that path stays as a symlink.
+1. `git clone --bare ~/.config/agents ~/dev/ageha/.bare`, `echo 'gitdir: ./.bare' > ~/dev/ageha/.git`,
+   `git -C ~/dev/ageha config remote.origin.url https://github.com/ryosk7/ageha.git`,
    `git -C ~/dev/ageha config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`
-2. `git -C ~/dev/ageha worktree add main main`、foundation などの作業用ブランチも同じように worktree にする
+2. `git -C ~/dev/ageha worktree add main main`; make worktrees of working branches such as foundation the same way
 3. `mv ~/.config/agents ~/.config/agents.old && ln -s ~/dev/ageha/main ~/.config/agents`
-4. 機械ローカルで追跡していないファイル（`langfuse.env` など）を `agents.old` から移す。`ageha setup --check` が全部 OK で、
-   `make verify` が通ることを確かめる
-5. 古いタスクの worktree は `agents.old` の `.git` を指しているので、`ageha discard` で片付けてから `agents.old` を消す
+4. Move untracked machine-local files (`langfuse.env`, for example) over from `agents.old`. Check that
+   `ageha setup --check` is all OK and `make verify` passes
+5. Worktrees of old tasks point at the `.git` of `agents.old`; clear them with `ageha discard`, then remove `agents.old`

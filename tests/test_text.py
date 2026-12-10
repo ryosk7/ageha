@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from agentkit import settings, text  # noqa: E402
 
 CODE_DIRS = ("agentkit", "ageha", "agentoptimize", "agenttrace", "agenthygiene", "hooks", "adapters", "bin")
-JAPANESE = re.compile(r"[぀-ヿ㐀-䶿一-鿿！-｠]")
+JAPANESE = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff01-\uff60]")  # kana, kanji, full-width
 
 
 def code_files() -> list[Path]:
@@ -35,7 +35,7 @@ class CodeTest(unittest.TestCase):
     def test_no_japanese_in_code(self):
         hits = [f"{f.relative_to(ROOT)}:{i}: {line.strip()[:80]}"
                 for f in code_files() for i, line in enumerate(f.read_text(errors="replace").splitlines(), 1)
-                if JAPANESE.search(line) and "text-ok" not in line]
+                if JAPANESE.search(line)]
         self.assertEqual(hits, [], "Japanese in code (the interface is English):\n" + "\n".join(hits))
 
 

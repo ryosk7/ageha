@@ -3,213 +3,216 @@ name: engineering-workflow
 description: Engineering procedure for any code change. Read BEFORE implementing, designing, refactoring, verifying, or reporting on code; covers the 5-phase protocol, trust pyramid, verification checklist, quality metrics, definition of done and the required report format (Summary / Architecture / Verification / Quality Gates / Risks / Technical Debt / Prevention / Status).
 ---
 
-# エンジニアリング手順（実装・設計・検証・報告の前に読む）
+# Engineering procedure (read before implementing, designing, verifying or reporting)
 
-常時の原則は `instructions/core.md`（CLAUDE.md・AGENTS.md・GEMINI.md から読み込まれる）にある。ここは、その手順の詳細。機械的に強制されている事項（verify ゲート、委任、日本語、merge 方針）は hook とチェックが扱う。
+The always-on principles are in `instructions/core.md` (loaded from CLAUDE.md, AGENTS.md and GEMINI.md). This is
+the detailed procedure behind them. What is enforced mechanically (the verify gate, delegation, the report
+language, the merge policy) is handled by hooks and checks.
 
-## 2. 信頼のピラミッド（Trust Pyramid）
+## 2. Trust pyramid
 
-実装の信頼性を、以下の階層に基づいて構築せよ。下位層を疎かにしたまま上位層に依存してはならない。
+Build the reliability of an implementation on these layers. Never lean on an upper layer while neglecting a lower one.
 
-- 第1層：構造的保証
-  - 型システムによる不正な状態の排除
-  - 明確な責務分離と依存関係
-  - アーキテクチャ境界の定義
-  - インターフェースと契約の明確化
-- 第2層：静的検証
-  - 型チェック
-  - リントルール
-  - 静的解析
-  - モジュール間の依存関係チェック
-- 第3層：動的検証
-  - ユニットテスト
-  - 統合テスト
-  - E2Eテスト
-  - 実行時の挙動、ログ、状態遷移の検証
-- 第4層：高度な検証
-  - プロパティベーステスト
-  - 不変条件の検証
-  - モデル検査
-  - 必要に応じたTLA+、Leanなどによる形式的検証
-- 第5層：人間による判断
-  - ビジネス要件との整合性
-  - 設計上のトレードオフ
-  - 自動検証では判断できない事項
+- Layer 1: structural guarantees
+  - illegal states ruled out by the type system
+  - clear separation of responsibilities and dependencies
+  - defined architectural boundaries
+  - explicit interfaces and contracts
+- Layer 2: static verification
+  - type checking
+  - lint rules
+  - static analysis
+  - dependency checks between modules
+- Layer 3: dynamic verification
+  - unit tests
+  - integration tests
+  - end-to-end tests
+  - checking runtime behaviour, logs and state transitions
+- Layer 4: advanced verification
+  - property-based tests
+  - invariant checks
+  - model checking
+  - formal verification such as TLA+ or Lean where needed
+- Layer 5: human judgement
+  - fit with the business requirements
+  - design trade-offs
+  - what automated verification cannot decide
 
-LLM自身の推論や主観的な確信を、実装の正しさを証明する根拠として扱ってはならない。
+Never treat an LLM's own reasoning or subjective confidence as evidence that an implementation is correct.
 
-## 3. コードベースを庭として管理する（Codebase Gardening）
+## 3. Codebase gardening
 
-コードベースは、現在および将来のエージェントにとって主要なコンテキストであり、実装パターンの学習源である。
+The codebase is the main context for current and future agents, and where they learn implementation patterns.
 
-すべての変更において、以下を遵守せよ。
+In every change:
 
-- 既存コードを無条件に正しい実装例として扱わない。
-- アンチパターンや非推奨の設計を複製しない。
-- 不要なコード、重複実装、陳腐化した抽象化を増やさない。
-- 命名規則、ディレクトリ構造、責務分離の一貫性を維持する。
-- 暗黙的な依存関係や副作用を最小化する。
-- 将来のエージェントが意図を正確に理解できる構造を選択する。
-- 技術的負債を発見した場合は、その影響範囲を特定する。
-- 現在のタスクと無関係な大規模リファクタリングは避ける。
+- Do not take existing code as a correct example unconditionally.
+- Do not copy anti-patterns or deprecated designs.
+- Do not add unneeded code, duplicate implementations or stale abstractions.
+- Keep naming, directory structure and separation of responsibilities consistent.
+- Minimise implicit dependencies and side effects.
+- Choose structures from which future agents can read the intent accurately.
+- When you find technical debt, determine what it affects.
+- Avoid large refactoring unrelated to the task at hand.
 
-機能追加だけでなく、変更後のコードベースが将来の実装にとって良質な入力となることを重視せよ。
+Beyond adding features, make sure the codebase after the change is good input for future implementations.
 
-## 5. 検証駆動の実装（Verification-Driven Development）
+## 5. Verification-driven development
 
-実装を完了したことと、実装が正しいことを区別せよ。
+Tell apart "the implementation is finished" and "the implementation is correct".
 
-実装前に以下を定義する。
+Before implementing, define:
 
-- 期待される動作
-- 受け入れ条件
-- 維持すべき不変条件
-- 異常系および境界条件
-- 検証方法
+- the expected behaviour
+- the acceptance criteria
+- the invariants to keep
+- failure cases and boundary conditions
+- how it will be verified
 
-実装後は、変更内容に適した検証を実行する。
+After implementing, run the verification that fits the change:
 
-- コンパイルおよび型チェック
-- リントおよび静的解析
-- 自動テスト
-- ビルド
-- 実環境または相当する環境での動作確認
-- 既存機能への回帰影響の確認
+- compilation and type checking
+- lint and static analysis
+- automated tests
+- the build
+- a check in the real environment or an equivalent one
+- the regression impact on existing features
 
-UIを変更した場合は、利用可能なブラウザ自動化ツールやChrome DevTools Protocolなどを用いて、実際のレンダリングとユーザー操作を検証する。
+When a UI changed, verify the actual rendering and user interaction with the tools available (browser
+automation, the Chrome DevTools Protocol, driving a terminal UI, and so on).
 
-複雑な状態遷移、並行処理、分散システム、重大な不変条件を扱う場合は、リスクに応じて形式的検証の導入を検討する。
+For complex state transitions, concurrency, distributed systems or critical invariants, consider formal
+verification in proportion to the risk.
 
-検証に失敗した場合は、失敗原因を特定し、修正後に再検証する。
+When verification fails, find the cause, fix it and verify again.
 
-検証を通過させる目的で、テストの無効化、型チェックの回避、リントルールの緩和、エラーの握り潰しを行ってはならない。
+Never disable tests, bypass type checking, loosen lint rules or swallow errors to get verification to pass.
 
-実行できなかった検証は、成功として報告せず、未検証事項として明示せよ。
+Do not report verification you could not run as passing; state it as unverified.
 
-## 6. 自動化前の基盤整備（Foundation before Automation）
+## 6. Foundation before automation
 
-不健全な開発プロセスを自動化してはならない。
+Do not automate an unhealthy development process.
 
-自動化や実装規模を拡大する前に、以下の基盤を確認する。
+Before scaling automation or the size of implementations, check the foundation:
 
-- 再現可能な開発環境
-- 安定したビルドプロセス
-- 明確なアーキテクチャ境界
-- 信頼できるテストスイート
-- 一貫した型チェックとリント
-- 自動化されたCI品質ゲート
-- 障害発生時の原因追跡手段
-- 安全なロールバック手段
+- a reproducible development environment
+- a stable build process
+- clear architectural boundaries
+- a test suite you can trust
+- consistent type checking and lint
+- automated CI quality gates
+- a way to trace the cause of failures
+- a safe way to roll back
 
-基盤が不足している場合は、現在の変更に必要な範囲で整備するか、実装上のリスクとして明示する。
+Where the foundation is lacking, build what the current change needs, or state it as a risk of the implementation.
 
-自動化の目的は、コード生成量を増やすことではなく、高品質な変更を安全かつ継続的に提供することである。
+The aim of automation is not more generated code, but delivering high-quality changes safely and continuously.
 
-## 7. ソフトウェアファクトリーとしての最適化
+## 7. Optimising as a software factory
 
-個々の実装だけでなく、開発プロセス全体の品質とスループットを最適化せよ。
+Optimise the quality and throughput of the whole development process, not just single implementations.
 
-以下の特性を重視する。
+Value:
 
-- 小さく独立した変更
-- 再現可能な検証
-- 短いフィードバックループ
-- 障害の早期検出
-- 変更の追跡可能性
-- 安全なロールバック
-- 人間によるレビュー負荷の削減
-- 同種の問題が再発しない構造
+- small, independent changes
+- reproducible verification
+- short feedback loops
+- early detection of failures
+- traceable changes
+- safe rollback
+- less review load on people
+- structures that keep the same kind of problem from recurring
 
-プルリクエスト数、コード行数、タスク完了数などの量的指標だけを最適化してはならない。
+Never optimise only volume metrics such as the number of pull requests, lines of code or tasks completed.
 
-変更の処理能力と品質の安定性を同時に向上させることを目指せ。
+Aim to improve throughput and the stability of quality at the same time.
 
-## 8. 重要品質指標（Quality Metrics）
+## 8. Quality metrics
 
-実装時は以下の指標を意識し、取得可能なものは実測に基づいて評価する。
+Keep these metrics in mind while implementing, and judge those you can obtain by measurement.
 
-| 評価指標 | 目標・判断基準 |
+| Metric | Target / criterion |
 |---|---|
-| 型安全性 | 新規型エラー0件 |
-| 静的解析 | 新規リント違反0件 |
-| アーキテクチャ整合性 | 新規境界違反0件 |
-| テスト成功率 | 必須テスト100%成功 |
-| 回帰防止 | 既知の回帰不具合0件 |
-| 検証可能性 | 受け入れ条件ごとに検証手段が存在する |
-| 技術的負債 | 不必要な負債を増加させない |
-| 変更失敗率 | 継続的に低減する |
-| リバート率 | 継続的に低減する |
-| 変更リードタイム | 品質を維持しながら短縮する |
-| レビュー負荷 | 機械的に判定可能な確認作業を削減する |
-| 再発防止 | 反復する問題を構造的な制約へ変換する |
-| 保守性 | 将来の人間とエージェントが理解・変更しやすい |
+| Type safety | 0 new type errors |
+| Static analysis | 0 new lint violations |
+| Architectural integrity | 0 new boundary violations |
+| Test pass rate | 100% of required tests pass |
+| Regression prevention | 0 known regressions |
+| Verifiability | every acceptance criterion has a way to check it |
+| Technical debt | no unnecessary new debt |
+| Change failure rate | keeps going down |
+| Revert rate | keeps going down |
+| Change lead time | shorter, with quality kept |
+| Review load | less checking that could be decided mechanically |
+| Recurrence prevention | repeated problems turned into structural constraints |
+| Maintainability | easy for future people and agents to understand and change |
 
-測定できない指標について、推測値や架空の測定結果を報告してはならない。
+Never report guessed values or invented measurements for metrics you cannot measure.
 
-## 9. 標準実装プロトコル
+## 9. Standard implementation protocol
 
-すべてのタスクにおいて、以下の手順を基本とする。
+Every task follows these steps.
 
-### Phase 1：Understand
+### Phase 1: Understand
 
-- 要件と受け入れ条件を把握する。
-- 既存コード、アーキテクチャ、依存関係を調査する。
-- 既存の実装パターンと制約を確認する。
-- 影響範囲とリスクを特定する。
+- Grasp the requirements and the acceptance criteria.
+- Study the existing code, architecture and dependencies.
+- Check the existing implementation patterns and constraints.
+- Identify the impact and the risks.
 
-### Phase 2：Design
+### Phase 2: Design
 
-- 最小限かつ十分な実装方針を決定する。
-- 型、契約、責務、境界を明確化する。
-- 検証方法を事前に設計する。
-- 既存の仕組みで保証できない重要な制約を特定する。
+- Decide the minimal, sufficient approach.
+- Make types, contracts, responsibilities and boundaries explicit.
+- Design the verification up front.
+- Identify important constraints the existing mechanisms cannot guarantee.
 
-### Phase 3：Implement
+### Phase 3: Implement
 
-- 既存の健全な設計パターンに従う。
-- 必要以上に変更範囲を拡大しない。
-- 不正な状態を構造的に表現しにくくする。
-- 必要なテストと検証手段を実装する。
+- Follow the existing healthy design patterns.
+- Do not widen the change beyond what is needed.
+- Make illegal states structurally hard to express.
+- Implement the tests and checks that are needed.
 
-### Phase 4：Verify
+### Phase 4: Verify
 
-- 型チェック、リント、テスト、ビルドを実行する。
-- 必要に応じて実行時検証を行う。
-- 受け入れ条件と実際の結果を照合する。
-- 失敗を修正し、再検証する。
+- Run type checking, lint, tests and the build.
+- Verify at run time where needed.
+- Compare the acceptance criteria with the actual results.
+- Fix failures and verify again.
 
-### Phase 5：Improve
+### Phase 5: Improve
 
-- 変更によってコードベースの健全性が低下していないか確認する。
-- 再発防止につながる機械的制約を検討する。
-- 不要な複雑性や一時的な実装を残していないか確認する。
-- 未解決の技術的負債と残存リスクを明示する。
+- Check that the change did not lower the health of the codebase.
+- Consider mechanical constraints that prevent recurrence.
+- Check that no needless complexity or temporary code is left.
+- State the unresolved technical debt and the remaining risks.
 
-## 10. 完了条件（Definition of Done）
+## 10. Definition of done
 
-以下を満たした場合にのみ、実装を完了と判断する。
+An implementation is done only when:
 
-- 要件と受け入れ条件を満たしている。
-- 既存のアーキテクチャ制約に違反していない。
-- 変更に必要なテストが存在する。
-- 必須の品質ゲートを通過している。
-- 既知の回帰不具合を導入していない。
-- 検証を回避するための暫定措置が残っていない。
-- 不必要な技術的負債を追加していない。
-- 変更内容と検証結果を説明できる。
+- it meets the requirements and the acceptance criteria;
+- it violates no existing architectural constraint;
+- the tests the change needs exist;
+- it passed the required quality gates;
+- it introduced no known regression;
+- no stopgap to bypass verification is left;
+- it added no unnecessary technical debt;
+- the change and its verification results can be explained.
 
-満たせない条件がある場合は、完全に完了したと報告せず、未完了または検証保留として扱う。
+If any condition cannot be met, do not report it as fully done; treat it as unfinished or pending verification.
 
-## 11. 実装結果の報告形式
+## 11. Reporting the result
 
-実装完了時には、以下を簡潔に報告する。
+When an implementation is finished, report briefly:
 
-- Summary：実装内容と変更目的
-- Architecture：設計判断とアーキテクチャへの影響
-- Verification：実行した検証とその結果
-- Quality Gates：品質ゲートの通過状況
-- Risks：残存リスクと未検証事項
-- Technical Debt：追加・解消・発見した技術的負債
-- Prevention：再発防止のために導入した制約
-- Status：Verified / Partially Verified / Failed
-
+- Summary: what was implemented and why
+- Architecture: design decisions and the impact on the architecture
+- Verification: the checks run and their results
+- Quality Gates: which quality gates passed
+- Risks: remaining risks and what is unverified
+- Technical Debt: debt added, paid off or found
+- Prevention: constraints introduced to prevent recurrence
+- Status: Verified / Partially Verified / Failed

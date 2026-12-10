@@ -228,7 +228,7 @@ class CliTest(Home):
     def test_review_writes_pending_report_with_read_only_agent(self):
         self.memory_file("m")
         fake = self.home / "bin/fakeclaude"
-        fake.write_text(f"#!/bin/sh\necho \"$@\" > {self.home}/argv\ncat > {self.home}/prompt\necho '## 提案\n- 維持'\n")
+        fake.write_text(f"#!/bin/sh\necho \"$@\" > {self.home}/argv\ncat > {self.home}/prompt\necho '## Proposals\n- keep as is'\n")
         fake.chmod(0o755)
         self.env["AGENT_HYGIENE_CLAUDE"] = str(fake)
         r = self.cli("review")
@@ -237,7 +237,7 @@ class CliTest(Home):
         self.assertIn("--disallowedTools Edit,Write", argv)
         self.assertIn(str(self.mem / "m.md"), (self.home / "prompt").read_text())
         report = Path((self.home / "state/pending").read_text())
-        self.assertIn("維持", report.read_text())
+        self.assertIn("keep as is", report.read_text())
         notice = subprocess.run([sys.executable, str(ROOT / "hooks/hygiene_notice.py")], capture_output=True,
                                 text=True, env=self.env)
         self.assertIn("unread memory review proposal", json.loads(notice.stdout)["hookSpecificOutput"]["additionalContext"])
