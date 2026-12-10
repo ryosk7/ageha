@@ -3,7 +3,7 @@
 ageha is a personal agent harness. Models of different families take the roles their traits fit (models.json,
 agentkit/fit.py): one implements small tasks, independent reviewers check them;
 deterministic checks (`make verify`) are the main evidence; only the user approves changes to the gates.
-Full design (Japanese): docs/ARCHITECTURE.md.
+Full design: docs/ARCHITECTURE.md.
 
 What good work looks like here:
 - Code names roles and reads model traits; it never names a model (tests/test_no_model_names.py).
@@ -12,7 +12,8 @@ What good work looks like here:
 - Tests are unittest, run from `tests/` and `hooks/`; they never touch the network, the real state dirs
   (~/.local/state/...) or the real Langfuse. Use temp dirs and the existing fixtures/fakes.
 - State files are written atomically (temp file + os.replace). Facts go to the event log (agentkit/events.py).
-- User-facing text is Japanese; code, identifiers, logs and agent-to-agent text are English.
+- Everything in the repository is English: code, interface text, logs, docs. Only reports an agent writes for
+  the person use their language (the `language` setting).
 - Never weaken or skip tests, lint, type checks, the verify entrypoint or the regression cases in evals/.
 
 For reviewers:
