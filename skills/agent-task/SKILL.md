@@ -53,7 +53,12 @@ the same way.
      fast-forwarded too).
    - `5` contract_rejected: only defects that name an acceptance criterion send a spec back. Fix the spec as the
      findings say and run it again. A spec that passed once is recorded; the same text is not reviewed again.
-   - `4` escalated: read `stop_reason`. `not_fixed` (none of the earlier findings got fixed): split the spec or
+   - `4` escalated, `stop_reason` `spec_conflict`: a reviewer showed that the spec contradicts itself, so no
+     implementation can pass. Redesign, do not retry: read the conflicting findings (both sides are in
+     `evidence`), decide which requirement gives way or what replaces both, and write the amended spec. If the
+     redesign changes what the person asked for (behaviour they would notice), ask them first; otherwise go on.
+     Then `ageha resume <id> --spec <amended spec>`: the saved work and the open findings carry over.
+   - `4` escalated, other reasons: read `stop_reason`. `not_fixed` (none of the earlier findings got fixed): split the spec or
      state the input domain. `max_rounds`: analyse the findings left. The work stays in the worktree and in
      `final.patch`. To go on, `ageha resume <id> [--spec amended spec]` (carries the work and the open findings
      over); otherwise `ageha discard <id>`. If the review seems too strict, point the person to `ageha approve`
