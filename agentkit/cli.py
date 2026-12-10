@@ -72,7 +72,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="agent-task", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("spec", type=Path)
+    r.add_argument("spec", type=Path, nargs="?")
     r.add_argument("-C", dest="dir", type=Path, default=Path("."))
     r.add_argument("--base")
     r.add_argument("--mode", choices=["local", "remote"],
@@ -88,6 +88,12 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     if a.cmd == "run":
+        if a.spec is None:
+            print("ageha run needs a spec file: ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|remote]\n"
+                  "A spec is Markdown with front matter (title, allowed_paths) and Goal / Input domain / Out of scope sections.\n"
+                  "How to write one: skills/agent-task/SKILL.md (usually the orchestrator writes it and runs this for you).",
+                  file=sys.stderr)
+            return 2
         try:
             s = specmod.parse(a.spec.read_text())
         except (OSError, specmod.SpecError) as e:
