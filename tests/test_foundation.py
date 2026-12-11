@@ -334,11 +334,11 @@ class PipelineFoundationTest(RepoFixture):
         self.assertEqual(self.calls("contract"), 2)
 
     def test_brief_from_the_base_commit_reaches_every_agent(self):
-        (self.repo / "AGENT_BRIEF.md").write_text("BRIEF-MARKER: keep it small.\n")
+        (self.repo / "AGENTS.md").write_text("BRIEF-MARKER: keep it small.\n")
         self.git("add", "-A")
         self.git("commit", "-qm", "brief")
         # the implementer rewrites the brief; reviewers must still see the base version
-        self.script("implement-1.sh", "echo 'TAMPERED' > AGENT_BRIEF.md; echo '# x' >> calc.py\n")
+        self.script("implement-1.sh", "echo 'TAMPERED' > AGENTS.md; echo '# x' >> calc.py\n")
         rc, r = self.run_task()
         self.assertEqual(rc, 3, r)  # changing the brief is not in allowed_paths: routed to a human
         for kind in ("contract", "implement", "review"):

@@ -17,7 +17,7 @@ the same way.
 ## Steps
 
 1. **Research and design**: find the requirements, the existing code and what the change touches; settle the design.
-2. **Shared direction**: `AGENT_BRIEF.md` at the repository root (written by a person, at most 80 lines) is given
+2. **Shared direction**: `AGENTS.md` at the repository root (written by a person, at most 80 lines) is given
    to the implementer and every reviewer, every time. In a repository without one, propose writing it first.
 3. **The spec**: Markdown outside the repository (the scratchpad, for example). The front matter is required.
    ```
