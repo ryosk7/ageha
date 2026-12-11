@@ -37,9 +37,13 @@ Every event goes into an append-only event log (SQLite). State and the next step
    not in the spec) is recorded as minor. (2026-12-09: findings about huge integers and odd types spun three
    rounds and made the code needlessly heavy.)
 4. **Keep spec review stable.** A spec can be sent back only for a defect that names an acceptance criterion (not
-   checkable, contradictory, missing a requirement the goal needs, dangerous). Everything else is advice. A spec
-   that passed once is recorded by hash and not reviewed again (the same spec once passed and once came back with
-   ten findings).
+   checkable, contradictory, missing a requirement the goal needs, dangerous), and it must quote the spec
+   verbatim (checked). Everything else is advice. A spec that passed once is recorded by hash and not reviewed
+   again (the same spec once passed and once came back with ten findings). **Spec defects are repaired inside the
+   task** (v6, docs/design/lifecycle.md): the architect model amends the spec as a new revision, keeping the
+   title, Goal, Guarantees and Must not (it may add to them, never remove; checked), and the review answers each
+   issue as resolved or not; a later pass may block only on text the amendment changed. The loop goes on while a
+   pass resolves something (2026-12-10..11: 32 of 72 tasks had ended at the spec review, one spec took 17 tasks).
 5. **Small tasks.** About 1-3 files, 150-300 lines, under 20 minutes; never beyond the size the implementer
    handles well (`good_diff_lines`). (A ~700-line task stopped with its findings never going down.)
 6. **Never discard work.** However a task stops, the diff is saved and the reason recorded with its type. Nothing
@@ -131,12 +135,12 @@ A model is treated the same wherever it runs. Only its traits differ, and the ha
 
 ## Event log
 `~/.local/state/agent-task/events.db`, table `events(task_id, seq, ts, type, payload)`, append-only.
-Types: `task_started`, `contract_reviewed`, `contract_pinned`, `implemented`, `verified`, `reviewed`, `decided`,
-`stopped`, `merged`, `needs_human`, `approved`, `discarded`, `synced`, `imported`. `task.json` is a copy for
+Types: `task_started`, `contract_reviewed`, `contract_pinned`, `spec_amended`, `spec_amendment_refused`,
+`implemented`, `verified`, `reviewed`, `decided`, `stopped`, `merged`, `needs_human`, `approved`, `discarded`, `synced`, `imported`. `task.json` is a copy for
 display; the log is the source of truth.
 
 ## Kinds of stop
-`contract_rejected` (fix the spec), `not_fixed` (none of the previous findings was fixed), `no_progress` (the
+`contract_rejected` (the architect could not get the spec accepted: revise it and resume), `not_fixed` (none of the previous findings was fixed), `no_progress` (the
 fallback when there is no judgement: findings do not go down), `oscillation` (the same finding again and again),
 `held` (kept as a candidate of `ageha compete`), `max_rounds`, `timeout` (the agent ran out of time), `output_cap`
 (the output cap), `agent_error`, `interrupted` (a signal), `stale` (the process vanished), `gate_failure` (a rebase

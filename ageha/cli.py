@@ -122,9 +122,10 @@ def cmd_models(argv: list[str]) -> int:
               + (say(", stays local") if not m.egress else ""))
     cast = fit.team(models, registry.roles())
     second = fit.second_opinions(models, cast.reviewer, cast.implementer)
-    print("\n" + say("Current cast: implementer {implementer}, spec review {contract}, code review {reviewer}, "
-                     "extra reviewers {second}, council {council}",
-                     implementer=cast.implementer.name, contract=cast.contract.name, reviewer=cast.reviewer.name,
+    print("\n" + say("Current cast: implementer {implementer}, spec review {contract}, spec amendment {architect}, "
+                     "code review {reviewer}, extra reviewers {second}, council {council}",
+                     implementer=cast.implementer.name, contract=cast.contract.name,
+                     architect=cast.architect.name if cast.architect else say("none"), reviewer=cast.reviewer.name,
                      second=", ".join(m.name for m in second) or say("none"),
                      council=", ".join(m.name for m in fit.council(models))))
     return 0

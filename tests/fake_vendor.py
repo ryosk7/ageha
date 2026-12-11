@@ -4,6 +4,8 @@
 FAKE_VENDOR=codex|agy. Per call number n, FAKE_DIR may hold:
   <vendor>-review-<n>.json   the review to return (default: approve, no findings)
   <vendor>-review-<n>.sh     shell run in the reviewer's cwd first
+  <vendor>-architect-<n>.json  the spec amendment to return when asked as the architect (default: an invalid one,
+                             empty allowed_paths, so the amendment is refused)
   <vendor>-fail              exit 1 (e.g. not logged in)
 Records argv, cwd and prompt as <vendor>-argv-<n>.json / <vendor>-cwd-<n> / <vendor>-prompt-<n>.txt.
 """
@@ -41,6 +43,9 @@ if "member of a council" in prompt:  # ageha council: an independent answer
     review = json.loads(f.read_text()) if f.exists() else {
         "answer": f"{vendor} answer", "claims": [{"claim": f"{vendor} claim", "evidence": "none",
                                                   "confidence": 0.5, "how_to_verify": "test"}]}
+elif "you are the ARCHITECT in agent-task" in prompt:  # the architect (lifecycle/S1)
+    f = d / f"{vendor}-architect-{n}.json"
+    review = json.loads(f.read_text()) if f.exists() else {"allowed_paths": [], "body": "", "answers": []}
 else:
     f = d / f"{vendor}-review-{n}.json"
     review = json.loads(f.read_text()) if f.exists() else {"verdict": "approve", "findings": []}

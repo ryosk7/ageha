@@ -309,9 +309,11 @@ class ContractDecisionIntegrationTest(RepoFixture):
         self.git("commit", "-qm", "ledger")
         self.spec.write_text(self.spec.read_text().replace("---\n\n", "areas: [chat]\n---\n\n", 1))
         self.script("contract-1.json", json.dumps({"agree": False, "issues": [
-            {"kind": "decision_conflict", "criterion": "D-0001", "detail": "the spec adds a chat subcommand"}]}))
-        rc, r = self.run_task()
-        self.assertEqual(r["status"], "contract_rejected", r)
+            {"kind": "decision_conflict", "criterion": "D-0001", "quote": "Add div(a, b).",
+             "detail": "the spec adds a chat subcommand"}]}))
+        rc, r = self.run_task()  # the fake architect's default amendment is refused: the spec stops for a revision
+        self.assertEqual((r["status"], r["stop_reason"]), ("escalated", "contract_rejected"), r)
+        self.assertIn("D-0001", r["message"])
 
 
 ENTRY = "---\nid: {id}\ndate: 2026-12-10\narea: chat\nstatus: active\nbuilt: none\n---\nx\n"

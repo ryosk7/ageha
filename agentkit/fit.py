@@ -15,6 +15,7 @@ from .registry import Model
 NEEDS = {
     "implement": {"tool_use": 2},
     "contract": {"reasoning": 3, "structured": 2},
+    "architect": {"reasoning": 3, "structured": 2},
     "review": {"reasoning": 3, "structured": 2},
     "judge": {"reasoning": 3, "structured": 2},
     "propose": {"reasoning": 3, "structured": 2},
@@ -26,7 +27,7 @@ class NoModel(SystemExit):
     pass
 
 
-TEAM_ROLES = ("implement", "contract", "review")
+TEAM_ROLES = ("implement", "contract", "review", "architect")
 
 
 def _check_roles(roles: dict[str, str] | None) -> None:
@@ -137,6 +138,7 @@ class Team:
     implementer: Model
     contract: Model
     reviewer: Model
+    architect: Model | None = None  # amends the spec inside the task (lifecycle/S1); None: no model can
 
 
 def team(models: dict[str, Model], roles: dict[str, str] | None = None) -> Team:
@@ -146,4 +148,8 @@ def team(models: dict[str, Model], roles: dict[str, str] | None = None) -> Team:
     impl = pinned["implement"] or implementer(models)
     contract = pinned["contract"] or judge("contract", models)
     reviewer = pinned["review"] or judge("review", models, avoid_family=impl.family)
-    return Team(impl, contract, reviewer)
+    architect = pinned["architect"]
+    if architect is None and able("architect", models):
+        # the architect answers the contract reviewer's findings: another family judges its amendments
+        architect = judge("architect", models, avoid_family=contract.family)
+    return Team(impl, contract, reviewer, architect)

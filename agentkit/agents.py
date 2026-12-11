@@ -83,6 +83,10 @@ DECISIONS or does not serve the PURPOSE OF THIS STEP given above ("decision_conf
 decision id or "purpose"); "criterion" quotes or names it.
 Everything else, including extra edge cases and wording, is "advice" (non-blocking; it is passed to the
 implementer, which may ignore it).
+"quote": copy, verbatim, the part of the spec the issue is about (for missing_for_goal, the Goal or requirement
+that needs the missing part). An issue whose quote is not in the spec cannot block.
+List every blocking issue you find in this one pass: an architect answers them all at once, and a later pass may
+block only on text the amendment changed.
 
 SPEC:
 {spec}"""
@@ -180,7 +184,55 @@ CONTRACT_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
                                       "properties": {"kind": {"enum": ["untestable", "contradictory", "missing_for_goal",
                                                                         "unsafe", "decision_conflict", "advice"]},
                                                       "criterion": {"type": "string"},
+                                                      "quote": {"type": "string"},
                                                       "detail": {"type": "string"}}}}}}
+CONTRACT_SCHEMA["properties"]["issues"]["items"]["required"] = ["kind", "criterion", "quote", "detail"]
+CONTRACT_PREVIOUS = {"type": "object", "additionalProperties": False, "required": ["id", "status", "evidence"],
+                     "properties": {"id": {"type": "string"}, "status": {"enum": ["resolved", "unresolved"]},
+                                    "evidence": {"type": "string"}}}
+CONTRACT_FOLLOW_UP_SCHEMA = {**CONTRACT_SCHEMA, "required": ["agree", "issues", "previous"],
+                             "properties": {**CONTRACT_SCHEMA["properties"],
+                                            "previous": {"type": "array", "items": CONTRACT_PREVIOUS}}}
+
+CONTRACT_FOLLOW_UP = """
+
+THIS IS A FOLLOW-UP CONTRACT REVIEW (pass {n}). An architect amended the spec to answer these blocking issues:
+{previous}
+The architect's answers:
+{answers}
+What the amendment changed (unified diff of the spec):
+{diff}
+1. For each issue id, report in "previous" whether the amended spec resolves it (resolved / unresolved), with
+   evidence. Declaring a case out of scope resolves an issue unless the Goal needs that case.
+2. A new blocking issue must quote text that this amendment added or changed; anything else is advice. Do not
+   re-scan unchanged text for fresh edge cases: the review has to converge, not restart."""
+
+ARCHITECT_ROLE = """ROLE OVERRIDE: you are the ARCHITECT in agent-task: you amend a task spec so that it can be built and
+verified. This instruction takes precedence over any role file in CLAUDE.md. Do not delegate, do not call
+agent-task, ageha or another agent, and do not edit files in the repository: return the amended spec."""
+
+ARCHITECT_PROMPT = """{brief}An independent contract reviewer found blocking issues in this task spec. Amend the spec so that each one is
+resolved, then answer each issue by id.
+- Keep the purpose: the title, `## Goal`, `## Guarantees` and `## Must not` may gain text but lose none (this is
+  checked; an amendment that removes any of it is refused). Stay within the PURPOSE OF THIS STEP and the person's
+  DECISIONS above.
+- Resolve an issue by making the behaviour precise, by adding an acceptance criterion, by fixing allowed_paths,
+  or by declaring a case out of scope (`## Out of scope`) when the Goal does not need it.
+- Read the repository as needed; base every statement about the code on what you read.
+- Return the whole amended body (everything after the front matter) and the complete allowed_paths list.
+
+ISSUES:
+{issues}
+
+CURRENT SPEC:
+{spec}"""
+
+ARCHITECT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["allowed_paths", "body", "answers"],
+                    "properties": {"allowed_paths": {"type": "array", "items": {"type": "string"}},
+                                   "body": {"type": "string"},
+                                   "answers": {"type": "array", "items": {
+                                       "type": "object", "additionalProperties": False, "required": ["id", "how"],
+                                       "properties": {"id": {"type": "string"}, "how": {"type": "string"}}}}}}
 PREVIOUS = {"type": "object", "additionalProperties": False, "required": ["number", "status", "evidence"],
             "properties": {"number": {"type": "integer"}, "status": {"enum": ["fixed", "not_fixed"]},
                            "evidence": {"type": "string"}}}
@@ -231,10 +283,10 @@ def implement(model: Model, worktree: Path, prompt: str, log_path: Path, resume:
 
 
 def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dict, log_path: Path,
-               scratch: Path) -> dict:
+               scratch: Path, system: str = REVIEWER_ROLE) -> dict:
     """A structured judgement (contract or code review) from `model`, allowed to probe in `scratch`."""
     s = fit.settings(model, role)
-    reply = call(model, Request(prompt, worktree, log_path, schema=schema, access="probe", system=REVIEWER_ROLE,
+    reply = call(model, Request(prompt, worktree, log_path, schema=schema, access="probe", system=system,
                                 add_dirs=(scratch,), thinking_budget=s.thinking_budget, timeout_s=s.timeout_s))
     if not isinstance(reply.structured, dict):
         raise AgentError(f"{model.name} returned no structured output; see {log_path}", "unavailable")
@@ -243,11 +295,46 @@ def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dic
 
 def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path, scratch: Path,
                     brief: str | None = None, context: str = "", decision_ids: tuple[str, ...] = (),
-                    has_roadmap: bool = False) -> dict:
-    """`context`: the roadmap step and the decisions (agentkit/roadmap.py, agentkit/decisions.py)."""
+                    has_roadmap: bool = False, follow_up: dict | None = None) -> dict:
+    """`context`: the roadmap step and the decisions (agentkit/roadmap.py, agentkit/decisions.py).
+    follow_up (a later pass): {"n", "issues" (the open findings with ids), "answers", "diff", "added"}; the
+    reviewer then reports each issue as resolved or not, and may block only on the added text."""
     prompt = CONTRACT_PROMPT.format(brief=brief_section(brief) + context, spec=spec_text)
-    return normalize_contract(judge_call(model, "contract", worktree, prompt, CONTRACT_SCHEMA, log_path, scratch),
-                              decision_ids, has_roadmap)
+    schema = CONTRACT_SCHEMA
+    if follow_up:
+        prompt += CONTRACT_FOLLOW_UP.format(
+            n=follow_up["n"], previous=render_issues(follow_up["issues"]),
+            answers="\n".join(f"{a.get('id')}: {a.get('how')}" for a in follow_up["answers"]) or "(none)",
+            diff=follow_up["diff"] or "(no change)")
+        schema = CONTRACT_FOLLOW_UP_SCHEMA
+    result = judge_call(model, "contract", worktree, prompt, schema, log_path, scratch)
+    out = normalize_contract(result, decision_ids, has_roadmap, spec_text,
+                             follow_up["added"] if follow_up else None)
+    if follow_up:
+        out["previous"] = [p for p in result.get("previous") or [] if isinstance(p, dict)
+                           and p.get("status") in ("resolved", "unresolved") and isinstance(p.get("id"), str)]
+    return out
+
+
+def render_issues(findings: list[dict]) -> str:
+    return "\n".join(f"{f['id']}. {f['kind']}: {f['criterion']}: {f['detail']} (quote: {f['quote']!r})"
+                     for f in findings)
+
+
+def amend_spec(model: Model, worktree: Path, spec_text: str, findings: list[dict], log_path: Path, scratch: Path,
+               brief: str | None = None, context: str = "") -> dict:
+    """The architect's amendment: {"allowed_paths", "body", "answers"}. Checking that it keeps the task's purpose
+    is the caller's job (agentkit/spec.py amendment_problems)."""
+    prompt = ARCHITECT_PROMPT.format(brief=brief_section(brief) + context, issues=render_issues(findings),
+                                     spec=spec_text)
+    result = judge_call(model, "architect", worktree, prompt, ARCHITECT_SCHEMA, log_path, scratch,
+                        system=ARCHITECT_ROLE)
+    paths, body = result.get("allowed_paths"), result.get("body")
+    if (not isinstance(paths, list) or not all(isinstance(x, str) for x in paths) or not isinstance(body, str)
+            or not isinstance(result.get("answers"), list)):
+        raise AgentError(f"{model.name} returned an amendment that does not match the schema", "unavailable")
+    return {"allowed_paths": paths, "body": body,
+            "answers": [a for a in result["answers"] if isinstance(a, dict)]}
 
 
 def weak_tests_section(tests: tuple[str, ...], guarantees: tuple[str, ...] = ()) -> str:
@@ -309,24 +396,36 @@ def _issue_field(item: dict, key: str) -> str:
     return str(item[key]).strip() if key in item else ""
 
 
-def normalize_contract(result: dict, decision_ids: tuple[str, ...] = (), has_roadmap: bool = False) -> dict:
-    """Enforce what the schema cannot express: only a named defect in an acceptance criterion blocks.
+def normalize_contract(result: dict, decision_ids: tuple[str, ...] = (), has_roadmap: bool = False,
+                       spec_text: str = "", added: str | None = None) -> dict:
+    """Enforce what the schema cannot express: only a named, grounded defect blocks.
     A blocking kind without a named criterion, or an advice kind, becomes non-blocking advice; a bare
     string (legacy shape) still blocks. A decision_conflict blocks only when it names a decision the reviewer
-    was given, or "purpose" when the task has a roadmap step. The model's own `agree` is ignored."""
-    blocking, advice = [], []
+    was given, or "purpose" when the task has a roadmap step. When `spec_text` is given, a blocking issue must
+    quote it verbatim (spec.grounded); on a follow-up pass (`added` is the text the amendment added) it must
+    quote that added text. The model's own `agree` is ignored. `findings` holds the blocking issues as dicts."""
+    from .spec import grounded
+    blocking, advice, findings = [], [], []
     issues = result.get("issues")
     for item in issues if isinstance(issues, list) else []:
         if isinstance(item, str):
             blocking.append(item)
+            findings.append({"kind": "legacy", "criterion": "", "quote": "", "detail": item})
         elif isinstance(item, dict):
             kind, criterion = _issue_field(item, "kind"), _issue_field(item, "criterion")
-            rendered = f"{kind}: {criterion}: {_issue_field(item, 'detail')}"
+            detail, quote = _issue_field(item, "detail"), _issue_field(item, "quote")
+            rendered = f"{kind}: {criterion}: {detail}"
             named = bool(criterion)
             if kind == "decision_conflict":
                 named = criterion in decision_ids or (criterion.lower() == "purpose" and has_roadmap)
-            (blocking if kind != "advice" and named else advice).append(rendered)
-    return {"agree": not blocking, "issues": blocking, "advice": advice}
+            if spec_text and named and kind != "advice":
+                named = grounded(quote, spec_text if added is None else added)
+            if kind != "advice" and named:
+                blocking.append(rendered)
+                findings.append({"kind": kind, "criterion": criterion, "quote": quote, "detail": detail})
+            else:
+                advice.append(rendered)
+    return {"agree": not blocking, "issues": blocking, "advice": advice, "findings": findings}
 
 
 def normalize_review(result: dict, guarantees: tuple[str, ...] = (), decision_ids: tuple[str, ...] = ()) -> dict:
