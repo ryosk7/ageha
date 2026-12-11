@@ -19,6 +19,7 @@ purpose: consult, spec_conflict and intent go to the architect, the amendment pa
 
 ### S3: Rounds by convergence
 status: done
+pr: 28
 purpose: Implementation rounds continue while findings get fixed, stop on no progress or oscillation, with a
   cost rail instead of a fixed round count.
 
