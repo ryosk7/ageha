@@ -19,7 +19,10 @@ import sys
 from pathlib import Path
 
 from . import spec as specmod
-from . import store, task
+from . import human, store, task
+
+APPROVE_REFUSAL = ("agent-task approve must be run by a human in an interactive terminal "
+                   "(your own shell, e.g. a Rex pane; not from inside an agent)")
 
 
 def _stats() -> int:
@@ -112,9 +115,11 @@ def main(argv: list[str] | None = None) -> int:
         return rc
     if a.cmd == "approve":
         # Human-in-the-loop: agents run commands without a terminal, so they cannot approve.
-        if not (sys.stdin.isatty() and sys.stdout.isatty()) or os.environ.get("CLAUDECODE"):
-            print("agent-task approve must be run by a human in an interactive terminal "
-                  "(your own shell, e.g. a Rex pane; not from inside an agent)", file=sys.stderr)
+        # This early check only spares a non-human the JSON and the prompt (G3); the check that decides
+        # is task.approve at the merge entry point (G1), and its refusal maps back here. A new screen
+        # should rely on task.approve, not copy this check.
+        if not human.human_terminal():
+            print(APPROVE_REFUSAL, file=sys.stderr)
             return 2
         t = store.load(a.id)
         print(json.dumps({"task": t.id, "title": t.title, "status": t.status.value,
@@ -122,7 +127,11 @@ def main(argv: list[str] | None = None) -> int:
         if input(f"Review the diff first (git -C {t.worktree} show). Type the task id to approve: ").strip() != t.id:
             print("not approved")
             return 2
-        return task.approve(a.id)
+        try:
+            return task.approve(a.id, via="terminal")
+        except human.NotHuman:
+            print(APPROVE_REFUSAL, file=sys.stderr)
+            return 2
     if a.cmd == "discard":
         return task.discard(a.id)
     if a.cmd == "resume":
