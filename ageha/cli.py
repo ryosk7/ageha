@@ -92,7 +92,7 @@ def cmd_discard(task_id: str) -> int:
 
 
 def cmd_models(argv: list[str]) -> int:
-    from agentkit import fit, observe, registry
+    from agentkit import fit, modelfacts, observe, registry
     models = registry.load()
     if argv[:1] == ["observe"]:
         obs = observe.collect(_tasks())
@@ -128,6 +128,26 @@ def cmd_models(argv: list[str]) -> int:
                      architect=cast.architect.name if cast.architect else say("none"), reviewer=cast.reviewer.name,
                      second=", ".join(m.name for m in second) or say("none"),
                      council=", ".join(m.name for m in fit.council(models))))
+    print("\nSeen per endpoint:")
+    seen = modelfacts.scopes()
+    if not seen:
+        print("  No calls observed yet.")
+    else:
+        for sc in seen:
+            s = modelfacts.summary(sc)
+            parts = [
+                f"{s.calls} calls (last 200)",
+                f"{s.failures} failures",
+                f"{s.overflows} overflows",
+                f"{s.rate_limits} rate-limited",
+            ]
+            if s.stated_context_window is not None:
+                parts.append(f"context {s.stated_context_window}")
+            if s.stated_max_output_tokens is not None:
+                parts.append(f"max output {s.stated_max_output_tokens}")
+            if s.median_elapsed_s is not None:
+                parts.append(f"median {s.median_elapsed_s:.2f}s")
+            print(f"  {sc}: " + ", ".join(parts))
     return 0
 
 

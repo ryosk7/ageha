@@ -3,10 +3,10 @@
 ageha runs on a Linux client and may reach models anywhere (a hosted API, or a local model served from
 another computer), so it cannot rely on configuring servers: it learns limits from what each call reports.
 This module is observation only. The pure parsers turn one call's report (stdout, stderr, exit code,
-timeout) into an Observation; the store keeps observations per scope in one JSONL file per scope.
-Nothing calls it yet: the next step wires it into the runtimes and decides the scope strings, and later
-steps take decisions (admission, task size) from the store. No inference is drawn here (no shared
-capacity, no effective context) and no decision is made: the module keeps raw facts and counts.
+timeout) into an Observation; `scope(model)` names where capacity is shared; the store keeps observations
+per scope in one JSONL file per scope. Later steps take decisions (admission, task size) from the store.
+No inference is drawn here (no shared capacity, no effective context) and no decision is made: the module
+keeps raw facts and counts.
 
 These are per-scope observations, not per-task events, so they live in their own JSONL store
 (AGEHA_FACTS_DIR) rather than the event log (agentkit/events.py), which keeps one line per task.
@@ -20,8 +20,21 @@ import json
 import os
 import re
 import statistics
+import time
+import urllib.parse
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .registry import Model
+
+# Maximum wait for a scope file lock before giving up. A starting value (D-0044) until the tunables registry
+# learns it (roadmap lifecycle/S4).
+FACTS_LOCK_WAIT_S = 2.0
+# Pause between non-blocking lock attempts. A starting value (D-0044) until the tunables registry learns it
+# (roadmap lifecycle/S4).
+FACTS_LOCK_RETRY_S = 0.05
 
 
 @dataclass(frozen=True)
@@ -69,6 +82,23 @@ class Summary:
     error_at: float | None
     output_tps: float | None            # median of output_tokens / elapsed_s over ok observations
     last_at: float | None
+    median_elapsed_s: float | None = None
+
+
+def scope(model: Model) -> str:
+    """Where capacity is shared: `<runtime>:<host>:<port>` for an endpoint model (the host and port
+    adapters/anthropic_proxy.py connects to: urlsplit hostname and port or 80), else `<runtime>:<name>`."""
+    if model.endpoint:
+        try:
+            up = urllib.parse.urlsplit(model.endpoint)
+            port = up.port or 80
+        except ValueError:
+            return f"{model.runtime}:{model.name}"
+        host = up.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{model.runtime}:{host}:{port}"
+    return f"{model.runtime}:{model.name}"
 
 
 # ---------------------------------------------------------------- parsers (pure, never raising, G1)
@@ -265,25 +295,66 @@ def _file(scope: str) -> Path:
 
 
 def record(obs: Observation) -> None:
-    """Append one record. Under an exclusive lock: a torn previous line is closed with a newline, then
-    the record is written as one JSON object plus a newline in a single write, so a torn write can only
-    truncate the last line, never a whole record (G4)."""
+    """Append one record. Under an exclusive non-blocking lock (retried up to FACTS_LOCK_WAIT_S): a torn
+    previous line is closed with a newline, then the record is written as one JSON object plus a newline
+    in a single write, so a torn write can only truncate the last line, never a whole record (G4)."""
     path = _file(obs.scope)
     path.parent.mkdir(parents=True, exist_ok=True)
     # ensure_ascii keeps the line pure ASCII: lone surrogates and Unicode line separators (U+2028 and
     # friends) are escaped, so no scope or report text can break the newline framing or the encoding.
     line = (json.dumps(asdict(obs), ensure_ascii=True) + "\n").encode("ascii")
     with path.open("ab+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        size = f.seek(0, os.SEEK_END)  # the size under the lock: open may predate another writer's torn line
-        if size > 0:
-            f.seek(size - 1)
-            if f.read(1) != b"\n":
-                f.write(b"\n")  # close a torn earlier line so every line stays one record
-        f.write(line)
-        f.flush()
-        os.fsync(f.fileno())
-        fcntl.flock(f, fcntl.LOCK_UN)
+        start = time.monotonic()
+        deadline = start + FACTS_LOCK_WAIT_S
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as e:
+                now = time.monotonic()
+                remaining = deadline - now
+                if remaining <= 0:
+                    waited = now - start
+                    raise TimeoutError(f"could not lock {path} after {waited:.2f}s") from e
+                time.sleep(min(FACTS_LOCK_RETRY_S, remaining))
+        try:
+            size = f.seek(0, os.SEEK_END)  # the size under the lock: open may predate another writer's torn line
+            if size > 0:
+                f.seek(size - 1)
+                if f.read(1) != b"\n":
+                    f.write(b"\n")  # close a torn earlier line so every line stays one record
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def scopes() -> list[str]:
+    """Every scope that has a store file, read from each file's first valid record, sorted."""
+    d = root()
+    if not d.is_dir():
+        return []
+    found: set[str] = set()
+    for path in d.glob("*.jsonl"):
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as f:
+                for raw in f:
+                    try:
+                        obj = json.loads(raw.decode("utf-8", "replace"))
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    sc = obj.get("scope")
+                    if isinstance(sc, str) and _file(sc).name == path.name and _valid(sc, obj) is not None:
+                        found.add(sc)
+                        break
+        except OSError:
+            continue
+    return sorted(found)
 
 
 def load(scope: str, last: int = 200) -> list[Observation]:
@@ -364,4 +435,5 @@ def summary(scope: str) -> Summary:
         stated_context_window=stated_cw, stated_context_at=stated_cw_at,
         stated_max_output_tokens=stated_mox, stated_max_output_at=stated_mox_at,
         error_n_ctx=err, error_at=err_at,
-        output_tps=statistics.median(rates) if rates else None, last_at=last_at)
+        output_tps=statistics.median(rates) if rates else None, last_at=last_at,
+        median_elapsed_s=statistics.median(float(o.elapsed_s) for o in obs) if obs else None)

@@ -222,8 +222,11 @@ class RuntimeTest(unittest.TestCase):
         self.model = Model(name="m", runtime="claude-code", family="f", command_name="claude",
                            config_dir_value=str(self.cfg))
         self.seen = {}
+        self._facts_env = mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(self.base / "facts")})
+        self._facts_env.start()
 
     def tearDown(self):
+        self._facts_env.stop()
         self.tmp.cleanup()
 
     def req(self, cwd, prompt="---\ntitle: x\n---\nDo it."):

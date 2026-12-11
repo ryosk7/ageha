@@ -193,7 +193,8 @@ class RolePinsOverlayAndCallersTest(unittest.TestCase):
         if overlay_data is not None:
             ov.write_text(json.dumps(overlay_data))
         return {"AGEHA_REGISTRY": str(reg), "AGEHA_MODELS_OVERLAY": str(ov),
-                "AGEHA_LANG": "en", "AGEHA_SETTINGS_DIR": str(tmp / "settings")}
+                "AGEHA_LANG": "en", "AGEHA_SETTINGS_DIR": str(tmp / "settings"),
+                "AGEHA_FACTS_DIR": str(tmp / "facts")}
 
     def test_registry_roles_empty_when_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -362,12 +363,16 @@ class RolePinsOverlayAndCallersTest(unittest.TestCase):
             )
             fake.chmod(0o755)
             model = registry._model("m_codex", {"runtime": "codex-cli", "command": str(fake), "family": "f3"})
+            p_facts = mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(t / "facts")})
+            self.addCleanup(p_facts.stop)
+            p_facts.start()
 
             # Unstructured edit call (as used by the implementer role)
             req = runtimes.Request("Implement X.", t, t / "impl.log", schema=None, access="edit", system="ROLE")
             reply = runtimes.call(model, req)
             argv = json.loads(argv_file.read_text())
             self.assertNotIn("--output-schema", argv)
+            self.assertIn("--json", argv)
             self.assertIn("workspace-write", argv)
             self.assertEqual(reply.text, "Done implementing.\nStatus: Verified\n")
             self.assertIsNone(reply.structured)

@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -34,6 +35,7 @@ class AgehaFixture(RepoFixture):
                    if k not in ("AGEHA_REPORT", "AGEHA_IN_TAB", "AGEHA_CALLER_PID", "TRACEPARENT",
                                 "AGENTKIT_EXTRA_REVIEW_WHEN")
                    and not k.startswith("LANGFUSE_")}
+        self.env["AGEHA_FACTS_DIR"] = str(self.state / "facts")
         patched.update({k: v for k, v in self.env.items()
                         if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))})
         patched.update({k: "" for k in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")})
@@ -474,6 +476,48 @@ class ColumnAlignTest(unittest.TestCase):
             columns.append(views.display_width(line[:line.index(t.id)]))
         self.assertEqual(len(set(columns)), 1, columns)
         self.assertEqual(columns[0], 34)  # 32 display columns of padded label + 2 spaces
+
+
+class ModelsSeenTest(AgehaFixture):
+    def test_models_shows_no_observations_when_facts_dir_is_empty(self):
+        with tempfile.TemporaryDirectory() as facts:
+            with mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": facts}):
+                rc, out = self.ageha("models")
+        self.assertEqual(rc, 0)
+        self.assertIn("Seen per endpoint", out)
+        self.assertIn("No calls observed yet.", out)
+
+    def test_models_shows_per_scope_observations(self):
+        from agentkit import modelfacts as mf
+        with tempfile.TemporaryDirectory() as facts:
+            with mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": facts}):
+                mf.record(mf.Observation(
+                    scope="claude-code:example.test:8081", at=1.0, ok=True, input_tokens=100, output_tokens=50,
+                    elapsed_s=2.0, stated_context_window=100000, stated_max_output_tokens=32000,
+                    overflow=False, error_n_ctx=None, error_prompt_tokens=None, rate_limited=False, concurrent=0))
+                mf.record(mf.Observation(
+                    scope="claude-code:example.test:8081", at=2.0, ok=False, input_tokens=None, output_tokens=None,
+                    elapsed_s=4.0, stated_context_window=None, stated_max_output_tokens=None,
+                    overflow=True, error_n_ctx=65536, error_prompt_tokens=70000, rate_limited=True, concurrent=0))
+                mf.record(mf.Observation(
+                    scope="codex-cli:m", at=3.0, ok=True, input_tokens=10, output_tokens=5,
+                    elapsed_s=0.5, stated_context_window=None, stated_max_output_tokens=None,
+                    overflow=False, error_n_ctx=None, error_prompt_tokens=None, rate_limited=False, concurrent=0))
+                rc, out = self.ageha("models")
+        self.assertEqual(rc, 0)
+        self.assertIn("Seen per endpoint", out)
+        self.assertNotIn("No calls observed yet.", out)
+        lines = [ln for ln in out.splitlines() if "claude-code:example.test:8081" in ln]
+        self.assertEqual(len(lines), 1, out)
+        line = lines[0]
+        for expected in ("2 calls", "last 200", "1 failures", "1 overflows", "1 rate-limited",
+                         "context 100000", "max output 32000", "median 3.00s"):
+            self.assertIn(expected, line)
+        codex_lines = [ln for ln in out.splitlines() if "codex-cli:m" in ln]
+        self.assertEqual(len(codex_lines), 1, out)
+        self.assertIn("1 calls", codex_lines[0])
+        self.assertIn("median 0.50s", codex_lines[0])
+        self.assertNotIn("context ", codex_lines[0])
 
 
 if __name__ == "__main__":

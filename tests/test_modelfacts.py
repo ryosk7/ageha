@@ -1,17 +1,21 @@
 """agentkit/modelfacts.py: what each call reports, kept per scope (observation only)."""
 
+import fcntl
 import json
 import multiprocessing
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from dataclasses import asdict
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from agentkit import modelfacts as mf  # noqa: E402
+from agentkit.registry import Model  # noqa: E402
 
 
 def _obs(scope="s", at=1.0, **kw):
@@ -360,14 +364,67 @@ class SummaryTest(unittest.TestCase):
         # the ok-only median is 45.0 (100/2.0, 40/1.0); the not-ok 1000 tps and the zero-elapsed
         # observation would move it or raise if not filtered
         self.assertEqual(s.output_tps, 45.0)
+        # median of elapsed_s over all 6 records [2.0, 1.0, 1.0, 1.0, 1.0, 0.0] is 1.0
+        self.assertEqual(s.median_elapsed_s, 1.0)
 
     def test_empty_scope(self):
         s = mf.summary("never recorded")
         self.assertEqual(s.calls, 0)
         self.assertIsNone(s.output_tps)
+        self.assertIsNone(s.median_elapsed_s)
         self.assertIsNone(s.last_at)
         self.assertIsNone(s.stated_context_window)
         self.assertIsNone(s.error_n_ctx)
+
+    def test_scopes_lists_sorted_valid_scopes_and_skips_corrupt_files(self):
+        self.assertEqual(mf.scopes(), [])
+        mf.record(_obs("codex-cli:z", 1.0))
+        mf.record(_obs("claude-code:example.test:8081", 2.0))
+        # A file with leading garbage followed by a valid record still reports its scope
+        p = mf._file("agy-cli:a")
+        p.write_text("not json\n" + json.dumps(asdict(_obs("other", 1.0))) + "\n"
+                     + json.dumps(asdict(_obs("agy-cli:a", 3.0))) + "\n", encoding="utf-8")
+        # An empty or corrupt jsonl file is ignored
+        (Path(self.tmp.name) / "empty.jsonl").write_text("", encoding="utf-8")
+        (Path(self.tmp.name) / "bad.jsonl").write_text("{broken\n", encoding="utf-8")
+        self.assertEqual(mf.scopes(), ["agy-cli:a", "claude-code:example.test:8081", "codex-cli:z"])
+
+    def test_scope_function_and_bounded_lock_wait(self):
+        m_ep = Model(name="local", runtime="claude-code", family="f",
+                     endpoint="https://alice:pw@Example.Test/v1?k=1", proxy_port=8898)
+        self.assertEqual(mf.scope(m_ep), "claude-code:example.test:80")
+        m_v6 = Model(name="local6", runtime="claude-code", family="f",
+                     endpoint="http://[::1]:8081/path", proxy_port=8898)
+        self.assertEqual(mf.scope(m_v6), "claude-code:[::1]:8081")
+        m_plain = Model(name="m", runtime="codex-cli", family="f")
+        self.assertEqual(mf.scope(m_plain), "codex-cli:m")
+        m_bad_port = Model(name="bad", runtime="claude-code", family="f", endpoint="http://h:abc", proxy_port=8898)
+        self.assertEqual(mf.scope(m_bad_port), "claude-code:bad")
+
+        lock_path = mf._file("locked-scope")
+        locked = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with lock_path.open("ab+") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                locked.set()
+                release.wait(timeout=10)
+                fcntl.flock(f, fcntl.LOCK_UN)
+
+        t = threading.Thread(target=hold)
+        t.start()
+        try:
+            self.assertTrue(locked.wait(timeout=5))
+            with mock.patch.object(mf, "FACTS_LOCK_WAIT_S", 0.15), \
+                    mock.patch.object(mf, "FACTS_LOCK_RETRY_S", 0.03):
+                with self.assertRaises(TimeoutError) as ctx:
+                    mf.record(_obs("locked-scope", 1.0))
+            self.assertIn(str(lock_path), str(ctx.exception))
+            self.assertRegex(str(ctx.exception), r"\d+\.\d+s")
+        finally:
+            release.set()
+            t.join(timeout=5)
 
 
 if __name__ == "__main__":
