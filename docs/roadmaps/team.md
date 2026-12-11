@@ -37,3 +37,26 @@ purpose: HR moves models between roles from their measured performance (findings
 status: todo
 purpose: The manager reports chief's own record back to chief (specs sent back, specs too big, multi-stage
   specs), and chief checks a spec's size and stages before handing it to the pipeline.
+
+### S6: Auto mode for merging
+status: todo
+purpose: A change merges without the person when two independent reviewers of different families approve it,
+  verify passes, nothing weakens a test or gate and no secret is in the diff; only safety-boundary changes wait
+  for the person, who is told after each auto merge and can revert it at once (D-0051). Comes first.
+
+### S7: Fast approval and merge
+status: todo
+purpose: An approval returns at once and the merge runs in the background with its progress in the dashboard;
+  tests run in parallel, and a verification is not repeated when the base has not moved (D-0051). Comes second.
+
+### S8: The PdM plans and sets deadlines
+status: todo
+purpose: A PdM bot between chief and the roadmaps orders the steps, splits them into small tasks and gives each a
+  deadline learned from similar past work; a task past its deadline is reported to the PdM, which splits,
+  narrows or re-plans it (D-0052).
+
+### S9: The improvement bot (SRE)
+status: todo
+purpose: An SRE-like bot measures from the record and the Langfuse traces, questions the design against what it
+  is for (tests run serially, too many tests, unowned or wasted tests), and proposes, designs and implements
+  improvements toward ten times faster through the pipeline (D-0053, D-0037).
