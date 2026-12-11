@@ -1258,9 +1258,23 @@ class ModelOutOfServiceTest(RepoFixture):
             {"roles": {"implement": "agy", "review": "codex"}}))
         self.script("agy-review-1.sh", "echo 'x = 1' >> calc.py\n")
         rc, r = self.run_task()
-        self.assertEqual(r["status"], "merged", r)
-        self.assertNotEqual(self.task_state(r)["team"]["reviewer"], "codex")
-        self.assertFalse((self.fake / "codex-prompt-1.txt").exists())
+        st = self.task_state(r)
+        self.assertNotEqual(st["team"]["reviewer"], "codex")
+        self.assertFalse((self.fake / "codex-prompt-1.txt").exists())  # never asked, as primary or extra
+        # a second opinion that could not be asked is not dropped: the change waits for the person
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertIn("codex", st["rounds"][0]["review"]["unavailable"])
+
+    def test_a_configured_extra_reviewer_that_rests_sends_the_change_to_a_human_not_to_an_error(self):
+        self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "always"
+        self.env["AGENTKIT_REVIEWERS"] = "codex"
+        self.state.mkdir(parents=True, exist_ok=True)
+        (self.state / "resting.json").write_text(json.dumps({"codex": time.time() + 3600}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (3, "needs_human"), r)
+        self.assertEqual(self.calls("codex"), 0)
+        self.assertIn("codex", self.task_state(r)["rounds"][0]["review"]["unavailable"])
 
     def test_a_model_not_logged_in_is_replaced_but_does_not_rest(self):
         Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
@@ -1301,10 +1315,13 @@ class ModelOutOfServiceTest(RepoFixture):
         self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         self.script("review-1.result.json", LIMIT)
         rc, r = self.run_task()
-        self.assertEqual(r["status"], "merged", r)
-        reviewers = self.task_state(r)["rounds"][0]["review"]["reviewers"]
-        self.assertEqual(len(reviewers), len(set(reviewers)), reviewers)
-        self.assertNotIn("claude", reviewers)  # resting now: not asked again as an extra reviewer
+        review = self.task_state(r)["rounds"][0]["review"]
+        self.assertEqual(len(review["reviewers"]), len(set(review["reviewers"])), review["reviewers"])
+        self.assertNotIn("claude", review["reviewers"])  # resting now: not asked again as an extra reviewer
+        self.assertEqual(self.calls("codex"), 1)
+        # the extra reviewer that took the primary review leaves its second opinion missing: a human decides
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertTrue(review.get("unavailable"), review)
 
 
 class EnvironmentRepairTest(RepoFixture):

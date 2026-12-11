@@ -503,7 +503,7 @@ def agy_cli(model: Model, req: Request) -> Reply:
         if p.returncode != 0 or not lines:
             detail = (p.stderr or p.stdout).strip()[-300:]
             raise AgentError(f"{model.name} exited {p.returncode}: {detail}",
-                             "rate_limited" if limited(p.stderr + p.stdout) else "unavailable")
+                             "rate_limited" if limited(p.stderr) else "unavailable")
         try:
             d = json.loads(lines[-1])
         except json.JSONDecodeError as e:
