@@ -977,22 +977,52 @@ class SpecRepairTest(RepoFixture):
         self.assertIn("LATER = 1", self.git("show", f"agent/{second['task']}:later.py") if second["status"] != "merged"
                       else (self.repo / "later.py").read_text())
 
-    def test_an_issue_that_comes_back_after_being_resolved_stops_the_loop(self):
+    def test_an_amendment_that_repeats_an_earlier_revision_stops_the_loop(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
-        self.amend(1)
-        back = {**self.ISSUE, "quote": "## Acceptance", "detail": "again"}
-        self.script("contract-2.json", json.dumps({"agree": False, "issues": [back], "previous": [
+        self.amend(1, body=self.BODY + "Round down.\n")
+        down = {**self.ISSUE, "quote": "Round down.", "detail": "should round up"}
+        self.script("contract-2.json", json.dumps({"agree": False, "issues": [down], "previous": [
             {"id": "C1", "status": "resolved", "evidence": "ok"}]}))
-        self.amend(2, body=self.BODY + "- more\n")
+        self.amend(2, body=self.BODY + "Round up.\n")
+        up = {**self.ISSUE, "quote": "Round up.", "detail": "should round down"}
+        self.script("contract-3.json", json.dumps({"agree": False, "issues": [up], "previous": [
+            {"id": "C2", "status": "resolved", "evidence": "ok"}]}))
+        self.amend(3, body=self.BODY + "Round down.\n")
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (4, "escalated"), r)
-        self.assertIn("C2 repeats C1", r["message"])
-        self.assertEqual(self.calls("contract"), 2)
+        self.assertIn("repeats revision 2", r["message"])
+        self.assertEqual(self.calls("contract"), 3)
+
+    def test_a_different_issue_on_the_same_criterion_is_not_taken_for_a_repeat(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1)
+        other = {**self.ISSUE, "quote": "## Acceptance", "detail": "negative divisors are not checked"}
+        self.script("contract-2.json", json.dumps({"agree": False, "issues": [other], "previous": [
+            {"id": "C1", "status": "resolved", "evidence": "ok"}]}))
+        self.amend(2, body=self.BODY + "- `python3 -c 'import calc; assert calc.div(-4, 2) == -2'`\n")
+        self.script("contract-3.json", json.dumps({"agree": True, "issues": [], "previous": [
+            {"id": "C2", "status": "resolved", "evidence": "ok"}]}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+
+    def test_weakening_the_goal_blocks_on_a_follow_up_even_without_a_roadmap_step(self):
+        self.spec.write_text(SPEC + "\n## Goal\nCallers can divide two numbers.\n")
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1, body="Add div(a, b).\n\n## Goal\nCallers can divide two numbers.\n\n## Out of scope\n"
+                           "Dividing two numbers.\n")
+        self.script("contract-2.json", json.dumps({"agree": False, "issues": [
+            {"kind": "decision_conflict", "criterion": "purpose", "quote": "Dividing two numbers.",
+             "detail": "takes the Goal back"}],
+            "previous": [{"id": "C1", "status": "resolved", "evidence": "ok"}]}))
+        rc, r = self.run_task()
+        self.assertNotEqual(r["status"], "merged", r)
+        self.assertEqual(self.calls("implement"), 0)
 
     def test_an_amendment_citing_a_personal_decision_is_refused_without_repeating_the_id(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
         self.script("codex-architect-1.json", json.dumps({"allowed_paths": ["calc.py"], "body": self.BODY,
-                                                          "answers": [{"id": "C1", "how": "as P-0042 says"}]}))
+                                                          "answers": [{"id": "C1", "how": "see:\nP-0042 says"}]}))
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (4, "escalated"), r)
         self.assertIn("cites a personal decision", r["message"])

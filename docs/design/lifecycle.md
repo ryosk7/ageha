@@ -21,8 +21,9 @@ constraint in the harness is written as such a stop, so every constraint costs a
 2. **The spec is versioned inside the task.** `spec.md` is revision 1; every amendment is a new revision
    (`spec-r2.md`, ...) recorded with the findings it answers. Nothing about an earlier revision is deleted.
 3. **Convergence, not counts.** A loop (spec repair or implementation rounds) continues while each pass resolves
-   at least one open finding, and stops when a pass resolves none or a resolved finding comes back
-   (oscillation). No fixed number of passes or rounds.
+   at least one open finding, and stops when a pass resolves none or a revision repeats an earlier one
+   (oscillation; matching findings by kind and criterion wrongly stopped different issues on one criterion). A
+   wide runaway rail bounds the rest until the tunables learn it. No fixed number of passes or rounds.
 4. **Findings are grounded and narrowing.** A blocking finding quotes the spec text it is about, verbatim
    (checked mechanically). After the first pass, a new blocking finding must quote text that the last
    amendment added or changed; anything else becomes advice. So repair passes narrow instead of re-scanning.

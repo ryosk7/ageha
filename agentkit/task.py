@@ -555,7 +555,7 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         return spec, None
     has_roadmap = bool(spec.roadmap)
     open_: list[dict] = []
-    resolved_before: dict[tuple[str, str], str] = {}  # (kind, criterion) of a resolved issue -> its id
+    seen = {pins.digest(spec.visible): 1}  # every revision's text -> its number: a repeat is an oscillation
     advice: list[str] = []
     follow_up: dict | None = None
     revision, next_id = 1, 1
@@ -571,16 +571,12 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         if follow_up:
             resolved = {p["id"] for p in result.get("previous", []) if p["status"] == "resolved"}
             progress = bool(resolved & {f["id"] for f in open_})
-            resolved_before.update({_fingerprint(f): f["id"] for f in open_ if f["id"] in resolved})
             open_ = [f for f in open_ if f["id"] not in resolved]
         else:
             progress = True
-        back = []
         for f in result["findings"]:
             open_.append({**f, "id": f"C{next_id}"})
             next_id += 1
-            if _fingerprint(f) in resolved_before:
-                back.append(f"C{next_id - 1} repeats {resolved_before[_fingerprint(f)]}")
         t.contract = {"agree": not open_, "issues": [_issue_text(f) for f in open_], "advice": advice,
                       "passes": n, "revision": revision, "findings": open_}
         events.append(t.id, "contract_reviewed", **{k: v for k, v in t.contract.items() if k != "findings"},
@@ -590,9 +586,7 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
             pins.record(spec.raw, t.id)
             return spec, None
         why = ""
-        if back:
-            why = "an issue resolved earlier came back (" + ", ".join(back) + "): the amendments oscillate"
-        elif not progress:
+        if not progress:
             why = "the amendment resolved none of the open issues"
         elif cast.architect is None:
             why = "no model can take the architect role"
@@ -605,7 +599,8 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         with tracing.phase("spec amendment", "agent", **tracing.metadata(architect=cast.architect.name)):
             amendment = agents.amend_spec(cast.architect, wt, spec.visible, open_,
                                           t.dir / "logs" / f"architect-{revision}.txt", scratch, brief, context)
-            personal = specmod.cites_personal(json.dumps(amendment))
+            personal = specmod.cites_personal("\n".join(
+                [amendment["body"], *amendment["allowed_paths"], *(str(v) for a in amendment["answers"] for v in a.values())]))
             tracing.annotate(output={"refused": "cites a personal decision"} if personal else amendment)
         if personal:  # private entries never reach a spec, a reviewer, an event or a trace; nor does the id
             events.append(t.id, "spec_amendment_refused", revision=revision + 1,
@@ -618,6 +613,9 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
             problems = specmod.amendment_problems(spec, new)
         except specmod.SpecError as e:
             new, problems = spec, [f"not a valid spec: {e}"]
+        repeated = seen.get(pins.digest(new.visible))
+        if repeated and not problems:
+            problems = [f"it repeats revision {repeated}: the amendments oscillate"]
         if problems:
             events.append(t.id, "spec_amendment_refused", revision=revision + 1, problems=problems)
             return spec, _stop(t, "contract_rejected", Status.ESCALATED,
@@ -626,6 +624,7 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         if revision == 1:
             (t.dir / "spec-r1.md").write_text(spec.raw)
         revision += 1
+        seen[pins.digest(new.visible)] = revision
         (t.dir / f"spec-r{revision}.md").write_text(new.raw)
         (t.dir / "spec.md").write_text(new.raw)
         diff = "".join(difflib.unified_diff(spec.visible.splitlines(True), new.visible.splitlines(True),
@@ -639,10 +638,6 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         for key in ("carried_intent", "carried_review"):
             t.context.pop(key, None)
     raise AssertionError("the pass rail always returns")  # pragma: no cover
-
-
-def _fingerprint(f: dict) -> tuple[str, str]:
-    return f["kind"], " ".join(f["criterion"].lower().split())
 
 
 def _issue_text(f: dict) -> str:
