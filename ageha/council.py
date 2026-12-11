@@ -25,10 +25,12 @@ import time
 from pathlib import Path
 from typing import Annotated, TypedDict
 
-from agentkit import fit, registry, store
+from agentkit import fit, langgraph_env, registry, store
 from agentkit.text import say
 
 from . import members as M
+
+langgraph_env.disable_langsmith()
 
 STATE = Path(os.environ.get("AGEHA_STATE_DIR") or Path.home() / ".local/state/ageha")
 
@@ -64,6 +66,7 @@ def _judge(state: CouncilState) -> dict:
 
 
 def build(checkpointer):
+    langgraph_env.disable_langsmith()
     from langgraph.graph import END, START, StateGraph
     from langgraph.types import Send
 
@@ -79,6 +82,7 @@ def build(checkpointer):
 
 
 def run(question: str | None, context: str, names: list[str], resume: str | None) -> dict:
+    langgraph_env.disable_langsmith()
     from langgraph.checkpoint.sqlite import SqliteSaver
 
     STATE.mkdir(parents=True, exist_ok=True)

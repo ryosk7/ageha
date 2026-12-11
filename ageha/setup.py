@@ -23,7 +23,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentkit import fit, panes, registry, store
+from agentkit import fit, langgraph_env, panes, registry, store
 
 REPO = Path(__file__).resolve().parent.parent
 LIVE = Path.home() / ".config/agents"
@@ -32,7 +32,8 @@ LIVE = Path.home() / ".config/agents"
 ROOT = LIVE if LIVE.resolve() == REPO else REPO
 HOME = Path.home()
 BIN = Path(os.environ.get("AGEHA_BIN_DIR") or HOME / ".local/bin")
-VENV = Path(os.environ.get("AGEHA_VENV") or HOME / ".local/share/ageha/venv")
+_INITIAL_VENV = langgraph_env.venv_dir()
+VENV = _INITIAL_VENV
 WORKMUX_CONFIG = HOME / ".config/workmux/config.yaml"
 SYSTEMD = Path(os.environ.get("AGEHA_SYSTEMD_DIR") or HOME / ".config/systemd/user")
 SYSTEMCTL = os.environ.get("AGEHA_SYSTEMCTL", "systemctl")
@@ -121,26 +122,27 @@ def _hook(settings: Path, apply: bool, name: str, event: str, command: str, extr
 
 
 def venv_python() -> Path:
-    return VENV / "bin/python"
+    return langgraph_env.venv_python(VENV if VENV != _INITIAL_VENV else None)
 
 
 def _venv(apply: bool) -> Step:
     pins = deps()["python"]
     want = [f"{name}=={version}" for name, version in sorted(pins.items())]
     py = venv_python()
+    venv = py.parent.parent
     if py.is_file():
         p = subprocess.run([str(py), "-c", "import json, importlib.metadata as m; print(json.dumps("
                             "{n: m.version(n) for n in %r}))" % sorted(pins)], capture_output=True, text=True)
         if p.returncode == 0 and json.loads(p.stdout) == pins:
-            return Step("venv", True, f"{VENV} ({', '.join(want)})")
+            return Step("venv", True, f"{venv} ({', '.join(want)})")
     if not apply:
-        return Step("venv", False, f"{VENV} missing or not at {', '.join(want)}")
+        return Step("venv", False, f"{venv} missing or not at {', '.join(want)}")
     uv = shutil.which("uv")
     if not uv:
         return Step("venv", False, "uv is not installed")
     env = {**os.environ, "UV_PYTHON_DOWNLOADS": "never"}
     if not py.is_file():
-        subprocess.run([uv, "venv", "-q", "--python", "/usr/bin/python3", str(VENV)], check=True, env=env)
+        subprocess.run([uv, "venv", "-q", "--python", "/usr/bin/python3", str(venv)], check=True, env=env)
     subprocess.run([uv, "pip", "install", "-q", "--python", str(py), *want], check=True, env=env)
     return Step("venv", True, f"installed {', '.join(want)}")
 

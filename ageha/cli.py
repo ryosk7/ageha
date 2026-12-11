@@ -151,22 +151,6 @@ def cmd_models(argv: list[str]) -> int:
     return 0
 
 
-def with_venv(argv: list[str]) -> None:
-    """Re-execute under the `ageha setup` venv when LangGraph is not importable here (only once)."""
-    try:
-        import langgraph  # noqa: F401
-        return
-    except ImportError:
-        pass
-    from .setup import REPO, venv_python
-    py = venv_python()
-    if os.environ.get("AGEHA_IN_VENV") or not py.is_file():
-        raise SystemExit("ageha: LangGraph is not installed; run `ageha setup` first")
-    os.environ["AGEHA_IN_VENV"] = "1"
-    code = "import sys; sys.path.insert(0, sys.argv.pop(1)); from ageha.cli import main; sys.exit(main())"
-    os.execv(str(py), [str(py), "-I", "-c", code, str(REPO), *argv])
-
-
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
@@ -228,7 +212,6 @@ def main(argv: list[str] | None = None) -> int:
         from . import compete
         return compete.main(rest)
     if cmd == "council":
-        with_venv(argv)
         from . import council
         return council.main(rest)
     if cmd == "setup":
@@ -251,4 +234,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from agentkit.langgraph_env import bootstrap
+    bootstrap("ageha.cli", sys.argv[1:])
     sys.exit(main())
