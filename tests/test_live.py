@@ -212,8 +212,13 @@ class ImplementerPaneTest(unittest.TestCase):
         self.assertTrue((self.base / "state" / rexui.PANE_LOCK).exists())
         with mock.patch.object(rexui.store, "load", return_value=t), \
                 mock.patch.object(rexui, "_rex", side_effect=lambda *a: None if a[:2] == ("block", "close")
-                                  else {"blocks": [{"block_id": "block:other"}]}):
-            rexui.reap()  # the close failed but Rex lists the pane no more: it is gone
+                                  else {"blocks": [{"block_id": "block:impl"}]} if "--all" in a else {"blocks": []}):
+            rexui.reap()  # the pane is in another Rex session (this one does not list it): still there
+        self.assertTrue((self.base / "state" / rexui.PANE_LOCK).exists())
+        with mock.patch.object(rexui.store, "load", return_value=t), \
+                mock.patch.object(rexui, "_rex", side_effect=lambda *a: None if a[:2] == ("block", "close")
+                                  else {"blocks": [{"block_id": "block:other"}]} if "--all" in a else {"blocks": []}):
+            rexui.reap()  # the close failed but Rex lists the pane in no session: it is gone
         self.assertFalse((self.base / "state" / rexui.PANE_LOCK).exists())
 
     def test_a_task_that_never_had_the_pane_touches_nothing(self):
