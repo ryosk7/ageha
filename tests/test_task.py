@@ -274,7 +274,7 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual(item["required"], ["kind", "criterion", "detail"])
         self.assertFalse(item["additionalProperties"])
         self.assertEqual(item["properties"]["kind"]["enum"],
-                         ["untestable", "contradictory", "missing_for_goal", "unsafe", "advice"])
+                         ["untestable", "contradictory", "missing_for_goal", "unsafe", "decision_conflict", "advice"])
         self.assertEqual(item["properties"]["criterion"]["type"], "string")
         self.assertEqual(item["properties"]["detail"]["type"], "string")
 

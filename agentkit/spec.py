@@ -7,6 +7,8 @@
       - test_calc.py
     acceptance:           # optional: commands the orchestrator wrote, run in the worktree after `make verify`;
       - python3 -m unittest /abs/path/outside/repo/test_accept.py   # never shown to the implementer
+    roadmap: process/S5   # optional: the roadmap step this task implements (docs/roadmaps, agentkit/roadmap.py)
+    areas: [pipeline]     # optional: the decision-ledger areas it touches (docs/decisions); default: all
     ---
     (free-form spec: goal, behaviour, acceptance criteria, edge cases, verification)
 """
@@ -17,6 +19,8 @@ import re
 from dataclasses import dataclass
 
 import yaml
+
+from . import decisions, roadmap
 
 
 class SpecError(ValueError):
@@ -31,6 +35,8 @@ class Spec:
     raw: str
     acceptance: tuple[str, ...] = ()
     guarantees: tuple[str, ...] = ()
+    roadmap: str = ""                  # "name/S3", or "" when the task belongs to no roadmap
+    areas: tuple[str, ...] = ()        # decision-ledger areas; () = every area
 
     @property
     def visible(self) -> str:
@@ -63,7 +69,7 @@ def parse(text: str) -> Spec:
         raise SpecError(f"front matter is not valid YAML: {e}") from e
     if not isinstance(meta, dict):
         raise SpecError("front matter must be a mapping")
-    unknown = set(meta) - {"title", "allowed_paths", "acceptance"}
+    unknown = set(meta) - {"title", "allowed_paths", "acceptance", "roadmap", "areas"}
     if unknown:
         raise SpecError(f"unknown front matter keys: {sorted(unknown)}")
     title = meta.get("title")
@@ -77,11 +83,17 @@ def parse(text: str) -> Spec:
     acceptance = meta.get("acceptance", [])
     if not isinstance(acceptance, list) or not all(isinstance(c, str) and c.strip() for c in acceptance):
         raise SpecError("acceptance must be a list of shell commands")
+    ref = meta.get("roadmap", "")
+    if not isinstance(ref, str) or (ref and not roadmap.REF.match(ref)):
+        raise SpecError("roadmap must look like name/S3 (a step in docs/roadmaps/name.md)")
+    areas = meta.get("areas", [])
+    if not isinstance(areas, list) or not all(a in decisions.AREAS for a in areas):
+        raise SpecError(f"areas must be a list drawn from {list(decisions.AREAS)}")
     body = text[end + 4:].lstrip("\n")
     if not body.strip():
         raise SpecError("spec body is empty")
     return Spec(title.strip(), tuple(p.strip() for p in paths), body, text, tuple(c.strip() for c in acceptance),
-                _guarantees(body))
+                _guarantees(body), ref, tuple(areas))
 
 
 _GUARANTEE_ID = re.compile(r"^\s*[-*]\s+\**(G[0-9]+)\**\s*[:.)]")
