@@ -11,12 +11,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import registry
+from . import registry, tunables
 from .store import Task
 
-MIN_BLOCKING = 5      # findings before calibration is judged
-MIN_ROUNDS = 3        # reviews before output reliability is judged
-MIN_TASKS = 2         # tasks of one kind before a diff-size limit is moved
+      # findings before calibration is judged
+        # reviews before output reliability is judged
+         # tasks of one kind before a diff-size limit is moved
 NOT_CONVERGED = ("not_fixed", "no_progress", "oscillation", "max_rounds")
 
 
@@ -92,13 +92,13 @@ def suggest(models: dict[str, registry.Model], obs: dict[str, Observed]) -> list
         m = models.get(name)
         if m is None:
             continue
-        if o.blocking >= MIN_BLOCKING:
+        if o.blocking >= tunables.value("calibration_min_blocking"):
             rate = o.downgraded / o.blocking
             want = 1 if rate >= 0.5 else 3 if rate <= 0.1 else 2
             if want != m.calibration:
                 out.append(Suggestion(name, "calibration", m.calibration, want,
                                       f"{o.downgraded}/{o.blocking} blocking claims were downgraded (no reproduction, out of spec, or no declared guarantee)"))
-        if o.reviews >= MIN_ROUNDS and o.unavailable / o.reviews >= 0.3 and m.structured > 1:
+        if o.reviews >= tunables.value("reliability_min_reviews") and o.unavailable / o.reviews >= 0.3 and m.structured > 1:
             out.append(Suggestion(name, "structured", m.structured, m.structured - 1,
                                   f"{o.unavailable}/{o.reviews} reviews failed or did not match the schema"))
         if o.stops.get("output_cap") and not m.thinking_runaway:
@@ -106,11 +106,11 @@ def suggest(models: dict[str, registry.Model], obs: dict[str, Observed]) -> list
                                   f"{o.stops['output_cap']} task(s) stopped at the output cap"))
         small_stuck = sorted(d for d in o.stuck_diffs if d < m.good_diff_lines)
         big_merged = sorted(d for d in o.merged_diffs if d > m.good_diff_lines)
-        if len(small_stuck) >= MIN_TASKS:
+        if len(small_stuck) >= tunables.value("diff_limit_min_tasks"):
             out.append(Suggestion(name, "good_diff_lines", m.good_diff_lines, small_stuck[len(small_stuck) // 2],
                                   f"{len(small_stuck)} tasks below the limit did not converge (sizes {small_stuck}); "
                                   "check that the cause was the model, not the spec or the harness"))
-        elif len(big_merged) >= MIN_TASKS:
+        elif len(big_merged) >= tunables.value("diff_limit_min_tasks"):
             out.append(Suggestion(name, "good_diff_lines", m.good_diff_lines, big_merged[0],
                                   f"{len(big_merged)} tasks above the limit merged within 2 rounds (sizes {big_merged})"))
     return out

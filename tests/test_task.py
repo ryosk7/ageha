@@ -409,7 +409,7 @@ class TaskLoopTest(RepoFixture):
 
     def test_the_runaway_rail_stops_work_that_converges_forever(self):
         from agentkit import task as taskmod
-        rail = taskmod.ROUND_RAIL
+        rail = taskmod.tunables.value("round_rail")
         for n in range(1, rail + 1):
             self.script(f"implement-{n}.sh", f"echo '# try {n}' >> calc.py\n")
             self.script(f"review-{n}.json", json.dumps(fail_review(rail + 1 - n)))
@@ -1373,7 +1373,7 @@ class RestingTest(unittest.TestCase):
         self.assertGreater(taskmod._back_at("try again at 9:11 AM", now), now)  # tomorrow
         self.assertEqual(taskmod._back_at("Individual quota reached. Resets in 2h28m51s.", now), now + 8931)
         self.assertEqual(taskmod._back_at("resets in 45m", now), now + 2700)
-        self.assertEqual(taskmod._back_at("rate limited", now), now + taskmod.REST_S)
+        self.assertEqual(taskmod._back_at("rate limited", now), now + taskmod.tunables.value("rest_s"))
 
     def test_limit_words(self):
         from agentkit import runtimes

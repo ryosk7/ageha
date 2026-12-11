@@ -28,13 +28,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from . import tunables
 ROOT = Path(__file__).resolve().parent.parent
 EXEC = ROOT / "agentkit" / "pane_exec.py"
 ARGV_LIMIT = 100_000  # one argv word may not exceed 128 KiB on Linux; a longer prompt runs headless
 POLL_S = 0.5
-START_GRACE_S = 30
-SESSION_GRACE_S = 90  # the transcript appears with the first message, before the model answers
-GONE_CHECKS = 3
 
 OpenPane = Callable[[list[str], Path], "str | None"]  # (argv, cwd) -> the new pane's block id, None when it failed
 PaneAlive = Callable[[str], bool]
@@ -182,17 +180,20 @@ def run(cmd: list[str], env: dict, cwd: Path, done: Path, host: Host, timeout_s:
         raise RuntimeError("Rex could not open the implementer's pane")
     start, missing = time.monotonic(), 0
     try:
+        # graces: the transcript appears with the first message, before the model answers
+        start_grace, session_grace = tunables.value("pane_start_grace_s"), tunables.value("pane_session_grace_s")
+        gone_checks = tunables.value("pane_gone_checks")
         while (record := _record(done)) is None:
             if time.monotonic() - start > timeout_s:
                 raise TimeoutError(f"the implementer did not finish within {timeout_s}s")
             missing = 0 if host.alive(block) else missing + 1
-            if missing >= GONE_CHECKS:  # several in a row: one failed `rex` call is not a closed pane
+            if missing >= gone_checks:  # several in a row: one failed `rex` call is not a closed pane
                 raise RuntimeError("the implementer's pane closed before the agent finished")
             pid = _pid(pidfile)
-            if pid is None and time.monotonic() - start > START_GRACE_S:
-                raise RuntimeError(f"Claude Code did not start in the implementer's pane within {START_GRACE_S}s")
-            if not started() and time.monotonic() - start > SESSION_GRACE_S:
-                raise RuntimeError(f"the implementer's session did not start within {SESSION_GRACE_S}s (Claude Code "
+            if pid is None and time.monotonic() - start > start_grace:
+                raise RuntimeError(f"Claude Code did not start in the implementer's pane within {start_grace}s")
+            if not started() and time.monotonic() - start > session_grace:
+                raise RuntimeError(f"the implementer's session did not start within {session_grace}s (Claude Code "
                                    "may be showing a dialog in the pane)")
             if pid is not None and not _running(pid) and _record(done) is None:
                 raise RuntimeError("Claude Code exited in the implementer's pane before the agent finished")

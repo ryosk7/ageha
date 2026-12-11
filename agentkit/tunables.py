@@ -1,0 +1,126 @@
+"""Tunables (D-0044; roadmap lifecycle/S4): every number that shapes how work runs is a registered starting value
+with a safety rail, never a fixed constant in a module (tests/test_tunables.py rejects new ones).
+
+A learned value lives on this machine, in the facts dir (`tunables.json`), with an append-only audit of every
+change and its evidence (`tunables.jsonl`). It moves only on enough samples and never leaves its rail. Code reads
+a value where it is used, so a learned one takes effect on the next read. Learning the values from measurements
+is roadmap `adaptive`; `learn` is the one way they change.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Tunable:
+    name: str
+    start: float
+    rail: tuple[float, float]  # the safety rail: no learned value leaves it
+    measures: str  # what a measurement that moves it looks at
+    integer: bool = True
+    min_samples: int = 5  # samples a learned value needs before it replaces the current one
+
+
+_ALL = (
+    # the task pipeline (agentkit/task.py)
+    Tunable("round_rail", 8, (2, 40), "rounds of one spec revision until a clean review, per merged task "
+            "(a runaway rail: convergence stops a task first)"),
+    Tunable("contract_pass_rail", 8, (2, 40), "contract review passes until agreement, per task"),
+    Tunable("redesign_rail", 3, (1, 20), "design stops the architect answered per task before it merged"),
+    Tunable("rest_s", 1800, (60, 86400), "how long a rate-limited model stayed out when its CLI did not say"),
+    Tunable("legacy_stale_s", 3 * 3600, (600, 7 * 86400), "how long a task from before `pid` was idle and alive"),
+    Tunable("agent_timeout_s", 3600, (300, 6 * 3600), "wall time of agent calls that finished"),
+    # verification (agentkit/verify.py)
+    Tunable("verify_timeout_s", 900, (60, 7200), "wall time of verifications that finished"),
+    Tunable("verify_tail_lines", 120, (20, 2000), "output lines an implementer needed to fix a failed verification"),
+    # what the reviewers and agents are given
+    Tunable("risk_diff_lines", 200, (20, 5000), "diff size of the changes whose extra review found a blocking issue"),
+    Tunable("brief_max_chars", 6000, (1000, 50000), "brief length the agents' context allows"),
+    Tunable("decisions_prompt_max_chars", 16000, (2000, 100000), "ledger length the agents' context allows"),
+    # what observation needs before it judges (agentkit/observe.py)
+    Tunable("calibration_min_blocking", 5, (2, 100), "blocking findings before a reviewer's calibration is judged"),
+    Tunable("reliability_min_reviews", 3, (2, 100), "reviews before a model's output reliability is judged"),
+    Tunable("diff_limit_min_tasks", 2, (2, 100), "tasks of one kind before a diff-size limit moves"),
+    # the implementer's pane (agentkit/panes.py)
+    Tunable("pane_start_grace_s", 30, (5, 600), "time Claude Code took to start in a pane"),
+    Tunable("pane_session_grace_s", 90, (10, 1800), "time a pane's first transcript took to appear"),
+    Tunable("pane_gone_checks", 3, (1, 20), "failed `rex` calls in a row on a pane that was still open"),
+    # the harness's own upkeep
+    Tunable("hygiene_review_timeout_s", 1800, (60, 7200), "wall time of hygiene reviews that finished"),
+    Tunable("optimizer_fetch_limit", 20000, (1000, 500000), "trace observations a week of work produces"),
+    Tunable("optimizer_top", 5, (1, 50), "rows of the optimizer report that led to an accepted proposal"),
+    Tunable("optimizer_max_proposals", 3, (1, 20), "proposals per run the person or the gates accepted"),
+)
+REGISTRY: dict[str, Tunable] = {t.name: t for t in _ALL}
+
+
+def _dir() -> Path:
+    from agentkit import modelfacts  # the facts dir: what this machine has learned (AGEHA_FACTS_DIR in tests)
+    return modelfacts.root()
+
+
+def _clamp(t: Tunable, v: float) -> float:
+    lo, hi = t.rail
+    v = min(max(float(v), lo), hi)
+    return float(round(v)) if t.integer else v
+
+
+def learned() -> dict[str, float]:
+    """The values learned on this machine: name -> value (unknown names and non-numbers are ignored)."""
+    try:
+        d = json.loads((_dir() / "tunables.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    return {k: v for k, v in d.items() if k in REGISTRY and isinstance(v, (int, float)) and not isinstance(v, bool)}
+
+
+def value(name: str):
+    """The value to use now: the learned one if there is one, else the starting value; always within the rail."""
+    t = REGISTRY[name]
+    v = _clamp(t, learned().get(name, t.start))
+    return int(v) if t.integer else v
+
+
+def learn(name: str, new: float, evidence: str, samples: int, now: float | None = None) -> float:
+    """Move a tunable to `new` (clamped to its rail) on `samples` measurements, and audit the change with its
+    evidence. Refused (ValueError) on too few samples or no evidence: a value never moves on one observation."""
+    t = REGISTRY[name]
+    if samples < t.min_samples:
+        raise ValueError(f"{name}: {samples} samples, {t.min_samples} needed to move it")
+    if not evidence.strip():
+        raise ValueError(f"{name}: a change needs its evidence")
+    old, v = value(name), _clamp(t, new)
+    d = _dir()
+    d.mkdir(parents=True, exist_ok=True)
+    values = {**learned(), name: v}
+    tmp = d / f"tunables.json.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(values, indent=2, sort_keys=True))
+    tmp.replace(d / "tunables.json")
+    with open(d / "tunables.jsonl", "a") as f:
+        f.write(json.dumps({"at": now or time.time(), "name": name, "old": old, "new": v, "asked": new,
+                            "samples": samples, "evidence": evidence}) + "\n")
+    return v
+
+
+def audit(name: str | None = None) -> list[dict]:
+    """Every recorded change, oldest first (of one tunable when `name` is given)."""
+    try:
+        lines = (_dir() / "tunables.jsonl").read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and (name is None or e.get("name") == name):
+            out.append(e)
+    return out

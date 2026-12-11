@@ -18,6 +18,7 @@ import json
 import re
 from pathlib import PurePosixPath
 
+from . import tunables
 from .gitutil import Change
 
 POLICY_FILE = ".agent-policy.json"
@@ -49,7 +50,6 @@ TEST_GLOBS = (
     "test_*.py", "*_test.py", "*_test.go", "*.test.*", "*.spec.*", "**/tests/**", "**/test/**",
     "**/__tests__/**", "**/spec/**",
 )
-RISK_DIFF_LINES = 200  # a diff with more added+removed lines than this is risky for the extra reviewers
 SENSITIVE_GLOBS = (
     "*auth*", "*crypt*", "*token*", "*password*", "*passwd*", "*permission*", "*secret*", "*session*",
     "*credential*", "*sandbox*",
@@ -209,12 +209,12 @@ def _diff_line_count(diff_text: str) -> int:
 def risk_reasons(changes: list[Change], diff_text: str, allowed_paths: tuple[str, ...],
                  extra_globs: list[str] = ()) -> list[str]:
     """Why the extra reviewers (codex, agy) must review this diff: every human_review_reason, a diff
-    with more than RISK_DIFF_LINES added/removed lines, or a changed path matching SENSITIVE_GLOBS.
+    with more than the risk_diff_lines tunable's added/removed lines, or a changed path matching SENSITIVE_GLOBS.
     Empty list = low risk, the independent claude reviewer alone is enough."""
     reasons = human_review_reasons(changes, diff_text, allowed_paths, extra_globs)
     n = _diff_line_count(diff_text)
-    if n > RISK_DIFF_LINES:
-        reasons.append(f"diff size: {n} added/removed lines (more than {RISK_DIFF_LINES})")
+    if n > (limit := tunables.value("risk_diff_lines")):
+        reasons.append(f"diff size: {n} added/removed lines (more than {limit})")
     for c in changes:
         for p in [c.path] + ([c.old_path] if c.old_path else []):
             if match(p, SENSITIVE_GLOBS):

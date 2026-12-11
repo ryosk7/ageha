@@ -59,9 +59,13 @@ the reviewer of its own amendment (independence is kept by the cast).
 ## Tunables (replaces fixed constants)
 
 One registry (`agentkit/tunables.py`): name, starting value, what measures it, safety rail (min/max). Learned
-values live on the machine (`~/.local/state/ageha/tunables.json`, with an append-only `tunables.jsonl` audit of
-every change and its evidence) and move only after a minimum number of samples. A test fails when a module adds
-a runtime-shaping numeric constant outside the registry. First entries: rounds ceiling (a runaway rail, not a
+values live on the machine (`tunables.json` in the facts dir, `~/.local/state/ageha/facts`, with an append-only
+`tunables.jsonl` audit of every change and its evidence) and move only after a minimum number of samples, never
+past the rail. Code reads a value where it is used (`tunables.value(name)`), so a learned one takes effect on the
+next read. A test (tests/test_tunables.py) fails when a module adds a module-level numeric constant outside the
+registry; numbers that do not shape the work (screen, file formats, transport, the gates' own parameters, which
+change only with the person) are listed there with their reason. Numbers written inline in a call (a
+`timeout=10` on a local command) are not seen by the lint yet. First entries: rounds ceiling (a runaway rail, not a
 stop rule), agent and verify timeouts, extra-review trigger, chat context window, redesign budget.
 
 ## Order of work (roadmap `lifecycle`)

@@ -184,7 +184,8 @@ class RunTest(unittest.TestCase):
 
     def test_a_session_that_never_starts_is_an_error_not_a_long_wait(self):
         fake = FakeHost()
-        with mock.patch.object(panes, "SESSION_GRACE_S", 0.2):
+        real = panes.tunables.value
+        with mock.patch.object(panes.tunables, "value", lambda n: 0.2 if n == "pane_session_grace_s" else real(n)):
             with self.assertRaisesRegex(RuntimeError, "dialog"):
                 panes.run(self.cmd("wait"), dict(os.environ), self.dir, self.done, fake.host(), 20,
                           started=lambda: False)

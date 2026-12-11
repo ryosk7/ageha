@@ -136,7 +136,7 @@ class RunTest(unittest.TestCase):
 
     def test_truncation_note(self):
         del os.environ["AGENT_OPTIMIZE_TRACE_JSON"]
-        obs = [{"traceId": "t", "name": "x"}] * core.FETCH_LIMIT
+        obs = [{"traceId": "t", "name": "x"}] * core.tunables.value("optimizer_fetch_limit")
         with mock.patch("agenttrace.otlp.load_config", return_value=object()), \
                 mock.patch("agenttrace.report.fetch", return_value=obs):
             r = core.run()
@@ -228,7 +228,7 @@ class ProposeTest(unittest.TestCase):
         (self.fake / "propose-1.json").write_text(json.dumps({"proposals": [good, *bad]}))
         written, rejected = propose.propose(self.report)
         self.assertEqual(len(written), 1)
-        self.assertEqual(len(rejected), 2)  # at most MAX_PROPOSALS are considered: the 4th is never read
+        self.assertEqual(len(rejected), 2)  # at most optimizer_max_proposals are considered: the 4th is never read
         from agentkit.spec import parse
         spec = parse(written[0].read_text())
         self.assertEqual(list(spec.allowed_paths), ["agentkit/agents.py"])

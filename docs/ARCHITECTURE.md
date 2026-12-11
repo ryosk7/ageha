@@ -108,6 +108,7 @@ Every event goes into an append-only event log (SQLite). State and the next step
 | Competing implementations | `ageha compete` | The variance of a single implementation |
 | Model traits | `models.json`, `~/.config/ageha/models.local.json`, `agentkit/registry.py` | Model dependencies scattered through the code |
 | A policy that derives behaviour from traits | `agentkit/fit.py` (pure functions) | Hard-coded roles and settings |
+| Tunables: every runtime-shaping number a starting value with a rail, learned values local and audited | `agentkit/tunables.py`, `tests/test_tunables.py` (rejects new fixed constants) | Limits set for one situation outliving it (D-0044) |
 | Connection adapters | `agentkit/runtimes.py`, `adapters/anthropic_proxy.py`, `bin/ageha-agent` | Differences between CLIs leaking everywhere |
 | Reproducible environment and pinned dependencies | `ageha setup`, `ageha deps`, `deps.json` | Manual setup; unchecked updates |
 | Improvement proposals | `ageha optimize propose` | Measurements that never lead to improvements |
