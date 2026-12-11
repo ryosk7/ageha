@@ -17,6 +17,12 @@ the same way.
 ## Steps
 
 1. **Research and design**: find the requirements, the existing code and what the change touches; settle the design.
+   First read the person's decisions (`docs/decisions`, the ledger; given at every session start by
+   hooks/decisions_notice.py) for the areas the change touches, and the roadmap it belongs to (`docs/roadmaps`).
+   Never contradict a decision; an open question is the person's to answer. If the design needs a change of
+   scope or of a decision, ask the person first and record the answer as a new decision file the same turn.
+   Give every design reviewer you consult (another vendor's CLI, a subagent) the relevant ledger entries and the
+   step's purpose as fixed constraints: a reviewer that does not know them proposes what the person ruled out.
 2. **Shared direction**: `AGENTS.md` at the repository root (written by a person, at most 80 lines) is given
    to the implementer and every reviewer, every time. In a repository without one, propose writing it first.
 3. **The spec**: Markdown outside the repository (the scratchpad, for example). The front matter is required.
@@ -26,8 +32,12 @@ the same way.
    allowed_paths:      # globs of files that may change, tests included; any other change goes to a person
      - src/foo/**
      - tests/test_foo.py
+   roadmap: process/S5  # the roadmap step this task implements (docs/roadmaps); every role is told its purpose
+   areas: [pipeline]    # ledger areas it touches; their decisions go to every role (default: all areas)
    ---
    ```
+   A `## Guarantees` section (`- G1: ...`) lists the promises the change must keep; a reviewer may then block on
+   the spec only by naming the guarantee it breaks.
    The body says the following. The implementer has none of the conversation's context, so the spec and the
    brief must be enough to do the work.
    - **Goal**: what it is for, and why it is needed
@@ -58,6 +68,14 @@ the same way.
      `evidence`), decide which requirement gives way or what replaces both, and write the amended spec. If the
      redesign changes what the person asked for (behaviour they would notice), ask them first; otherwise go on.
      Then `ageha resume <id> --spec <amended spec>`: the saved work and the open findings carry over.
+   - `4` escalated, `consult`: the implementer stopped to consult (kind, evidence and proposal in
+     `rounds[-1].consult`). Answer it in one turn: amend the spec and `ageha resume <id> --spec <amended spec>`,
+     or split the task; a `decision-conflict` consult goes to the person if the decision itself should change.
+   - `4` escalated, `intent`: the intent review found it is not the right change for the step (reasons with
+     evidence in `rounds[-1].intent`); no code review ran and it cannot be approved. Redesign and resume, or
+     discard. Every report names an `owner` (architect, chief, person): act on yours at once.
+   - A roadmap step allows one redesign and a roadmap three. Over budget, `run` and `resume` refuse; then cut
+     the scope explicitly or ask the person, and only then go on with `--over-budget "REASON"` (recorded).
    - `4` escalated, other reasons: read `stop_reason`. `not_fixed` (none of the earlier findings got fixed): split the spec or
      state the input domain. `max_rounds`: analyse the findings left. The work stays in the worktree and in
      `final.patch`. To go on, `ageha resume <id> [--spec amended spec]` (carries the work and the open findings
