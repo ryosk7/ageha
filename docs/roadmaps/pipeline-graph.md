@@ -5,7 +5,8 @@ goal: The task pipeline runs on LangGraph with a SQLite checkpoint per task, so 
 ## Steps
 
 ### S1: Graph runner, same behaviour
-status: doing
+status: done
+pr: 33
 purpose: `ageha run` drives the existing phases (context, contract, rounds, finalize) as nodes of one
   StateGraph with a SqliteSaver per task, under the `ageha setup` venv, with LangSmith tracing forced off and
   Langfuse still the tracer. Nothing a person or a test sees changes: every existing test and eval passes as it
