@@ -34,8 +34,11 @@ class OwnersTest(unittest.TestCase):
         self.assertEqual(decide.assess("escalated", "timeout", [], False).owner, "chief")
         self.assertIn("rounds[-1].intent", decide.next_step("intent"))
         # approved, but the base moved: handing it back is chief's job, not the person's
-        self.assertEqual(decide.assess("needs_human", "rebase_conflict", [], False).owner, "chief")
-        self.assertEqual(decide.assess("needs_human", "gate_failure", [], False).owner, "chief")
+        a = decide.assess("needs_human", "rebase_conflict", [], False)
+        self.assertEqual((a.owner, a.state), ("chief", "rebase_conflict"))
+        self.assertIn("ageha resume", a.next_step)
+        # other gate failures (such as uncommitted changes in the person's checkout) stay with the person
+        self.assertEqual(decide.assess("needs_human", "gate_failure", [], False).owner, "person")
 
 
 class PipelineProcessTest(RepoFixture):
@@ -319,6 +322,25 @@ class StrictLedgerNamesTest(unittest.TestCase):
                 subprocess.run(["git", "-C", tmp, *args], check=True, env=env)
             self.assertEqual([e.id for e in decisions.load_dir(d)], ["D-0001"])
             self.assertEqual([e.id for e in decisions.load_at(repo, "HEAD")], ["D-0001"])
+
+    def test_a_personal_entry_never_lives_in_a_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "P-0001.md").write_text(ENTRY.format(id="P-0001"))
+            with self.assertRaisesRegex(decisions.LedgerError, "never in a repository"):
+                decisions.load_dir(Path(tmp))
+            self.assertEqual([e.id for e in decisions.load_dir(Path(tmp), personal=True)], ["P-0001"])
+
+    def test_a_spec_citing_a_personal_decision_is_refused(self):
+        from agentkit import spec
+        with self.assertRaisesRegex(spec.SpecError, "personal decision"):
+            spec.parse("---\ntitle: t\nallowed_paths: [a.py]\n---\n\n## Goal\n\nAs P-0002 says, report in X.\n")
+
+    def test_a_link_is_not_a_decision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "x").write_text(ENTRY.format(id="D-0001"))
+            (Path(tmp) / "D-0001.md").symlink_to(Path(tmp) / "x")
+            with self.assertRaisesRegex(decisions.LedgerError, "not a link"):
+                decisions.load_dir(Path(tmp))
 
     def test_a_name_with_a_space_is_named_in_the_error(self):
         with tempfile.TemporaryDirectory() as tmp:

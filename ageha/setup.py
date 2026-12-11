@@ -43,6 +43,10 @@ LINKS = {"ageha": ROOT / "bin/ageha", "agent-task": ROOT / "bin/agent-task", "ag
          "agent-hygiene": ROOT / "bin/agent-hygiene", "ageha-agent": AGENT_LAUNCHER,
          "automode-off": ROOT / "bin/automode-off"}
 EDIT_HOOK = f"python3 {ROOT / 'hooks/edit_check.py'}"
+DECISIONS_HOOK = f"python3 {ROOT / 'hooks/decisions_notice.py'}"
+# The orchestrator's own Claude Code config: the decision ledger goes to it at every session start (also after
+# compaction and /clear). Never to the implementers' config dirs: the private ledger has no business there.
+ORCHESTRATOR_SETTINGS = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude") / "settings.json"
 
 
 def links() -> dict[str, Path]:
@@ -84,22 +88,36 @@ def _edit_hooks(apply: bool) -> list[Step]:
 
 
 def _edit_hook(settings: Path, apply: bool) -> Step:
+    return _hook(settings, apply, "edit hook", "PostToolUse", EDIT_HOOK, {"matcher": "Edit|Write|MultiEdit"},
+                 "start that model once with ageha-agent")
+
+
+def _decisions_hook(apply: bool, settings: Path | None = None) -> Step:
+    return _hook(settings or ORCHESTRATOR_SETTINGS, apply, "decisions hook", "SessionStart", DECISIONS_HOOK,
+                 {}, "start Claude Code once", timeout=15)
+
+
+def _hook(settings: Path, apply: bool, name: str, event: str, command: str, extra: dict, missing: str,
+          timeout: int | None = None) -> Step:
+    """Register `command` once under `event`; an entry for the same script from another checkout is replaced."""
     if not settings.is_file():
-        return Step("edit hook", False, f"{settings} not found (start that model once with ageha-agent)")
+        return Step(name, False, f"{settings} not found ({missing})")
+    script = command.split()[-1].rsplit("/", 2)[-2:]  # hooks/<file>.py
     data = json.loads(settings.read_text())
-    post = data.setdefault("hooks", {}).setdefault("PostToolUse", [])
-    ours = [e for e in post if any(h.get("command", "").endswith("hooks/edit_check.py") for h in e.get("hooks", []))]
-    if len(ours) == 1 and any(h.get("command") == EDIT_HOOK for h in ours[0].get("hooks", [])):
-        return Step("edit hook", True, "ok")
+    entries = data.setdefault("hooks", {}).setdefault(event, [])
+    ours = [e for e in entries if any(h.get("command", "").endswith("/".join(script)) for h in e.get("hooks", []))]
+    if len(ours) == 1 and any(h.get("command") == command for h in ours[0].get("hooks", [])):
+        return Step(name, True, "ok")
     if not apply:
-        return Step("edit hook", False, f"PostToolUse edit_check.py not registered (or registered from "
-                                                    f"another checkout) in {settings}")
-    post[:] = [e for e in post if e not in ours]  # an entry from another checkout is replaced, never duplicated
-    post.append({"matcher": "Edit|Write|MultiEdit", "hooks": [{"type": "command", "command": EDIT_HOOK}]})
+        return Step(name, False, f"{event} {script[-1]} not registered (or registered from another checkout) "
+                                 f"in {settings}")
+    entries[:] = [e for e in entries if e not in ours]
+    hook = {"type": "command", "command": command, **({"timeout": timeout} if timeout else {})}
+    entries.append({**extra, "hooks": [hook]})
     tmp = settings.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     os.replace(tmp, settings)
-    return Step("edit hook", True, f"registered in {settings}")
+    return Step(name, True, f"registered in {settings}")
 
 
 def venv_python() -> Path:
@@ -218,6 +236,7 @@ def run(apply: bool) -> list[Step]:
     steps = [_link(n, t, apply) for n, t in links().items()]
     steps += _connections()
     steps += _edit_hooks(apply)
+    steps.append(_decisions_hook(apply))
     steps += _trust(apply)
     try:
         steps.append(_venv(apply))

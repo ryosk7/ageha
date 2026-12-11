@@ -56,6 +56,9 @@ def render(t: Task, spec_text: str = "") -> str:
     out += ["## Rounds", ""]
     for r in t.rounds:
         out.append(f"- round {r['round']}: {r.get('outcome')} (verify: {r.get('verify_summary', '-')})")
+        for key in ("intent_note", "note"):
+            if r.get(key):
+                out.append(f"  - {r[key]}")
         for f in (r.get("review") or {}).get("findings", []):
             out.append(f"  - [{f['severity']}/{f['category']}] {f['summary']}")
     if t.human_reasons:

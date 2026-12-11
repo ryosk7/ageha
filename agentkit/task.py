@@ -6,6 +6,7 @@ Exit codes of `run` / `approve`: 0 merged, 3 needs a human (verified, policy say
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -144,10 +145,11 @@ def _same_spec(old: Task, spec: Spec) -> bool:
 
 
 def _carried_intent(t: Task, old: Task, spec: Spec) -> dict | None:
-    """A `proceed` intent verdict a resumed task keeps: same spec, judged against the same decisions."""
+    """A `proceed` intent verdict a resumed task keeps: same spec, judged against the same context (the
+    decisions' text and the step's purpose, by digest)."""
     intent = next((r["intent"] for r in old.rounds if r.get("intent")), None) or old.context.get("carried_intent")
     if (not intent or intent["verdict"] != "proceed" or not _same_spec(old, spec)
-            or old.context.get("decisions") != t.context.get("decisions")):
+            or old.context.get("digest") != t.context.get("digest")):
         return None
     return {**intent, "from": intent.get("from", old.id)}
 
@@ -170,6 +172,7 @@ def _context(repo: Path, sha: str, spec: Spec) -> tuple[str, dict]:
     info["decisions"] = list(decisions.ids(chosen))
     info["open_questions"] = [d.id for d in chosen if d.status == "open"]
     info["spec_goal"] = prrecord.spec_goal(spec.raw)
+    info["digest"] = hashlib.sha256(text.encode()).hexdigest()[:16]
     return text, info
 
 
@@ -239,6 +242,12 @@ def _repo_key(path: str) -> str:
     return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else path
 
 
+def _cached(keys: dict, repo: str) -> str:
+    if repo not in keys:
+        keys[repo] = _repo_key(repo)
+    return keys[repo]
+
+
 def redesign_budget(repo: Path, ref: str) -> str:
     """Why a new task on roadmap step `ref` is over budget ("" when it is within)."""
     name, _ = ref.split("/", 1)
@@ -246,7 +255,7 @@ def redesign_budget(repo: Path, ref: str) -> str:
     failed = [t for t in store.all_tasks() if t.rounds and t.stop_reason in DESIGN_STOPS
               and t.status is not Status.MERGED
               and str(t.context.get("roadmap", "")).split("/", 1)[0] == name
-              and keys.setdefault(t.repo, _repo_key(t.repo)) == key]
+              and _cached(keys, t.repo) == key]
     on_step = sum(1 for t in failed if t.context.get("roadmap") == ref)
     if on_step > STEP_REDESIGNS:
         return f"step {ref} has had {on_step} tasks that implemented and did not merge (budget: {STEP_REDESIGNS} redesign)"
@@ -260,7 +269,8 @@ def check_budget(repo: Path, spec: Spec, resume_from: Task | None, over_budget: 
     gives a reason; returns what was spent, for the record. Continuing work that stopped for a reason other than
     its design (a rebase conflict, a timeout) is not a redesign. A resume is held to the predecessor's step too,
     so dropping `roadmap:` from an amended spec does not escape the budget."""
-    if resume_from is not None and resume_from.stop_reason not in DESIGN_STOPS:
+    if (resume_from is not None and resume_from.stop_reason not in DESIGN_STOPS
+            and spec.roadmap == resume_from.context.get("roadmap", "")):
         return ""
     refs = {spec.roadmap, str((resume_from.context if resume_from else {}).get("roadmap", ""))} - {""}
     spent = "; ".join(filter(None, (redesign_budget(repo, r) for r in sorted(refs))))

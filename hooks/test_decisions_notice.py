@@ -45,15 +45,42 @@ class DecisionsNoticeTest(unittest.TestCase):
         self.assertIn("D-0025", text)                         # ageha's own ledger (bare `ageha` is the chat)
         self.assertIn("needs the person's OK", text)
         self.assertLess(text.index("Open questions"), text.index("PERSONAL-MARKER"))
+        self.assertLess(text.index("PERSONAL-MARKER"), text.index("D-0013"))  # personal open questions come first
 
     def test_agent_to_agent_sessions_get_nothing(self):
         self.assertEqual(self.run_hook(env={**self.env, "AGENT_TO_AGENT": "1"}), "")
 
-    def test_a_broken_ledger_is_reported_not_hidden(self):
+    def test_a_broken_ledger_is_reported_and_the_others_still_given(self):
         (self.repo / "docs/decisions/D-0002.md").write_text("no front matter\n")
-        p = subprocess.run([sys.executable, str(HOOK)], input=json.dumps({"cwd": str(self.repo)}),
-                           capture_output=True, text=True, env=self.env)
-        self.assertIn("cannot be read", json.loads(p.stdout)["systemMessage"])
+        text = self.run_hook()
+        self.assertIn("this repository ledger cannot be read", text)
+        self.assertIn("PERSONAL-MARKER", text)
+
+    def test_the_text_stays_small_and_cuts_with_a_pointer(self):
+        sys.path.insert(0, str(HOOK.parent))
+        import decisions_notice
+        for n in range(2, 200):
+            (self.config / f"ageha/decisions/P-{n:04d}.md").write_text(
+                ENTRY.format(id=f"P-{n:04d}", status="active", text="long " * 80))
+        text = self.run_hook()
+        self.assertLessEqual(len(text), decisions_notice.MAX_CHARS)
+        self.assertIn("PERSONAL-MARKER", text)  # open questions come before what is cut
+        self.assertIn("read the rest in", text)
+
+    def test_a_repository_is_given_once_whichever_worktree(self):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "x"], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True, env=self.env)
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "-m", "ledger"], check=True, env=self.env)
+        other = Path(self.tmp.name) / "wt"
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "add", "-q", str(other)], check=True, env=self.env)
+        sys.path.insert(0, str(HOOK.parent))
+        import decisions_notice
+        from unittest import mock
+        with mock.patch.object(decisions_notice, "HERE", self.repo), mock.patch.dict(os.environ, self.env):
+            labels = [label for label, _, _ in decisions_notice.sources(str(other))]
+        self.assertEqual(len(labels), 2, labels)  # personal + the repository once, not once per worktree
 
 
 if __name__ == "__main__":
