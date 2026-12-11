@@ -29,6 +29,8 @@ purpose: A task that needs the person waits as a graph interrupt; the approval m
 
 ### S5: Stops route to their owner
 status: todo
+note: the behaviour is built first in the current runner by lifecycle/S2 (docs/design/lifecycle.md); this step
+  maps those transitions onto graph nodes.
 purpose: A stop whose owner is chief or architect (consult, intent, spec_conflict, timeouts) goes to that role
   inside the graph, within the redesign budget, instead of ending the task and waiting to be noticed; a
   decision that is the person's still stops and asks (D-0015, D-0034).
