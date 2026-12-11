@@ -398,17 +398,19 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
           f"(independent {cast.reviewer.name}{''.join(', ' + e for e in names if run_extra)})...", round=n,
           who=[cast.reviewer.name] + (names if run_extra else []))
     if rnd.get("tests_catch_change") is False:
-        follow_up += agents.weak_tests_section(tuple(rnd.get("changed_tests", ())))
-    review_prompt = agents.code_review_prompt(spec.visible, t.base_sha, v.label, scratch, brief, follow_up)
+        follow_up += agents.weak_tests_section(tuple(rnd.get("changed_tests", ())), spec.guarantees)
+    review_prompt = agents.code_review_prompt(spec.visible, t.base_sha, v.label, scratch, brief, follow_up,
+                                              spec.guarantees)
     with tracing.phase(f"round {n}: review ({cast.reviewer.name})", "evaluator",
                        **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
-        primary = agents.review_code(cast.reviewer, wt, review_prompt, t.dir / "logs" / f"review-{n}.txt", scratch)
+        primary = agents.review_code(cast.reviewer, wt, review_prompt, t.dir / "logs" / f"review-{n}.txt", scratch,
+                                     spec.guarantees)
         tracing.annotate(output=primary)
     results = {}
     if run_extra:
         with tracing.phase(f"round {n}: review ({', '.join(names)})", "evaluator",
                            **tracing.metadata(reviewers=names, round=n)):
-            results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch)
+            results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch, spec.guarantees)
             tracing.annotate(output=results, level="WARNING" if any(isinstance(r, str) for r in results.values()) else None)
     elif extra:
         _say(f"round {n}: extra reviewers skipped (low risk)")

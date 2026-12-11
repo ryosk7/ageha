@@ -15,7 +15,8 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from agentkit import decide  # noqa: E402
-from agentkit.agents import CONTRACT_PROMPT, CONSULT_KINDS, normalize_contract, parse_consult  # noqa: E402
+from agentkit.agents import (CONTRACT_PROMPT, CONSULT_KINDS, GUARANTEE_PARAGRAPH,  # noqa: E402
+                             normalize_contract, parse_consult)
 AGENT_TASK = HERE.parent / "bin" / "agent-task"
 SPEC = "---\ntitle: Add div\nallowed_paths:\n  - calc.py\n  - test_calc.py\n---\n\nAdd div(a, b).\n"
 FAIL_REVIEW = {"verdict": "request_changes", "findings": [
@@ -26,6 +27,11 @@ FAIL_REVIEW = {"verdict": "request_changes", "findings": [
 def fail_review(n_blocking: int) -> dict:
     return {"verdict": "request_changes", "findings": [{**FAIL_REVIEW["findings"][0], "summary": f"problem {i}"}
                                                        for i in range(n_blocking)]}
+
+
+# one blocking spec finding with a reproduction that names no declared guarantee
+NO_GUARANTEE_REVIEW = {"verdict": "request_changes", "findings": [
+    {**FAIL_REVIEW["findings"][0], "basis": "spec", "guarantee": ""}]}
 
 
 class RepoFixture(unittest.TestCase):
@@ -316,6 +322,26 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 1), r)
         f = self.task_state(r)["rounds"][0]["review"]["findings"][0]
         self.assertEqual((f["severity"], f["downgraded"]), ("minor", "blocking needs a reproduction"))
+
+    def test_a_spec_finding_naming_no_declared_guarantee_does_not_block(self):
+        self.spec.write_text(SPEC + "\n## Guarantees\n- G1: div never divides by zero\n")
+        self.script("implement-1.sh", "echo '# x' >> calc.py\n")
+        self.script("review-1.json", json.dumps(NO_GUARANTEE_REVIEW))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 1), r)
+        f = self.task_state(r)["rounds"][0]["review"]["findings"][0]
+        self.assertEqual((f["severity"], f["downgraded"]), ("minor", "names no declared guarantee"))
+        self.assertIn(GUARANTEE_PARAGRAPH, (self.fake / "prompt-review-1.txt").read_text())
+
+    def test_the_same_review_still_blocks_a_spec_without_guarantees(self):
+        self.script("implement-1.sh", "echo '# x' >> calc.py\n")
+        self.script("review-1.json", json.dumps(NO_GUARANTEE_REVIEW))
+        rc, r = self.run_task()
+        review = self.task_state(r)["rounds"][0]["review"]
+        self.assertEqual(review["verdict"], "request_changes")
+        self.assertEqual(review["findings"][0]["severity"], "blocking")
+        self.assertNotIn("downgraded", review["findings"][0])
+        self.assertNotIn(GUARANTEE_PARAGRAPH, (self.fake / "prompt-review-1.txt").read_text())
 
     def test_base_moving_under_the_work_is_resolved_by_the_implementer_not_a_human(self):
         # implementing round 1 races a conflicting commit on main; the merge gate cannot rebase, so the work is

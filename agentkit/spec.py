@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import yaml
@@ -29,6 +30,7 @@ class Spec:
     body: str
     raw: str
     acceptance: tuple[str, ...] = ()
+    guarantees: tuple[str, ...] = ()
 
     @property
     def visible(self) -> str:
@@ -78,4 +80,50 @@ def parse(text: str) -> Spec:
     body = text[end + 4:].lstrip("\n")
     if not body.strip():
         raise SpecError("spec body is empty")
-    return Spec(title.strip(), tuple(p.strip() for p in paths), body, text, tuple(c.strip() for c in acceptance))
+    return Spec(title.strip(), tuple(p.strip() for p in paths), body, text, tuple(c.strip() for c in acceptance),
+                _guarantees(body))
+
+
+_GUARANTEE_ID = re.compile(r"^\s*[-*]\s+\**(G[0-9]+)\**\s*[:.)]")
+
+
+def _guarantees(body: str) -> tuple[str, ...]:
+    """The guarantee ids declared in the body's single `## Guarantees` section, in declaration order.
+
+    The section starts at a line that is exactly `## Guarantees` (trailing whitespace is fine) and ends at the
+    next line starting with `## ` or the end of the body. Inside it, a declaration is a line like
+    `- G1: ...`, `* **G2**: ...` or `- G3. ...`; other lines (continuations, prose) are ignored. Every line
+    inside a fenced code block (from a line whose stripped text starts with ``` to the next such line) is
+    skipped, so examples in a fence never declare anything. Only ``` fences are recognised: a `## Guarantees`
+    inside a ~~~ fence still counts. A declaration-looking line outside the section is not a guarantee.
+    SpecError when a `## Guarantees` section exists but declares no id, when there is more than one
+    `## Guarantees` section, or when an id is declared twice.
+    """
+    ids: list[str] = []
+    in_fence = in_section = False
+    sections = 0
+    for line in body.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if line.rstrip() == "## Guarantees":
+            sections += 1
+            in_section = True
+            continue
+        if in_section and line.startswith("## "):
+            in_section = False
+            continue
+        if not in_section:
+            continue
+        m = _GUARANTEE_ID.match(line)
+        if m and m.group(1) not in ids:
+            ids.append(m.group(1))
+        elif m:
+            raise SpecError(f"guarantee {m.group(1)} is declared twice")
+    if sections > 1:
+        raise SpecError("more than one '## Guarantees' section")
+    if sections == 1 and not ids:
+        raise SpecError("the '## Guarantees' section declares no guarantee ids")
+    return tuple(ids)

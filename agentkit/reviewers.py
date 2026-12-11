@@ -68,13 +68,15 @@ def review_when() -> str:
     return value
 
 
-def _one(model: Model, wt: Path, prompt: str, log_dir: Path, n: int, scratch: Path) -> tuple[str, dict | str]:
+def _one(model: Model, wt: Path, prompt: str, log_dir: Path, n: int, scratch: Path,
+         guarantees: tuple[str, ...] = ()) -> tuple[str, dict | str]:
     tmp = Path(tempfile.mkdtemp(prefix=f"agentkit-{model.name}-"))
     copy = tmp / "wt"
     try:
         subprocess.run(["git", "-C", str(wt), "worktree", "add", "-q", "--detach", str(copy), "HEAD"],
                        check=True, capture_output=True)
-        return model.name, agents.review_code(model, copy, prompt, log_dir / f"review-{n}-{model.name}.txt", scratch)
+        return model.name, agents.review_code(model, copy, prompt, log_dir / f"review-{n}-{model.name}.txt", scratch,
+                                              guarantees=guarantees)
     except (agents.AgentError, subprocess.CalledProcessError, OSError) as e:
         return model.name, f"{type(e).__name__}: {e}"
     finally:
@@ -82,13 +84,13 @@ def _one(model: Model, wt: Path, prompt: str, log_dir: Path, n: int, scratch: Pa
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def review_extra(models: list[Model], wt: Path, prompt: str, log_dir: Path, n: int,
-                 scratch: Path) -> dict[str, dict | str]:
+def review_extra(models: list[Model], wt: Path, prompt: str, log_dir: Path, n: int, scratch: Path,
+                 guarantees: tuple[str, ...] = ()) -> dict[str, dict | str]:
     """model name -> review dict, or an error string when that reviewer was unavailable."""
     if not models:
         return {}
     with ThreadPoolExecutor(max_workers=len(models)) as pool:
-        return dict(pool.map(lambda m: _one(m, wt, prompt, log_dir, n, scratch), models))
+        return dict(pool.map(lambda m: _one(m, wt, prompt, log_dir, n, scratch, guarantees), models))
 
 
 def merge(primary_name: str, primary: dict, extra: dict[str, dict | str]) -> dict:

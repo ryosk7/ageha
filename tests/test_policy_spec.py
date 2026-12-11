@@ -188,6 +188,35 @@ class SpecTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(spec.SpecError):
                 spec.parse(text)
 
+    def test_guarantees_parsed_in_order(self):
+        body = ("---\ntitle: Add div\nallowed_paths: [a]\n---\n\n## Goal\nAdd div.\n\n"
+                "## Guarantees\n- G1: a\n* **G2**: b\na continuation line\n- G3. c\n\n## Next\n- G9: x\n")
+        s = spec.parse(body)
+        self.assertEqual(s.guarantees, ("G1", "G2", "G3"))
+
+    def test_no_guarantees_section_is_empty(self):
+        self.assertEqual(spec.parse(GOOD).guarantees, ())
+
+    def test_guarantees_inside_a_fence_declare_nothing(self):
+        body = ("---\ntitle: Add div\nallowed_paths: [a]\n---\n\n## Goal\nAdd div.\n\n```\n"
+                "## Guarantees\n- G5: y\n```\n")
+        self.assertEqual(spec.parse(body).guarantees, ())
+
+    def test_guarantee_declarations_outside_the_section_are_not_guarantees(self):
+        body = "---\ntitle: Add div\nallowed_paths: [a]\n---\n\n## Goal\n- G1: not a guarantee\n"
+        self.assertEqual(spec.parse(body).guarantees, ())
+
+    def test_guarantees_errors(self):
+        bad = {
+            "empty section": "---\ntitle: x\nallowed_paths: [a]\n---\n## Guarantees\nprose only\n",
+            "two sections": "---\ntitle: x\nallowed_paths: [a]\n---\n## Guarantees\n- G1: a\n"
+                             "## More\n## Guarantees\n- G2: b\n",
+            "duplicated id": "---\ntitle: x\nallowed_paths: [a]\n---\n## Guarantees\n- G1: a\n- G1: b\n",
+        }
+        for name, text in bad.items():
+            with self.subTest(name), self.assertRaises(spec.SpecError):
+                spec.parse(text)
+
 
 if __name__ == "__main__":
     unittest.main()
