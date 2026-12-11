@@ -1136,6 +1136,56 @@ class InTaskRedesignTest(RepoFixture):
         self.assertEqual((rc, r["status"]), (0, "merged"), r)
         self.assertNotIn("FOLLOW-UP REVIEW", (self.fake / "prompt-review-2.txt").read_text())
 
+    def test_over_the_budget_the_consult_is_not_answered(self):
+        Path(self.env["AGENTKIT_CONFIG"]).write_text(json.dumps({"task_token_budget": 1000}))
+        self.script("implement-1.result.json", json.dumps({
+            "type": "result", "is_error": False, "session_id": "s", "usage": {"input_tokens": 900, "output_tokens": 200},
+            "result": "CONSULT " + json.dumps({"kind": "missing-info", "evidence": "e", "proposal": "p"})}))
+        self.amend(1)
+        rc, r = self.run_task()
+        self.assertEqual((r["status"], r["stop_reason"]), ("escalated", "consult"), r)  # the consult is shown
+        self.assertFalse((self.fake / "codex-prompt-1.txt").exists())  # but nothing more is spent on it
+        self.assertEqual(self.calls("implement"), 1)
+
+    def test_the_record_shows_the_intent_verdict_on_the_current_revision(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("intent-1.json", json.dumps({"verdict": "redesign", "reasons": [
+            {"kind": "off_purpose", "detail": "OLD-VERDICT", "evidence": "calc.py:3"}]}))
+        self.amend(1)
+        self.script("implement-2.sh", "echo 'y = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        record = Path(r["record"]).read_text()
+        self.assertIn("Intent review: proceed", record)
+        self.assertNotIn("OLD-VERDICT", record)
+
+    def test_contract_logs_of_every_loop_are_kept(self):
+        self.script("implement-1.result.json", self.result_json("CONSULT " + json.dumps(
+            {"kind": "missing-info", "evidence": "e", "proposal": "p"})))
+        self.amend(1)
+        self.script("implement-2.sh", "echo 'y = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        logs = sorted(f.name for f in (Path(r["state"]).parent / "logs").glob("contract*.txt"))
+        self.assertEqual(logs, ["contract-2.txt", "contract.txt"])
+
+    def test_a_resume_after_a_redesign_does_not_reuse_verdicts_on_the_old_revision(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
+            {**FAIL_REVIEW["findings"][0], "basis": "spec-conflict", "summary": "OLD-CONFLICT"}]}))
+        self.amend(1)
+        self.script("implement-2.result.json", self.result_json("CONSULT " + json.dumps(
+            {"kind": "too-big", "evidence": "e", "proposal": "split"})))
+        rc, first = self.run_task()
+        self.assertEqual(first["stop_reason"], "consult", first)
+        self.assertEqual(self.calls("intent"), 1)
+        p = subprocess.run([str(AGENT_TASK), "resume", first["task"]], capture_output=True, text=True, env=self.env)
+        second = json.loads(p.stdout[p.stdout.index("{\n"):])
+        self.assertEqual(second["status"], "merged", second)
+        self.assertEqual(self.calls("intent"), 2)  # revision 2 had no intent verdict yet: judged now
+        last = sorted(self.fake.glob("prompt-review-*.txt"))[-1].read_text()
+        self.assertNotIn("OLD-CONFLICT", last)
+
     def test_without_a_usable_amendment_the_stop_keeps_its_reason_and_message(self):
         self.script("implement-1.result.json", self.result_json("CONSULT " + json.dumps(
             {"kind": "spec-conflict", "evidence": "A and not A", "proposal": "drop A"})))
