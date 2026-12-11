@@ -1,7 +1,7 @@
 """The agent-task loop: contract review -> implement -> verify -> adversarial review -> merge gate -> merge.
 
 Exit codes of `run` / `approve`: 0 merged, 3 needs a human (verified, policy says ask),
-4 escalated (no clean review within MAX_ROUNDS rounds of one spec revision, a design stop the architect could
+4 escalated (the work stopped progressing, or ROUND_RAIL rounds of one spec revision without a clean review, a design stop the architect could
 not answer, or a spec it could not get accepted: stop_reason contract_rejected), 1 error. Status 5 (contract rejected) is no longer produced; old records may carry it.
 """
 
@@ -21,7 +21,9 @@ from . import agents, config, decide, decisions, human, prrecord, notify as noti
 from .spec import Spec
 from .store import Status, Task
 
-MAX_ROUNDS = 3
+# A runaway rail per spec revision, not a round budget: decide.after_round stops on no progress first
+# (roadmap lifecycle/S3). A starting value (D-0044) until the tunables registry learns it (lifecycle/S4).
+ROUND_RAIL = 8
 LEGACY_STALE_S = 3 * 3600  # a pre-`pid` running task untouched this long is treated as dead
 EXIT = {Status.MERGED: 0, Status.NEEDS_HUMAN: 3, Status.ESCALATED: 4, Status.CONTRACT_REJECTED: 5,
         Status.ERROR: 1, Status.DISCARDED: 0}
@@ -447,6 +449,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         t.implementer_session = reply.session_id or t.implementer_session
         rnd["implementer_report"] = reply.text[-4000:]
         rnd["head"] = gitutil.rev(wt, "HEAD")
+        rnd["tree"] = gitutil.git(wt, "rev-parse", "HEAD^{tree}")  # the code itself: a repeat is an oscillation
         t.save()
         events.append(t.id, "implemented", round=n, session=reply.session_id, usage=reply.usage,
                       head=gitutil.rev(wt, "HEAD"))
@@ -474,7 +477,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         rev_rounds = [r for r in t.rounds if r.get("revision", 1) == revision]
         if gitutil.rev(wt, "HEAD") == t.base_sha:
             rnd["outcome"] = "no changes"
-            d = decide.after_round(rev_rounds, MAX_ROUNDS)
+            d = decide.after_round(rev_rounds, ROUND_RAIL)
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail)
@@ -492,7 +495,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             rnd["outcome"] = "verify failed"
             t.save()
             _say(f"round {n}: {v.label} failed ({v.summary})")
-            d = decide.after_round(rev_rounds, MAX_ROUNDS)
+            d = decide.after_round(rev_rounds, ROUND_RAIL)
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; last verify failed ({v.summary})")
@@ -507,7 +510,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             t.save()
             events.append(t.id, "verified", round=n, ok=False, label="acceptance", summary=failed.summary)
             _say(f"round {n}: hidden acceptance check failed ({failed.summary})")
-            d = decide.after_round(rev_rounds, MAX_ROUNDS)
+            d = decide.after_round(rev_rounds, ROUND_RAIL)
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; acceptance failed ({failed.summary})")
@@ -562,7 +565,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         events.append(t.id, "reviewed", round=n, verdict=review["verdict"], reviewers=review.get("reviewers"),
                       blocking=decide.blocking_count(rnd), findings=review["findings"],
                       unavailable=review.get("unavailable"))
-        d = decide.after_round(rev_rounds, MAX_ROUNDS)
+        d = decide.after_round(rev_rounds, ROUND_RAIL)
         events.append(t.id, "decided", round=n, action=d.action, reason=d.reason, detail=d.detail)
         if d.action == decide.STOP and d.reason == "spec_conflict":
             conflicts = [f for f in decide.open_blocking(rnd) if f.get("basis") == "spec-conflict"]

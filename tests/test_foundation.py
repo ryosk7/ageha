@@ -59,6 +59,27 @@ class DecideTest(unittest.TestCase):
         d = decide.after_round([rnd("request_changes", 3), rnd("request_changes", 2), rnd("request_changes", 1)], 3)
         self.assertEqual((d.action, d.reason), ("stop", "max_rounds"))
 
+    def test_code_that_returns_to_an_earlier_state_is_an_oscillation(self):
+        r1, r2, r3 = rnd("request_changes", 3), rnd("request_changes", 2), rnd("request_changes", 1)
+        r1["tree"], r2["tree"], r3["tree"] = "A", "B", "A"
+        d = decide.after_round([r1, r2, r3], 8)
+        self.assertEqual((d.action, d.reason), ("stop", "no_progress"))
+        self.assertIn("round 1", d.detail)
+        r3["tree"] = "C"
+        self.assertEqual(decide.after_round([r1, r2, r3], 8).action, "next_round")
+
+    def test_two_rounds_without_changes_stop(self):
+        d = decide.after_round([rnd("no changes"), rnd("no changes")], 8)
+        self.assertEqual((d.action, d.reason), ("stop", "no_progress"))
+        self.assertEqual(decide.after_round([rnd("no changes")], 8).action, "next_round")
+
+    def test_the_same_verification_failure_twice_stops_but_a_different_one_goes_on(self):
+        a, b = rnd("verify failed"), rnd("verify failed")
+        a["verify_summary"] = b["verify_summary"] = "FAILED test_div"
+        self.assertEqual(decide.after_round([a, b], 8).reason, "no_progress")
+        b["verify_summary"] = "FAILED test_mod"
+        self.assertEqual(decide.after_round([a, b], 8).action, "next_round")
+
     def test_fixed_previous_finding_is_progress_even_with_a_new_one(self):
         r2 = rnd("request_changes", 1)
         r2["review"]["previous"] = [{"number": 1, "status": "fixed", "reviewer": "codex"}]

@@ -94,7 +94,10 @@ the same way.
      then cut the scope explicitly or ask the person, and only then go on with `--over-budget "REASON"`
      (recorded).
    - `4` escalated, other reasons: read `stop_reason`. `not_fixed` (none of the earlier findings got fixed): split the spec or
-     state the input domain. `max_rounds`: analyse the findings left. The work stays in the worktree and in
+     state the input domain. `no_progress`: the findings did not decrease, two rounds made no changes, the same
+     verification failure repeated, or the code went back to an earlier round's state. Rounds have no fixed
+     count: work goes on while it progresses; `max_rounds` is only the runaway rail (8 rounds of one spec
+     revision, still converging): analyse the findings left. The work stays in the worktree and in
      `final.patch`. To go on, `ageha resume <id> [--spec amended spec]` (carries the work and the open findings
      over); otherwise `ageha discard <id>`. If the review seems too strict, point the person to `ageha approve`
      (it shows the open findings and asks).
