@@ -47,35 +47,48 @@ def after_round(rounds: list[dict], rail: int) -> Decision:
         return Decision(STOP, "spec_conflict",
                         "the spec contradicts itself: " + "; ".join(f.get("summary", "") for f in conflicts))
     reason = {"no changes": "no_changes", "verify failed": "verify_failed"}.get(outcome, "changes_requested")
+    stop = _no_progress(rounds)
+    if stop:
+        return stop
+    if n >= rail:  # still progressing: only the runaway rail stops it
+        return Decision(STOP, "max_rounds", f"no clean review after {n} rounds, still converging (the runaway rail)")
+    return Decision(NEXT_ROUND, reason)
+
+
+def _no_progress(rounds: list[dict]) -> Decision | None:
+    """Why the last round shows the work is not progressing, or None."""
+    last, n = rounds[-1], len(rounds)
+    outcome = last.get("outcome")
+    statuses = [p.get("status") for p in (last.get("review") or {}).get("previous", [])]
+    if "fixed" in statuses:
+        # Reviewers said earlier findings are fixed: that is progress, even if the fix surfaced something new
+        # (a count comparison stopped such a task on 2026-12-09) or the code passed through an earlier state.
+        return None
     if outcome != "no changes" and last.get("tree"):
-        back = next((i for i, r in enumerate(rounds[:-1], 1) if r.get("tree") == last["tree"]), None)
+        # the code is what an earlier round already submitted and had judged (verified and reviewed, or failed)
+        back = next((r for r in rounds[:-1] if r.get("tree") == last["tree"]
+                     and r.get("outcome") in ("verify failed", "request_changes")), None)
         if back:
-            return Decision(STOP, "no_progress", f"the code went back to what it was after round {back} (oscillation)")
-    if n >= rail:
-        return Decision(STOP, "max_rounds", f"no clean review after {n} rounds (the runaway rail)")
+            return Decision(STOP, "no_progress", f"the code went back to what it was after round "
+                                                 f"{back.get('round', rounds.index(back) + 1)} (oscillation)")
     cur = blocking_count(last)
     if cur is None and n >= 2:
         before = rounds[-2]
         if outcome == "no changes" and before.get("outcome") == "no changes":
             return Decision(STOP, "no_progress", "two rounds in a row made no changes")
         if (outcome == "verify failed" and before.get("outcome") == "verify failed"
-                and last.get("verify_summary") == before.get("verify_summary")):
+                and last.get("verify_failure") and last.get("verify_failure") == before.get("verify_failure")):
             return Decision(STOP, "no_progress",
                             f"the same verification failure twice in a row ({last.get('verify_summary', '')})")
     prev = next((c for c in (blocking_count(r) for r in reversed(rounds[:-1])) if c is not None), None)
     if cur is None or not prev:
-        return Decision(NEXT_ROUND, reason)
-    statuses = [p.get("status") for p in (last.get("review") or {}).get("previous", [])]
+        return None
     if statuses:
-        # Reviewers said which earlier findings are fixed: progress is fixing them, even if the fix surfaced
-        # something new (a count comparison stopped such a task on 2026-12-09). Stop only when none was fixed.
-        if "fixed" in statuses:
-            return Decision(NEXT_ROUND, reason)
         return Decision(STOP, "not_fixed", f"none of the {prev} blocking finding(s) of the previous round was fixed")
     if cur >= prev:  # reviewers gave no per-finding status: fall back to the count
         return Decision(STOP, "no_progress",
                         f"blocking findings did not decrease ({prev} -> {cur}); revise or split the spec")
-    return Decision(NEXT_ROUND, reason)
+    return None
 
 
 def open_blocking(rnd: dict) -> list[dict]:
