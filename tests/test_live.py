@@ -171,6 +171,19 @@ class ImplementerPaneTest(unittest.TestCase):
         th.join(5)
         self.assertEqual(got, [True])
 
+    def test_a_killed_run_gives_its_pane_back_when_it_is_reconciled(self):
+        t = task(id="killed", status=Status.RUNNING, pid=os.getpid())
+        with mock.patch.object(Task, "save"):
+            rexui.agent_host(t).open(["impl"], Path("/w"))
+        t.pid, t.status = 999999999, Status.ERROR  # what reconcile_stale records, in another process
+        rexui.finish(t)
+        self.assertEqual(self.calls()[-1], ["block", "close", "block:impl"])
+        self.assertFalse((self.base / "state" / rexui.PANE_LOCK).exists())
+
+    def test_a_task_that_never_had_the_pane_touches_nothing(self):
+        rexui.finish(task(status=Status.MERGED, pid=os.getpid()))
+        self.assertEqual(list((self.base / "state").iterdir()), [])
+
     def test_without_a_dashboard_the_implementer_runs_headless(self):
         with mock.patch.dict(os.environ, {"AGEHA_DASHBOARD_BLOCK": ""}):
             self.assertIsNone(rexui.agent_host(task(status=Status.RUNNING, pid=os.getpid())))
@@ -201,7 +214,7 @@ class RexStatusTest(unittest.TestCase):
                                                 "PATH": f"{base}:{os.environ['PATH']}"})
         self.env.start()
         self.out = Tty()
-        self.patches = [mock.patch.object(sys, "stdout", self.out)]
+        self.patches = [mock.patch.object(sys, "stdout", self.out), mock.patch.object(rexui.store, "ROOT", base / "state")]
         for p in self.patches:
             p.start()
 
@@ -347,6 +360,11 @@ class RunInBackgroundTest(unittest.TestCase):
         self.pipeline.write_text("#!/bin/sh\nexit 2\n")
         self.pipeline.chmod(0o755)
         self.assertEqual(self.run_it(["run", "spec.md"])[0], 2)
+
+    def test_a_run_killed_by_a_signal_reports_it_as_the_shell_would(self):
+        self.pipeline.write_text("#!/bin/sh\nkill -KILL $$\n")
+        self.pipeline.chmod(0o755)
+        self.assertEqual(self.run_it(["run", "spec.md"])[0], 137)
 
     def test_a_character_split_across_reads_comes_out_whole(self):
         self.pipeline.write_text(f"#!{sys.executable}\nimport sys, time\nb = '日'.encode()\n"
