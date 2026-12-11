@@ -550,3 +550,4 @@ class FailurePrintTest(unittest.TestCase):
         self.assertNotEqual(p("Missing required file: /tmp/tmpa1/source.csv"),
                             p("Missing required file: /tmp/tmpb2/report.csv"))
         self.assertEqual(p("worker 4121: Required report missing"), p("worker 5307: Required report missing"))
+        self.assertNotEqual(p("make: *** [Makefile:2: verify] Error 1"), p("make: *** [Makefile:3: verify] Error 1"))
