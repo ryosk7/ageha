@@ -144,7 +144,8 @@ def run_in_background(argv: list[str], cwd: Path) -> int:
         return 130
     if not report.is_file():
         print(f"[agent-task] the run ended without a result; its output is in {log}", flush=True)
-        return proc.returncode or 1
+        code = proc.returncode
+        return 128 - code if code < 0 else code or 1  # killed by a signal: the shell's 128 + N
     result = json.loads(report.read_text())
     report.unlink()
     log.unlink(missing_ok=True)  # the task keeps its own logs; this was only the stream shown above
@@ -196,6 +197,8 @@ def _claim(t: Task) -> bool:
 
 
 def _release(t: Task) -> None:
+    if not t.agent_block and not (store.ROOT / PANE_LOCK).exists():
+        return  # it never had the pane
     with _pane_lock() as holder_file:
         mine = holder_file.exists() and holder_file.read_text().strip() == t.id
         if t.agent_block:
@@ -256,5 +259,7 @@ def finish(t: Task) -> None:
         except KeyError:  # a stop reason without a written next step: the task's own message says enough
             msg = t.message or ""
         status(t, OUTCOME[t.status], msg)
-        if available() and t.pid == os.getpid():  # only the pipeline that ran it, not `approve` elsewhere
+        # the pipeline that ran it, or anyone once that process is gone (a killed run, reconciled); never while it
+        # still runs elsewhere (`ageha discard` from another terminal leaves that to the pipeline itself)
+        if available() and (t.pid == os.getpid() or not store.pid_alive(t.pid)):
             _release(t)
