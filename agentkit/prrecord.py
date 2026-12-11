@@ -32,7 +32,9 @@ def head_lines(t: Task) -> list[str]:
         lines.append("Decisions held to: " + ", ".join(c["decisions"]))
     if c.get("open_questions"):
         lines.append("Open questions (not decided): " + ", ".join(c["open_questions"]))
-    intent = next((r["intent"] for r in t.rounds if r.get("intent")), None)
+    revision = c.get("revision", 1)  # the verdict on the spec as it is now, not on an earlier revision
+    intent = next((r["intent"] for r in reversed(t.rounds) if r.get("intent") and r.get("revision", 1) == revision),
+                  None)
     if intent:
         lines.append(f"Intent review: {intent['verdict']}"
                      + "".join(f"; {r['kind']}: {r['detail']} ({r.get('evidence', '')})" for r in intent.get("reasons", [])))

@@ -130,7 +130,7 @@ def _carried_review(t: Task, wt: Path, old: Task, spec: Spec, conflicts: list[st
     """The narrowed review a resumed task keeps (roadmap process/S9): the earlier task's open blocking
     findings, when the spec and the base are unchanged and the carried code is exactly what was reviewed.
     Otherwise None: an amended spec, a moved base or later unreviewed work starts a fresh review."""
-    reviewed = [r for r in old.rounds if r.get("review")]
+    reviewed = [r for r in _current_rounds(old) if r.get("review")]
     if reviewed:
         findings, head = decide.open_blocking(reviewed[-1]), reviewed[-1].get("head")
     elif old.context.get("carried_review"):  # along a resume chain: the predecessor's own carried review
@@ -146,6 +146,12 @@ def _carried_review(t: Task, wt: Path, old: Task, spec: Spec, conflicts: list[st
     return {"from": old.id, "head": gitutil.rev(wt, "HEAD"), "findings": findings}
 
 
+def _current_rounds(t: Task) -> list[dict]:
+    """The rounds of the task's current spec revision: verdicts on an earlier revision judged another text."""
+    revision = t.context.get("revision", 1)
+    return [r for r in t.rounds if r.get("revision", 1) == revision]
+
+
 def _same_spec(old: Task, spec: Spec) -> bool:
     f = old.dir / "spec.md"
     return f.is_file() and f.read_text() == spec.raw
@@ -154,7 +160,7 @@ def _same_spec(old: Task, spec: Spec) -> bool:
 def _carried_intent(t: Task, old: Task, spec: Spec) -> dict | None:
     """A `proceed` intent verdict a resumed task keeps: same spec, judged against the same context (the
     decisions' text and the step's purpose, by digest)."""
-    intent = next((r["intent"] for r in old.rounds if r.get("intent")), None) or old.context.get("carried_intent")
+    intent = next((r["intent"] for r in _current_rounds(old) if r.get("intent")), None) or old.context.get("carried_intent")
     if (not intent or intent["verdict"] != "proceed" or not _same_spec(old, spec)
             or old.context.get("digest") != t.context.get("digest")):
         return None
@@ -446,12 +452,13 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
                       head=gitutil.rev(wt, "HEAD"))
         t.tokens_used += fresh_tokens(reply.usage)
         t.save()
+        over_budget = bool(budget) and t.tokens_used > budget
         consult = agents.parse_consult(reply.text)
         if consult is not None:
             rnd["consult"] = consult
             events.append(t.id, "consulted", round=n, kind=consult["kind"])
             message = f"{consult['kind']}: {consult['proposal']}"
-            if consult["kind"] not in ARCHITECT_CONSULTS:
+            if consult["kind"] not in ARCHITECT_CONSULTS or over_budget:  # over the budget nothing more is spent
                 return _stop(t, "consult", Status.ESCALATED, message)
             new, stopped = redesigned("consult", [{
                 "id": "D1", "kind": consult["kind"], "criterion": "the implementer's consult", "quote": "",
@@ -460,7 +467,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
                 return stopped
             spec, prompt = new, continue_on(new, "consult")
             continue
-        if budget and t.tokens_used > budget:
+        if over_budget:
             return _stop(t, "budget", Status.ESCALATED,
                          f"the implementer used {t.tokens_used} tokens, over the task budget of {budget} "
                          f"(task_token_budget in agentkit.json); the work so far is saved")
@@ -614,7 +621,8 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
     for n in range(1, CONTRACT_PASS_RAIL + 1):
         _step(t, "contract", f"contract review, pass {n} (independent {cast.contract.name})...",
               who=[cast.contract.name])
-        log = t.dir / "logs" / ("contract.txt" if n == 1 else f"contract-{n}.txt")
+        k = t.context["contract_logs"] = t.context.get("contract_logs", 0) + 1  # across every contract loop
+        log = t.dir / "logs" / ("contract.txt" if k == 1 else f"contract-{k}.txt")
         with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer=cast.contract.name)):
             result = agents.review_contract(cast.contract, wt, spec.visible, log, scratch, brief, context,
                                             decision_ids, has_roadmap, follow_up)
