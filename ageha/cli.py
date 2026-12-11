@@ -34,20 +34,16 @@ import sys
 from pathlib import Path
 
 from agentkit import cli as agentkit_cli
-from agentkit import events, store, task
+from agentkit import events, human, store, task
 from agentkit.text import say
 
-from . import views
+from . import approval, views
 
+APPROVE_REFUSAL = "ageha approve is run by a person in a terminal (such as a Rex pane). Agents cannot approve."
 
 
 def _tasks() -> list:
     return store.all_tasks()
-
-
-def human_terminal() -> bool:
-    """Approval is for a person at a terminal, never for an agent (agents run without a TTY, or inside Claude Code)."""
-    return sys.stdin.isatty() and sys.stdout.isatty() and not os.environ.get("CLAUDECODE")
 
 
 def cmd_status(task_id: str | None) -> int:
@@ -72,16 +68,13 @@ def cmd_status(task_id: str | None) -> int:
 
 
 def cmd_approve(task_id: str | None, ask=input) -> int:
-    if not human_terminal():
-        print(say("ageha approve is run by a person in a terminal (such as a Rex pane). Agents cannot approve."),
-              file=sys.stderr)
+    # One human predicate for both CLIs. This early check only spares a non-human a prompt that could not
+    # succeed (G3): the check that decides is task.approve at the merge entry point (G1), whose refusal is
+    # mapped below. A new screen should rely on task.approve, not copy this check.
+    if not human.human_terminal():
+        print(say(APPROVE_REFUSAL), file=sys.stderr)
         return 2
-    if task_id:
-        candidates = [store.load(task_id)]
-    else:
-        # needs_human first; then escalated tasks whose work still exists (approving one overrides the reviewers)
-        candidates = [t for t in _tasks() if t.status.value == "needs_human"]
-        candidates += [t for t in _tasks() if t.status.value == "escalated" and t.worktree and Path(t.worktree).is_dir()]
+    candidates = approval.candidates(task_id)
     if not candidates:
         print(say("No changes are waiting for approval."))
         return 0
@@ -100,19 +93,26 @@ def cmd_approve(task_id: str | None, ask=input) -> int:
         if answer != "y":
             print(say("Not approved (left as is)."))
             continue
-        code = task.approve(t.id)
-        t = store.load(t.id)
-        if t.status.value == "needs_human" and t.stop_reason == "rebase_conflict":
+        try:
+            result = approval.approve(t.id, "terminal")
+        except human.NotHuman:
+            # the merge entry point refused (G1): same refusal and exit code as above
+            print(say(APPROVE_REFUSAL), file=sys.stderr)
+            return 2
+        if result.kind == "conflict":
             # the base moved with a conflicting change: the approval came back at once, nothing merged,
-            # and the work is handed back to the implementer. This is not a failure of the approval.
+            # and the work is handed back to the implementer. This is not a failure of the approval,
+            # and it contributes nothing to the exit code.
             print(say("Approved, but {base} moved and conflicts with this change. "
                       "Hand it back to the implementer with `ageha resume {task_id}` (or ask your orchestrator).",
-                      base=t.base, task_id=t.id))
+                      base=result.task.base, task_id=result.task.id))
             continue
-        print(say("Merged.") if code == 0 else
-              say("Approved, but the merge failed (exit code {code}). See why with `ageha status {task_id}`.",
-                  code=code, task_id=t.id))
-        rc = rc or code
+        if result.kind == "merged":
+            print(say("Merged."))
+        else:
+            print(say("Approved, but the merge failed (exit code {code}). See why with `ageha status {task_id}`.",
+                      code=result.code, task_id=result.task.id))
+            rc = rc or result.code
     return rc
 
 

@@ -15,7 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, config, decide, decisions, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, settings, store, tracing, verify, worktrees
+from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, settings, store, tracing, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -721,7 +721,13 @@ def _pr_body(t: Task) -> str:
 
 # ---------------------------------------------------------------- human actions
 
-def approve(task_id: str) -> int:
+def approve(task_id: str, via: str = "terminal") -> int:
+    # The human check is here, at the merge entry point, so every approval path goes through it.
+    # A refusal opens no tracing root and records nothing: it comes before store.load.
+    if via not in human.CHANNELS:
+        raise ValueError(f"agent-task: unknown approval channel {via!r} (one of: {', '.join(human.CHANNELS)})")
+    if not human.human_terminal():
+        raise human.NotHuman("agent-task approve must be run by a human in an interactive terminal, not an agent")
     t = store.load(task_id)
     if t.status not in (Status.NEEDS_HUMAN, Status.ESCALATED):
         raise SystemExit(f"agent-task: {task_id} is {t.status.value}; only needs_human or escalated tasks can be approved")
@@ -730,7 +736,7 @@ def approve(task_id: str) -> int:
                          "step); resume it with a redesigned spec or discard it")
     from .spec import parse
     tracing.begin(t.id, t.title, t.mode).open_root("agent-task approve", "chain")
-    events.append(t.id, "approved")
+    events.append(t.id, "approved", via=via)
     return _finalize(t, parse((t.dir / "spec.md").read_text()), approved_by_human=True)
 
 

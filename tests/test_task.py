@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -376,13 +376,15 @@ class TaskLoopTest(RepoFixture):
         sent = Path(self.tmp.name) / "sent.txt"
         Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
             {"notify_command": ["sh", "-c", f"touch {sent}"]}))
-        from agentkit import events, store, task
+        from agentkit import events, human, store, task
         env = {k: v for k, v in self.env.items()
                if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))}
         env.update({"LANGFUSE_HOST": "https://langfuse.test", "LANGFUSE_PUBLIC_KEY": "pk-test",
                     "LANGFUSE_SECRET_KEY": "sk-test"})  # synthetic keys: tracing is on, but the export must stay mocked
         out = io.StringIO()
-        with mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen") as urlopen, \
+        # a person at a terminal: the merge entry point's human check passes (G1)
+        with mock.patch.dict(os.environ, env), mock.patch.object(human, "human_terminal", return_value=True), \
+                mock.patch("urllib.request.urlopen") as urlopen, \
                 redirect_stdout(out):
             store.ROOT, old_root = self.state, store.ROOT
             try:
@@ -506,6 +508,115 @@ class TaskLoopTest(RepoFixture):
                            capture_output=True, text=True, env=self.env)
         self.assertEqual(p.returncode, 2)
         self.assertEqual(self.calls("contract"), 0)
+
+
+class ApproveHumanCheckTest(RepoFixture):
+    """The human check at the merge entry point: task.approve refuses a non-human (G1) and an
+    unknown channel, records nothing on a refusal, and carries the channel on the approved event (G4)."""
+
+    def waiting_task(self):
+        self.script("implement-1.sh", "echo 'x = 1' > other.py\n")  # other.py: not allowed -> a human decides
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (3, "needs_human"), r)
+        return r["task"]
+
+    def _env(self):
+        return {k: v for k, v in self.env.items()
+                if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))}
+
+    @contextmanager
+    def no_trace(self):
+        # an in-process approve opens a trace at the merge entry point; without this it could reach a real
+        # Langfuse, because the env overlay does not clear ambient LANGFUSE_* keys and otlp.ENV_FILE is
+        # pinned at import time. With no config the tracer stays off, as on a machine without Langfuse.
+        from agenttrace import otlp
+        with mock.patch.object(otlp, "load_config", return_value=None):
+            yield
+
+    def test_not_human_refuses_before_recording_or_merging(self):
+        # G1: with the human check false, approval raises NotHuman and records nothing:
+        # no approved event, the base ref and the task state are untouched
+        tid = self.waiting_task()
+        before = self.git("rev-parse", "main")
+        from agentkit import events, human, store, task
+        with mock.patch.dict(os.environ, self._env()), self.no_trace(), \
+                mock.patch.object(human, "human_terminal", return_value=False), \
+                redirect_stdout(io.StringIO()):
+            store.ROOT, old_root = self.state, store.ROOT
+            try:
+                with self.assertRaises(human.NotHuman):
+                    task.approve(tid)
+                t = store.load(tid)
+                approved = [e for e in events.for_task(tid) if e.type == "approved"]
+            finally:
+                store.ROOT = old_root
+        self.assertEqual(t.status.value, "needs_human")
+        self.assertEqual(approved, [])
+        self.assertEqual(self.git("rev-parse", "main"), before)
+
+    def test_unknown_channel_is_rejected_before_recording_or_merging(self):
+        # G4: via must be one of the channels; the ValueError comes before anything is recorded,
+        # even for a person at a terminal
+        tid = self.waiting_task()
+        before = self.git("rev-parse", "main")
+        from agentkit import events, human, store, task
+        with mock.patch.dict(os.environ, self._env()), self.no_trace(), \
+                mock.patch.object(human, "human_terminal", return_value=True), \
+                redirect_stdout(io.StringIO()):
+            store.ROOT, old_root = self.state, store.ROOT
+            try:
+                with self.assertRaises(ValueError):
+                    task.approve(tid, via="phone")
+                t = store.load(tid)
+                approved = [e for e in events.for_task(tid) if e.type == "approved"]
+            finally:
+                store.ROOT = old_root
+        self.assertEqual(t.status.value, "needs_human")
+        self.assertEqual(approved, [])
+        self.assertEqual(self.git("rev-parse", "main"), before)
+
+    def test_approval_via_chat_is_recorded_with_its_channel(self):
+        # G4: the approved event carries the channel the person used; the merge itself is unchanged
+        tid = self.waiting_task()
+        before = self.git("rev-parse", "main")
+        from agentkit import events, human, store, task
+        with mock.patch.dict(os.environ, self._env()), self.no_trace(), \
+                mock.patch.object(human, "human_terminal", return_value=True), \
+                redirect_stdout(io.StringIO()):
+            store.ROOT, old_root = self.state, store.ROOT
+            try:
+                code = task.approve(tid, via="chat")
+                t = store.load(tid)
+                approved = [e for e in events.for_task(tid) if e.type == "approved"]
+            finally:
+                store.ROOT = old_root
+        self.assertEqual(code, 0)
+        self.assertEqual(t.status.value, "merged")
+        self.assertEqual([e.payload.get("via") for e in approved], ["chat"])
+        self.assertNotEqual(self.git("rev-parse", "main"), before)  # it really merged
+
+    def test_cli_refused_at_the_merge_entry_point_after_its_own_check(self):
+        # G1: the CLI's early check passed (a human terminal), but by the merge entry point the predicate
+        # no longer says human: the late NotHuman maps to the same refusal and exit 2, and nothing is
+        # recorded or merged
+        tid = self.waiting_task()
+        before = self.git("rev-parse", "main")
+        from agentkit import cli, events, human, store
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self._env()), self.no_trace(), \
+                mock.patch.object(human, "human_terminal", side_effect=[True, False]), \
+                mock.patch("builtins.input", return_value=tid), \
+                redirect_stdout(io.StringIO()), redirect_stderr(err):
+            store.ROOT, old_root = self.state, store.ROOT
+            try:
+                rc = cli.main(["approve", tid])
+                approved = [e for e in events.for_task(tid) if e.type == "approved"]
+            finally:
+                store.ROOT = old_root
+        self.assertEqual(rc, 2)
+        self.assertIn("agent-task approve must be run by a human", err.getvalue())
+        self.assertEqual(approved, [])
+        self.assertEqual(self.git("rev-parse", "main"), before)
 
 
 class ConsultStopTest(RepoFixture):

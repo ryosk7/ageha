@@ -13,6 +13,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from test_task import RepoFixture  # noqa: E402
+from agentkit import human  # noqa: E402
 
 AGEHA = HERE.parent / "bin" / "ageha"
 
@@ -23,16 +24,22 @@ class AgehaFixture(RepoFixture):
     def setUp(self):
         super().setUp()
         from agentkit import store
+        from agenttrace import otlp
         self.store, self._root = store, store.ROOT
         store.ROOT = self.state
         env = {k: v for k, v in self.env.items()
                if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))}
         env.update({k: "" for k in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")})
-        # in-process runs must not reach the real Langfuse: scrub any ambient LANGFUSE_*
+        # in-process runs must not reach the real Langfuse: scrub any ambient LANGFUSE_* from the env, and
+        # stub the config seam an import-time otlp.ENV_FILE would otherwise feed the exporter (the env
+        # scrub alone cannot reach a config file read before this test ran)
         self._env = mock.patch.dict(os.environ, env)
         self._env.start()
+        self._no_trace = mock.patch.object(otlp, "load_config", return_value=None)
+        self._no_trace.start()
 
     def tearDown(self):
+        self._no_trace.stop()
         self._env.stop()
         self.store.ROOT = self._root
         super().tearDown()
@@ -45,17 +52,49 @@ class AgehaFixture(RepoFixture):
         return r["task"]
 
     def ageha(self, *args, ask=None, tty=True):
+        from agentkit import human
         from ageha import cli
         out = io.StringIO()
         # rich sizes its output to COLUMNS: pin a wide terminal so the views do not depend on where tests run
         # (a narrow caller got the slim side view and cut step names; 2026-12-10, the Stop hook's verify)
-        with redirect_stdout(out), mock.patch.object(cli, "human_terminal", return_value=tty), \
+        # one patch point for the human check: both cmd_approve and task.approve look it up on the module
+        with redirect_stdout(out), mock.patch.object(human, "human_terminal", return_value=tty), \
                 mock.patch.dict(os.environ, {"COLUMNS": "120", "LINES": "50"}):
             if args[0] == "approve":
                 rc = cli.cmd_approve(args[1] if len(args) > 1 else None, ask=ask or (lambda _: "n"))
             else:
                 rc = cli.main(list(args))
         return rc, out.getvalue()
+
+
+class HumanTerminalTest(unittest.TestCase):
+    """G2: the one predicate every screen asks before approval — both streams TTYs, and not inside Claude Code."""
+
+    def _env(self, claude_code=None):
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        if claude_code is not None:
+            env["CLAUDECODE"] = claude_code
+        return mock.patch.dict(os.environ, env, clear=True)  # an ambient CLAUDECODE must not leak in
+
+    def test_a_person_at_a_terminal(self):
+        with mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                self._env():
+            self.assertTrue(human.human_terminal())
+
+    def test_claude_code_present_but_empty_is_an_agent(self):
+        # present-but-empty counts as an agent: deliberately stricter than the old `not os.environ.get(...)`
+        # check, which treated an empty value as a human
+        with mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                self._env(claude_code=""):
+            self.assertFalse(human.human_terminal())
+
+    def test_a_missing_tty_is_not_a_person(self):
+        with mock.patch.object(sys.stdin, "isatty", return_value=False), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                self._env():
+            self.assertFalse(human.human_terminal())
 
 
 class ApproveTest(AgehaFixture):
@@ -134,11 +173,74 @@ class ApproveTest(AgehaFixture):
         rc, _ = self.ageha("approve", tty=False)
         self.assertEqual(rc, 2)
 
+    def test_refused_at_the_merge_entry_point_after_the_screen_check(self):
+        # G1: the screen's early check passed (a human terminal), but by the merge entry point the
+        # predicate no longer says human: the late NotHuman maps to the same refusal and exit 2, and
+        # nothing is recorded or merged
+        tid = self.waiting_task()
+        from agentkit import events
+        from ageha import cli
+        err, out = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.object(human, "human_terminal", side_effect=[True, False]):
+            rc = cli.cmd_approve(tid, ask=lambda _: "y")
+        self.assertEqual(rc, 2)
+        self.assertIn("Agents cannot approve", err.getvalue())
+        self.assertEqual([e for e in events.for_task(tid) if e.type == "approved"], [])
+        self.assertEqual(self.store.load(tid).status.value, "needs_human")
+        self.assertEqual(self.git("rev-list", "--count", "main"), "1")  # nothing merged
+
+    def test_the_exit_code_keeps_the_first_failed_merge_and_a_conflict_counts_for_nothing(self):
+        # G3: a conflict is not a failure of the approval and contributes nothing to the exit code;
+        # the first non-zero merge code wins, and the loop goes on to the end
+        from ageha import approval, cli
+        t = self.store.load(self.waiting_task())
+        results = [approval.Result("conflict", 3, t), approval.Result("failed", 7, t),
+                   approval.Result("failed", 9, t), approval.Result("merged", 0, t)]
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(human, "human_terminal", return_value=True), \
+                mock.patch.object(approval, "candidates", return_value=[t] * 4), \
+                mock.patch.object(approval, "approve", side_effect=results):
+            rc = cli.cmd_approve(None, ask=lambda _: "y")
+        o = out.getvalue()
+        self.assertEqual(rc, 7, o)
+        self.assertIn("Approved, but main moved and conflicts with this change", o)
+        self.assertEqual(o.count("Approved, but the merge failed"), 2, o)
+        self.assertIn("Merged.", o)
+
     def test_launcher_refuses_inside_an_agent(self):
         p = subprocess.run([str(AGEHA), "approve"], capture_output=True, text=True,
                            env={**self.env, "CLAUDECODE": "1"})
         self.assertEqual(p.returncode, 2)
         self.assertIn("Agents cannot approve", p.stderr)
+
+    def test_an_explicit_id_offers_only_that_task(self):
+        # with an explicit id, only that task is offered; the other waiting task is not even shown
+        tid1 = self.waiting_task()
+        tid2 = self.waiting_task()
+        prompts = []
+        rc, out = self.ageha("approve", tid2, ask=lambda p: prompts.append(p) or "y")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(f"ID: {tid2}\n", out)
+        self.assertNotIn(f"ID: {tid1}\n", out)  # anchored: a task id is a prefix of the other's
+        self.assertEqual(self.store.load(tid2).status.value, "merged")
+        self.assertEqual(self.store.load(tid1).status.value, "needs_human")
+
+    def test_approval_approve_classifies_a_conflict(self):
+        # the one module classifies what an approval came out as: a conflict is kind "conflict"
+        # (not a failure of the approval), the task waits again as needs_human / rebase_conflict,
+        # and nothing was merged
+        from ageha import approval
+        tid = self.waiting_task()
+        (self.repo / "calc.py").write_text("def add(a, b):\n    return b + a  # main\n")
+        self.git("commit", "-qam", "main moved")
+        with mock.patch.object(human, "human_terminal", return_value=True), redirect_stdout(io.StringIO()):
+            result = approval.approve(tid, "terminal")
+        self.assertEqual(result.kind, "conflict")
+        self.assertEqual(result.code, 3)
+        self.assertEqual((result.task.status.value, result.task.stop_reason), ("needs_human", "rebase_conflict"))
+        self.assertEqual(self.git("rev-list", "--count", "main"), "2")  # nothing was merged
 
 
 class RecheckTest(AgehaFixture):

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -80,14 +81,31 @@ class PipelineProcessTest(RepoFixture):
         self.assertIn("Purpose: Callers can divide.", record)
         self.assertIn("Intent review: redesign; off_purpose: not division (calc.py:3)", record)
 
+    def _env(self):
+        return {k: v for k, v in self.env.items()
+                if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))}
+
     def test_an_intent_stop_cannot_be_approved(self):
         r = self.fail_once()
+        from agentkit import human, store, task
+        # A non-terminal caller (a bare subprocess) is refused at the human check before the intent check:
+        # NotHuman, nothing is recorded, and the work is not touched
         code = ("import sys; sys.path.insert(0, sys.argv[1]); from agentkit import task; "
                 "task.approve(sys.argv[2])")
         p = subprocess.run([sys.executable, "-c", code, str(HERE.parent), r["task"]], capture_output=True, text=True,
                            env=self.env)
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("before any code review", p.stderr)
+        self.assertIn("NotHuman", p.stderr)
+        self.assertNotIn("approved", [t for t, _ in self.events(r["task"])])
+        # Even a person at a terminal cannot approve an intent stop: the refusal is about the work, not the person.
+        # The fixture's state dir must be applied in-process, or store.load reads the wrong store.
+        with mock.patch.dict(os.environ, self._env()), mock.patch.object(human, "human_terminal", return_value=True):
+            store.ROOT, old_root = self.state, store.ROOT
+            try:
+                with self.assertRaisesRegex(SystemExit, "before any code review"):
+                    task.approve(r["task"])
+            finally:
+                store.ROOT = old_root
 
     def test_the_redesign_budget_stops_a_third_try_unless_chief_says_why(self):
         self.on_step()
