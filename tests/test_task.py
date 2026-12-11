@@ -1354,11 +1354,13 @@ class RestingTest(unittest.TestCase):
         now = time.mktime((2026, 12, 11, 11, 42, 0, 0, 0, -1))
         self.assertEqual(time.localtime(taskmod._back_at("try again at 2:12 PM.", now))[3:5], (14, 12))
         self.assertGreater(taskmod._back_at("try again at 9:11 AM", now), now)  # tomorrow
+        self.assertEqual(taskmod._back_at("Individual quota reached. Resets in 2h28m51s.", now), now + 8931)
+        self.assertEqual(taskmod._back_at("resets in 45m", now), now + 2700)
         self.assertEqual(taskmod._back_at("rate limited", now), now + taskmod.REST_S)
 
     def test_limit_words(self):
         from agentkit import runtimes
-        for text in ("You've hit your usage limit.", "429 Too Many Requests", "rate_limit_error", "quota exceeded",
+        for text in ("You've hit your usage limit.", "429 Too Many Requests", "RESOURCE_EXHAUSTED (code 429)", "rate_limit_error", "quota exceeded",
                      "Overloaded"):
             self.assertTrue(runtimes.limited(text), text)
         for text in ("not logged in", "exited 1", ""):

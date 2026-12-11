@@ -320,7 +320,12 @@ def resting(now: float | None = None) -> dict[str, float]:
 
 
 def _back_at(message: str, now: float) -> float:
-    """When a limit message says the model is back ("try again at 2:12 PM", local time), else now + REST_S."""
+    """When a limit message says the model is back ("try again at 2:12 PM", local time; "resets in 2h28m51s"),
+    else now + REST_S."""
+    d = re.search(r"resets? in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?", message, re.IGNORECASE)
+    if d and any(d.groups()):
+        h, mi, s = (int(g or 0) for g in d.groups())
+        return now + h * 3600 + mi * 60 + s
     m = re.search(r"try again at (\d{1,2}):(\d{2})\s*([AP]M)?", message, re.IGNORECASE)
     if not m:
         return now + REST_S
