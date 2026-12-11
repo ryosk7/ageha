@@ -21,7 +21,7 @@ d = Path(os.environ["FAKE_DIR"])
 role = os.environ["FAKE_ROLE"]
 args = sys.argv[1:]
 def _kind() -> str:
-    if role == "implement":
+    if role == "implement" or "--json-schema" not in args:  # a judge model taking the implementer over
         return "implement"
     schema = args[args.index("--json-schema") + 1]
     if '"agree"' in schema:

@@ -1004,6 +1004,26 @@ class SpecRepairTest(RepoFixture):
         self.assertIn("repeats revision 2", r["message"])
         self.assertEqual(self.calls("contract"), 3)
 
+    def test_a_re_cast_contract_reviewer_is_never_the_architect_of_the_amendment(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1)
+        self.script("contract-2.result.json", LIMIT)  # the contract reviewer reaches its limit on the follow-up
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        st = self.task_state(r)
+        architect = st["context"]["amended_by"][0]
+        self.assertNotEqual(st["team"]["contract"], architect, st["team"])
+        follow_ups = [f for f in self.fake.glob(f"{architect}-prompt-*.txt") if "FOLLOW-UP CONTRACT" in f.read_text()]
+        self.assertEqual(follow_ups, [])
+
+    def test_a_role_no_model_in_service_can_take_stops_the_task(self):
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps({"models": {"agy": {"disabled": True}}}))
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.script("codex-limit", "")
+        rc, r = self.run_task()
+        self.assertNotEqual(rc, 0)
+        self.assertNotEqual(json.loads((Path(r["state"])).read_text())["status"], "running", r)
+
     def test_a_different_issue_on_the_same_criterion_is_not_taken_for_a_repeat(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
         self.amend(1)
@@ -1206,6 +1226,9 @@ class InTaskRedesignTest(RepoFixture):
         self.assertIn("amendment was refused", r["message"])
 
 
+LIMIT = json.dumps({"type": "result", "is_error": True, "result": "You've hit your usage limit. Try again at 2:12 PM."})
+
+
 class ModelOutOfServiceTest(RepoFixture):
     """Roadmap lifecycle/S5: a model at its usage limit (or otherwise out of service) gives its role to another
     eligible model inside the task; a rate-limited model rests until it is back, for later tasks too."""
@@ -1227,6 +1250,8 @@ class ModelOutOfServiceTest(RepoFixture):
         self.assertTrue(kinds and '"rate_limited"' in kinds[0], kinds)
 
     def test_a_resting_model_is_left_out_of_the_next_task(self):
+        self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "always"  # not asked as an extra reviewer either
+        self.env.pop("AGENTKIT_REVIEWERS", None)
         (self.state).mkdir(parents=True, exist_ok=True)
         (self.state / "resting.json").write_text(json.dumps({"codex": time.time() + 3600}))
         Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
@@ -1237,14 +1262,49 @@ class ModelOutOfServiceTest(RepoFixture):
         self.assertNotEqual(self.task_state(r)["team"]["reviewer"], "codex")
         self.assertFalse((self.fake / "codex-prompt-1.txt").exists())
 
-    def test_a_task_error_is_not_a_model_out_of_service(self):
+    def test_a_model_not_logged_in_is_replaced_but_does_not_rest(self):
         Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
             {"roles": {"implement": "agy", "review": "codex"}}))
         self.script("agy-review-1.sh", "echo 'x = 1' >> calc.py\n")
         self.script("codex-fail", "")  # not logged in: unavailable for this task, but it does not rest
         rc, r = self.run_task()
         self.assertEqual(r["status"], "merged", r)
+        self.assertIn("codex", self.task_state(r)["context"]["unavailable"])
         self.assertFalse((self.state / "resting.json").exists())
+
+    def test_a_task_error_is_not_a_model_out_of_service(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("review-1.result.json", json.dumps({"type": "result", "is_error": True, "result": "boom"}))
+        rc, r = self.run_task()
+        self.assertNotEqual(r["status"], "merged", r)
+        self.assertNotIn("unavailable", self.task_state(r)["context"])
+        self.assertEqual(self.calls("codex") + self.calls("agy"), 0)
+
+    def test_an_implementer_taking_over_mid_task_gets_the_whole_brief_and_no_foreign_session(self):
+        self.script("implement-1.sh", "echo 'def div(a, b): return a / b' >> calc.py\n")
+        self.script("review-1.json", json.dumps(FAIL_REVIEW))
+        self.script("implement-2.result.json", LIMIT)
+        self.script("implement-3.sh", "echo '# handles zero' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        st = self.task_state(r)
+        self.assertNotIn(st["team"]["implementer"], st["context"]["unavailable"])
+        self.assertIn("--resume", json.loads((self.fake / "argv-implement-2.json").read_text()))  # its own session
+        prompt = (self.fake / "prompt-implement-3.txt").read_text()  # the model that took over
+        self.assertIn("Add div(a, b).", prompt)  # the spec, not only the feedback
+        self.assertIn("b=0 unhandled", prompt)
+        self.assertNotIn("--resume", json.loads((self.fake / "argv-implement-3.json").read_text()))
+
+    def test_extra_reviewers_never_repeat_the_re_cast_reviewer_or_ask_a_resting_model(self):
+        self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "always"
+        self.env.pop("AGENTKIT_REVIEWERS", None)
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("review-1.result.json", LIMIT)
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        reviewers = self.task_state(r)["rounds"][0]["review"]["reviewers"]
+        self.assertEqual(len(reviewers), len(set(reviewers)), reviewers)
+        self.assertNotIn("claude", reviewers)  # resting now: not asked again as an extra reviewer
 
 
 class EnvironmentRepairTest(RepoFixture):
@@ -1280,6 +1340,15 @@ class EnvironmentRepairTest(RepoFixture):
 
 
 class RestingTest(unittest.TestCase):
+    def test_a_re_cast_implementer_without_a_session_of_its_own_gets_the_whole_brief(self):
+        from types import SimpleNamespace as NS
+        from agentkit import runtimes, task as taskmod
+        resuming = next(iter(runtimes.RESUMES))
+        cast = NS(implementer=NS(runtime=resuming))
+        self.assertTrue(taskmod._resumable(NS(implementer_session="s1"), cast))
+        self.assertFalse(taskmod._resumable(NS(implementer_session=None), cast))  # just re-cast: no session yet
+        self.assertFalse(taskmod._resumable(NS(implementer_session="s1"), NS(implementer=NS(runtime="none"))))
+
     def test_back_at_reads_the_cli_s_time_or_rests_a_while(self):
         from agentkit import task as taskmod
         now = time.mktime((2026, 12, 11, 11, 42, 0, 0, 0, -1))
