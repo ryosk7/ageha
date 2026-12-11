@@ -398,14 +398,24 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual(self.calls("review"), 1)  # only after verify passed in round 2
         self.assertIn("make verify", (self.fake / "prompt-implement-2.txt").read_text())
 
-    def test_escalates_after_max_rounds(self):
-        for n, blocking in ((1, 3), (2, 2), (3, 1)):  # converging, so only the round limit stops it
+    def test_converging_work_goes_on_past_three_rounds_and_merges(self):
+        for n, blocking in ((1, 3), (2, 2), (3, 1)):  # lifecycle/S3: progress, not a round budget, keeps it going
             self.script(f"implement-{n}.sh", f"echo '# try {n}' >> calc.py\n")
             self.script(f"review-{n}.json", json.dumps(fail_review(blocking)))
+        self.script("implement-4.sh", "echo '# try 4' >> calc.py\n")
         rc, r = self.run_task()
-        self.assertEqual((rc, r["status"], r["rounds"], r["stop_reason"]), (4, "escalated", 3, "max_rounds"))
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 4), r)
+
+    def test_the_runaway_rail_stops_work_that_converges_forever(self):
+        from agentkit import task as taskmod
+        rail = taskmod.ROUND_RAIL
+        for n in range(1, rail + 1):
+            self.script(f"implement-{n}.sh", f"echo '# try {n}' >> calc.py\n")
+            self.script(f"review-{n}.json", json.dumps(fail_review(rail + 1 - n)))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"], r["stop_reason"]), (4, "escalated", rail, "max_rounds"))
         self.assertIsNotNone(r["worktree"])  # kept for inspection
-        self.assertIn("# try 3", Path(r["final_patch"]).read_text())  # the work is also saved as a patch
+        self.assertIn(f"# try {rail}", Path(r["final_patch"]).read_text())  # the work is also saved as a patch
         self.assertEqual(self.git("rev-list", "--count", "main"), "1")
 
     def test_stops_early_when_blocking_findings_do_not_decrease(self):

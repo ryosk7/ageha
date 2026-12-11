@@ -18,7 +18,7 @@ purpose: consult, spec_conflict and intent go to the architect, the amendment pa
   the implementer continues in the same worktree; only what the architect cannot answer stops the task.
 
 ### S3: Rounds by convergence
-status: todo
+status: done
 purpose: Implementation rounds continue while findings get fixed, stop on no progress or oscillation, with a
   cost rail instead of a fixed round count.
 

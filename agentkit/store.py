@@ -26,7 +26,7 @@ ROOT = Path(os.environ.get("AGENTKIT_STATE_DIR")
 class Status(str, Enum):
     RUNNING = "running"
     CONTRACT_REJECTED = "contract_rejected"  # spec must be revised by the orchestrator
-    ESCALATED = "escalated"                  # MAX_ROUNDS without a clean review: a human decides
+    ESCALATED = "escalated"                  # stopped with a typed reason; its owner (decide.OWNERS) acts next
     NEEDS_HUMAN = "needs_human"              # verified and approved, but the merge policy requires a human
     MERGED = "merged"
     DISCARDED = "discarded"

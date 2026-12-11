@@ -28,8 +28,12 @@ def blocking_count(rnd: dict) -> int | None:
     return sum(1 for f in review.get("findings", []) if f.get("severity") == "blocking")
 
 
-def after_round(rounds: list[dict], max_rounds: int) -> Decision:
-    """Called after each round. `rounds` are the task's rounds so far (the last one just finished)."""
+def after_round(rounds: list[dict], rail: int) -> Decision:
+    """Called after each round. `rounds` are the rounds of the current spec revision so far (the last one just
+    finished). The work goes on while it progresses: an approval merges; a spec conflict, a review where nothing
+    of the previous one was fixed, or the same unreviewed outcome twice (no changes; the same verification
+    failure) stops. `rail` is a runaway rail, not a budget (roadmap lifecycle/S3; a starting value until the
+    tunables learn it, D-0044)."""
     if not rounds:
         raise ValueError("after_round needs at least one round")
     last, n = rounds[-1], len(rounds)
@@ -43,9 +47,21 @@ def after_round(rounds: list[dict], max_rounds: int) -> Decision:
         return Decision(STOP, "spec_conflict",
                         "the spec contradicts itself: " + "; ".join(f.get("summary", "") for f in conflicts))
     reason = {"no changes": "no_changes", "verify failed": "verify_failed"}.get(outcome, "changes_requested")
-    if n >= max_rounds:
-        return Decision(STOP, "max_rounds", f"no clean review after {max_rounds} rounds")
+    if outcome != "no changes" and last.get("tree"):
+        back = next((i for i, r in enumerate(rounds[:-1], 1) if r.get("tree") == last["tree"]), None)
+        if back:
+            return Decision(STOP, "no_progress", f"the code went back to what it was after round {back} (oscillation)")
+    if n >= rail:
+        return Decision(STOP, "max_rounds", f"no clean review after {n} rounds (the runaway rail)")
     cur = blocking_count(last)
+    if cur is None and n >= 2:
+        before = rounds[-2]
+        if outcome == "no changes" and before.get("outcome") == "no changes":
+            return Decision(STOP, "no_progress", "two rounds in a row made no changes")
+        if (outcome == "verify failed" and before.get("outcome") == "verify failed"
+                and last.get("verify_summary") == before.get("verify_summary")):
+            return Decision(STOP, "no_progress",
+                            f"the same verification failure twice in a row ({last.get('verify_summary', '')})")
     prev = next((c for c in (blocking_count(r) for r in reversed(rounds[:-1])) if c is not None), None)
     if cur is None or not prev:
         return Decision(NEXT_ROUND, reason)
@@ -110,7 +126,8 @@ def next_step(state: str) -> str:
                          "then resubmit as a new task or decide with `ageha approve`"),
         "no_progress": say("The findings did not decrease. Split the spec, or describe the input domain more fully, "
                            "and resubmit as a new task"),
-        "max_rounds": say("Read the open findings, then fix the spec and resubmit as a new task, or discard"),
+        "max_rounds": say("The work kept converging until the runaway rail. Read the open findings, then fix the spec "
+                          "and resubmit as a new task, or discard"),
         "spec_conflict": say("The spec contradicts itself (see the findings) and the architect could not amend it. "
                              "Redesign the spec, then continue the saved work with `ageha resume ID --spec NEW_SPEC`"),
         "consult": say("The implementer stopped to consult (its evidence and proposal are in the task state, "
