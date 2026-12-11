@@ -13,6 +13,7 @@ purpose: Contract findings go to the architect, who amends the spec as a new rev
 
 ### S2: Design stops answered inside the task
 status: done
+pr: 26
 purpose: consult, spec_conflict and intent go to the architect, the amendment passes the contract review, and
   the implementer continues in the same worktree; only what the architect cannot answer stops the task.
 
