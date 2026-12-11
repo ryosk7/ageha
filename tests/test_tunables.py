@@ -21,6 +21,8 @@ NOT_TUNABLES = {
     "agentkit/modelfacts.py:FACTS_LOCK_RETRY_S": "lock plumbing of a local file",
     "agentkit/notify.py:TIMEOUT_S": "transport to a notification command, outside the work",
     "agentkit/panes.py:ARGV_LIMIT": "the operating system's argv limit",
+    "agentkit/rexui.py:STATUS_TITLE_BYTES": "Rex's own limit on a status title",
+    "agentkit/rexui.py:STATUS_MSG_BYTES": "Rex's own limit on a status message",
     "agentkit/panes.py:POLL_S": "how often a wait looks, not how long it waits",
     "agentkit/settings.py:VERSION": "a file format version",
     "ageha/chat.py:INITIAL_LIMIT": "screen: messages shown at start",
@@ -51,21 +53,33 @@ def numeric_constants() -> set[str]:
             if f.name.startswith("test_"):
                 continue
             for n in ast.parse(f.read_text()).body:
-                if isinstance(n, ast.Assign) and len(n.targets) == 1:
-                    target, v = n.targets[0], n.value
+                if isinstance(n, ast.Assign):
+                    pairs = [p for t in n.targets for p in _pairs(t, n.value)]
                 elif isinstance(n, ast.AnnAssign) and n.value is not None:
-                    target, v = n.target, n.value
+                    pairs = _pairs(n.target, n.value)
                 else:
                     continue
-                if not (isinstance(target, ast.Name) and re.fullmatch(r"[A-Z][A-Z0-9_]*", target.id)):
-                    continue
-                nodes = list(ast.walk(v))
-                numbers = [c for c in nodes if isinstance(c, ast.Constant) and type(c.value) in (int, float)]
-                arithmetic = all(isinstance(c, (ast.Constant, ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop))
-                                 for c in nodes)
-                if numbers and arithmetic:
-                    found.add(f"{f.relative_to(ROOT)}:{target.id}")
+                for name, v in pairs:
+                    if re.fullmatch(r"[A-Z][A-Z0-9_]*", name) and _numeric(v):
+                        found.add(f"{f.relative_to(ROOT)}:{name}")
     return found
+
+
+def _pairs(target: ast.expr, value: ast.expr) -> list[tuple[str, ast.expr]]:
+    """(name, value) bound by one assignment, unpacking `A, B = 1, 3`."""
+    if isinstance(target, ast.Name):
+        return [(target.id, value)]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts):
+            return [p for t, v in zip(target.elts, value.elts) for p in _pairs(t, v)]
+        return [p for t in target.elts for p in _pairs(t, value)]
+    return []
+
+
+def _numeric(v: ast.expr) -> bool:
+    nodes = list(ast.walk(v))
+    return (any(isinstance(c, ast.Constant) and type(c.value) in (int, float) for c in nodes)
+            and all(isinstance(c, (ast.Constant, ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop)) for c in nodes))
 
 
 class ConstantLintTest(unittest.TestCase):
@@ -81,8 +95,10 @@ class ConstantLintTest(unittest.TestCase):
     def test_the_lint_sees_a_new_constant(self):
         with tempfile.TemporaryDirectory() as d, mock.patch(__name__ + ".ROOT", Path(d)):
             (Path(d) / "agentkit").mkdir()
-            (Path(d) / "agentkit" / "x.py").write_text("ROUNDS = 2 * 4\nNAME = 'a'\nlower = 3\n")
-            self.assertEqual(numeric_constants(), {"agentkit/x.py:ROUNDS"})
+            (Path(d) / "agentkit" / "x.py").write_text(
+                "ROUNDS = 2 * 4\nNAME = 'a'\nlower = 3\nSTEP, ROADMAP = 1, 3\nWAIT: float = 0.5\nA = B = 7\n")
+            self.assertEqual(numeric_constants(), {f"agentkit/x.py:{n}" for n in ("ROUNDS", "STEP", "ROADMAP",
+                                                                                 "WAIT", "A", "B")})
 
 
 class RegistryTest(unittest.TestCase):
@@ -127,8 +143,22 @@ class RegistryTest(unittest.TestCase):
     def test_a_broken_or_foreign_file_falls_back_to_the_starting_values(self):
         (self.dir / "tunables.json").write_text("{not json")
         self.assertEqual(tunables.value("rest_s"), 1800)
+        (self.dir / "tunables.json").write_text('{"rest_s": NaN}')
+        self.assertEqual(tunables.value("rest_s"), 1800)
         (self.dir / "tunables.json").write_text(json.dumps({"rest_s": True, "nope": 3}))
         self.assertEqual(tunables.learned(), {})
+
+    def test_the_redesign_budgets_are_tunables(self):
+        from agentkit import task as taskmod
+        self.assertNotIn("STEP_REDESIGNS", vars(taskmod))
+        tunables.learn("step_redesigns", 2, "steps merged after a second redesign in 6 of 6 cases", samples=6)
+        self.assertEqual(tunables.value("step_redesigns"), 2)
+
+    def test_an_agent_call_without_a_timeout_takes_the_tunable(self):
+        from agentkit import runtimes
+        tunables.learn("agent_timeout_s", 7200, "long calls finished in 7000 s", samples=9)
+        with mock.patch.dict(os.environ, {"AGENTKIT_AGENT_TIMEOUT": ""}):
+            self.assertEqual(runtimes.Request("p", Path("."), Path("l")).timeout_s, 7200)
 
     def test_the_pipeline_reads_the_learned_value(self):
         from agentkit import task as taskmod

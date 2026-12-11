@@ -34,6 +34,11 @@ ROOT = Path(__file__).resolve().parent.parent
 PROXY = ROOT / "adapters" / "anthropic_proxy.py"
 
 
+def _agent_timeout_s() -> int:
+    from .fit import agent_timeout_s  # fit reads the tunable (and its environment override)
+    return agent_timeout_s()
+
+
 class AgentError(RuntimeError):
     """kind: "timeout" | "output_cap" (a single response hit the output-token cap) | "unavailable" (not
     installed, not logged in, bad output) | "rate_limited" (a usage, rate or quota limit: the model is out of
@@ -56,7 +61,7 @@ class Request:
     resume: str | None = None
     web: bool = False
     thinking_budget: int = 0
-    timeout_s: int = 3600
+    timeout_s: int = field(default_factory=lambda: _agent_timeout_s())
     pane: panes.Host | None = None  # the implementer may run interactively in a pane there (agentkit/panes.py)
 
 

@@ -9,7 +9,9 @@ is roadmap `adaptive`; `learn` is the one way they change.
 
 from __future__ import annotations
 
+import fcntl
 import json
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -32,6 +34,9 @@ _ALL = (
             "(a runaway rail: convergence stops a task first)"),
     Tunable("contract_pass_rail", 8, (2, 40), "contract review passes until agreement, per task"),
     Tunable("redesign_rail", 3, (1, 20), "design stops the architect answered per task before it merged"),
+    Tunable("step_redesigns", 1, (1, 10), "tasks of one roadmap step that implemented and did not merge, before the "
+            "step merged"),
+    Tunable("roadmap_redesigns", 3, (1, 30), "redesigns of one roadmap before its steps merged"),
     Tunable("rest_s", 1800, (60, 86400), "how long a rate-limited model stayed out when its CLI did not say"),
     Tunable("legacy_stale_s", 3 * 3600, (600, 7 * 86400), "how long a task from before `pid` was idle and alive"),
     Tunable("agent_timeout_s", 3600, (300, 6 * 3600), "wall time of agent calls that finished"),
@@ -78,7 +83,8 @@ def learned() -> dict[str, float]:
         return {}
     if not isinstance(d, dict):
         return {}
-    return {k: v for k, v in d.items() if k in REGISTRY and isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return {k: v for k, v in d.items()
+            if k in REGISTRY and isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)}
 
 
 def value(name: str):
@@ -96,16 +102,20 @@ def learn(name: str, new: float, evidence: str, samples: int, now: float | None 
         raise ValueError(f"{name}: {samples} samples, {t.min_samples} needed to move it")
     if not evidence.strip():
         raise ValueError(f"{name}: a change needs its evidence")
-    old, v = value(name), _clamp(t, new)
+    if not math.isfinite(new):
+        raise ValueError(f"{name}: {new} is not a number")
     d = _dir()
     d.mkdir(parents=True, exist_ok=True)
-    values = {**learned(), name: v}
-    tmp = d / f"tunables.json.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(values, indent=2, sort_keys=True))
-    tmp.replace(d / "tunables.json")
-    with open(d / "tunables.jsonl", "a") as f:
-        f.write(json.dumps({"at": now or time.time(), "name": name, "old": old, "new": v, "asked": new,
-                            "samples": samples, "evidence": evidence}) + "\n")
+    with open(d / "tunables.lock", "a") as lock:  # concurrent learners never lose each other's change
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        old, v = value(name), _clamp(t, new)
+        with open(d / "tunables.jsonl", "a") as f:  # audited before it takes effect: no change goes unaudited
+            f.write(json.dumps({"at": time.time() if now is None else now, "name": name, "old": old, "new": v,
+                                "asked": new, "samples": samples, "evidence": evidence}) + "\n")
+        values = {**learned(), name: v}
+        tmp = d / f"tunables.json.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(values, indent=2, sort_keys=True))
+        tmp.replace(d / "tunables.json")
     return v
 
 

@@ -126,7 +126,12 @@ def settings(model: Model, role: str) -> CallSettings:
     good_diff_lines: the implementer is told its reliable size, and to stop and ask for a split beyond it."""
     budget = model.max_output_tokens // 4 if model.thinking_runaway else 0
     return CallSettings(thinking_budget=budget, diff_limit=model.good_diff_lines if role == "implement" else 0,
-                        timeout_s=int(os.environ.get("AGENTKIT_AGENT_TIMEOUT") or tunables.value("agent_timeout_s")))
+                        timeout_s=agent_timeout_s())
+
+
+def agent_timeout_s() -> int:
+    """How long one agent call may run: AGENTKIT_AGENT_TIMEOUT when set, else the agent_timeout_s tunable."""
+    return int(os.environ.get("AGENTKIT_AGENT_TIMEOUT") or tunables.value("agent_timeout_s"))
 
 
 def parallel_attempts(model: Model, wanted: int) -> int:

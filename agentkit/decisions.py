@@ -35,6 +35,7 @@ from pathlib import Path
 import yaml
 
 from . import tunables
+
 DIR = "docs/decisions"
 AREAS = ("global", "process", "cli", "chat", "bots", "pipeline", "review", "models", "repo", "ui", "privacy")
 STATUSES = ("active", "open", "superseded")
