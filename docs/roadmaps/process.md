@@ -33,33 +33,33 @@ purpose: Specs list their guarantees; a blocking spec finding must name the guar
   letter-only deviations stop blocking.
 
 ### S4: The decision ledger reaches every role
-status: doing
+status: done
 purpose: The person's decisions are kept in docs/decisions and given, with the roadmap step, to the
   implementer and every reviewer; a spec or change that contradicts a decision is a reason to stop.
 
 ### S5: Intent first: an internal PR, reviewed for purpose before code
-status: doing
+status: done
 purpose: Each task is an internal PR (goal, step purpose, decisions, spec, consults, verification); an
   intent review asks whether it is the right change for the step before the code review runs, and the same
   record becomes the pull request description and the approval screen.
 
 ### S6: A design gate before implementation
-status: doing
+status: done
 purpose: The contract review also checks the spec against the decisions and the step's purpose, so
   conflicts are caught before any code is written.
 
 ### S7: Every stop has an owner
-status: doing
+status: done
 purpose: Each stop reason names who acts next (architect, chief or the person) and what to do, so nothing
   waits for someone to notice.
 
 ### S8: Redesign budgets are enforced
-status: doing
+status: done
 purpose: A step that has used its redesign budget cannot be run again until chief records a decision to
   cut scope or ask the person, so review and redesign cannot loop forever.
 
 ### S9: A resumed task keeps the narrowed review
-status: doing
+status: done
 purpose: Resuming with the same spec and base carries the latest reviewed head and open findings, so
   review converges instead of restarting.
 

@@ -19,7 +19,7 @@ from . import store
 
 TYPES = frozenset({
     "task_started", "context_loaded", "contract_reviewed", "contract_pinned", "implemented", "verified", "reviewed", "decided",
-    "consulted", "intent_reviewed", "step", "stopped", "carried", "merged", "needs_human", "approved", "discarded", "synced", "imported",
+    "consulted", "intent_reviewed", "budget_override", "step", "stopped", "carried", "merged", "needs_human", "approved", "discarded", "synced", "imported",
 })
 
 SCHEMA = """CREATE TABLE IF NOT EXISTS events (
