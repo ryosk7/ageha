@@ -310,7 +310,9 @@ def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path
             diff=follow_up["diff"] or "(no change)")
         schema = CONTRACT_FOLLOW_UP_SCHEMA
     result = judge_call(model, "contract", worktree, prompt, schema, log_path, scratch)
-    out = normalize_contract(result, decision_ids, has_roadmap, spec_text,
+    # on a follow-up, "purpose" (the Goal, Guarantees and Must not the amendment must keep) can block even when
+    # the task has no roadmap step
+    out = normalize_contract(result, decision_ids, has_roadmap or bool(follow_up), spec_text,
                              follow_up["added"] if follow_up else None)
     if follow_up:
         out["previous"] = [p for p in result.get("previous") or [] if isinstance(p, dict)
