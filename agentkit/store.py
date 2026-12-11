@@ -65,6 +65,7 @@ class Task:
     final_patch: str | None = None   # the work as a patch, saved on every stop so nothing is lost
     pid: int | None = None           # the `run` process; a running task whose pid is gone was killed
     resumed_from: str | None = None  # the stopped task whose work this one continues
+    context: dict = field(default_factory=dict)  # roadmap step and decisions given to every role (task._context)
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
 

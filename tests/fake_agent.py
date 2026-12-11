@@ -24,7 +24,7 @@ def _kind() -> str:
     schema = args[args.index("--json-schema") + 1]
     if '"agree"' in schema:
         return "contract"
-    if '"decision"' in schema:
+    if '"decision": {' in schema:  # the judge's property, not the review's basis value
         return "judge"
     if '"proposals"' in schema:
         return "propose"

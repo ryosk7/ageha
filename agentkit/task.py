@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, config, decide, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, settings, store, tracing, verify, worktrees
+from . import agents, config, decide, decisions, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, settings, store, tracing, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -115,6 +115,26 @@ def _carry(t: Task, wt: Path, old: Task) -> list[str]:
                        + (f" (conflicts: {', '.join(conflicts)})" if conflicts else ""))
     events.append(t.id, "carried", source=old.id, conflicts=conflicts)
     return conflicts
+
+
+def _context(repo: Path, sha: str, spec: Spec) -> tuple[str, dict]:
+    """The roadmap step and the person's decisions, as of the base commit, for every role (docs/decisions,
+    docs/roadmaps). Returns the prompt text and what was given (kept on the task: the internal PR record)."""
+    text, info = "", {}
+    try:
+        if spec.roadmap:
+            name, step_id = roadmap.split_ref(spec.roadmap)
+            r = roadmap.load_at(repo, sha, name)
+            s = r.step(step_id)
+            text += roadmap.prompt_section(r, step_id)
+            info.update(roadmap=spec.roadmap, goal=r.goal, step=f"{s.id}: {s.title}", purpose=s.purpose)
+        chosen = decisions.select(decisions.load_at(repo, sha), spec.areas)
+    except (roadmap.RoadmapError, decisions.LedgerError) as e:
+        raise GateFailure(f"the roadmap or decision ledger at {sha[:8]} is invalid: {e}") from e
+    text += decisions.prompt_section(chosen)
+    info["decisions"] = list(decisions.ids(chosen))
+    info["open_questions"] = [d.id for d in chosen if d.status == "open"]
+    return text, info
 
 
 def _brief(repo: Path, sha: str) -> str | None:
@@ -218,6 +238,8 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     rexui.open_task(t)
     budget = config.get("task_token_budget")  # read before any model runs: a broken settings file costs nothing
     brief = _brief(repo, t.base_sha)
+    context, t.context = _context(repo, t.base_sha, spec)
+    decision_ids = tuple(t.context["decisions"])
     models = registry.load()
     cast = fit.team(models)
     t.implementer = cast.implementer.name
@@ -238,7 +260,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         _step(t, "contract", f"contract review (independent {cast.contract.name})...", who=[cast.contract.name])
         with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer=cast.contract.name)):
             t.contract = agents.review_contract(cast.contract, wt, spec.visible, t.dir / "logs" / "contract.txt",
-                                                scratch, brief)
+                                                scratch, brief, context)
             tracing.annotate(output=t.contract)
         events.append(t.id, "contract_reviewed", **t.contract)
         if t.contract["agree"]:
@@ -251,7 +273,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         events.append(t.id, "stopped", reason="contract_rejected", status=t.status.value, message=t.message)
         return _report(t)
 
-    prompt = agents.brief_section(brief) + spec.visible
+    prompt = agents.brief_section(brief) + context + spec.visible
     if resume_from:
         prompt += ("\n\nRESUMED TASK: the repository already contains your earlier work on this spec (an earlier "
                    "run stopped: " + (resume_from.stop_reason or "stopped") + "). The spec above may have been "
@@ -346,7 +368,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
             events.append(t.id, "verified", round=n, ok=strength.catches, label="tests on the original code",
                           summary=strength.detail)
 
-        review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief, models, cast)
+        review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief, models, cast, context, decision_ids)
         rnd["review"] = review
         rnd["outcome"] = review["verdict"]
         tracing.annotate_round(n, review)
@@ -375,7 +397,8 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
 
 
 def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, v, scratch: Path,
-                  brief: str | None, models: dict, cast: fit.Team) -> dict:
+                  brief: str | None, models: dict, cast: fit.Team, context: str = "",
+                  decision_ids: tuple[str, ...] = ()) -> dict:
     when_ = reviewers.review_when()
     extra = reviewers.chosen(models, cast.reviewer, cast.implementer)
     ch = gitutil.changes(wt, t.base_sha)
@@ -400,17 +423,18 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
     if rnd.get("tests_catch_change") is False:
         follow_up += agents.weak_tests_section(tuple(rnd.get("changed_tests", ())), spec.guarantees)
     review_prompt = agents.code_review_prompt(spec.visible, t.base_sha, v.label, scratch, brief, follow_up,
-                                              spec.guarantees)
+                                              spec.guarantees, context, decision_ids)
     with tracing.phase(f"round {n}: review ({cast.reviewer.name})", "evaluator",
                        **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
         primary = agents.review_code(cast.reviewer, wt, review_prompt, t.dir / "logs" / f"review-{n}.txt", scratch,
-                                     spec.guarantees)
+                                     spec.guarantees, decision_ids)
         tracing.annotate(output=primary)
     results = {}
     if run_extra:
         with tracing.phase(f"round {n}: review ({', '.join(names)})", "evaluator",
                            **tracing.metadata(reviewers=names, round=n)):
-            results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch, spec.guarantees)
+            results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch, spec.guarantees,
+                                             decision_ids)
             tracing.annotate(output=results, level="WARNING" if any(isinstance(r, str) for r in results.values()) else None)
     elif extra:
         _say(f"round {n}: extra reviewers skipped (low risk)")

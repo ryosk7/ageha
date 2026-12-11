@@ -24,18 +24,20 @@ reviewer will adversarially review your diff and deterministic checks gate the m
 - Do not commit, push, create branches or touch files outside the current directory; the pipeline commits.
 - If any of these is true, stop and consult instead of working around the spec: two requirements of the spec
   exclude each other; the spec rests on a wrong assumption about the code; meeting it needs clearly more than the
-  diff limit or more than one task; or information the Goal needs is missing. For a small ambiguity, do the safe
+  diff limit or more than one task; information the Goal needs is missing; or the spec would contradict one of
+  the person's DECISIONS listed above it. For a small ambiguity, do the safe
   minimal thing and state it in the report.
 - To consult, stop working (verification and the usual report are then not required) and end the report with one
   line:
   CONSULT {"kind": ..., "evidence": ..., "proposal": ...}
   kind is spec-conflict (evidence quotes both conflicting parts of the spec), wrong-assumption (it quotes the spec
   and cites the file:line or a command and its output that shows otherwise), too-big (what the spec needs and an
-  estimate of its size), or missing-info (the part of the Goal and the fact that is missing). proposal says what
+  estimate of its size), missing-info (the part of the Goal and the fact that is missing), or decision-conflict
+  (evidence quotes the spec and names the decision id it contradicts). proposal says what
   change to the spec or plan would unblock it. The usual verify-and-report instructions apply when not consulting.
 - When not consulting, end with: files changed, verification run and result, open questions, Status."""
 
-CONSULT_KINDS = ("spec-conflict", "wrong-assumption", "too-big", "missing-info")
+CONSULT_KINDS = ("spec-conflict", "wrong-assumption", "too-big", "missing-info", "decision-conflict")
 
 
 def parse_consult(report: str) -> dict | None:
@@ -76,7 +78,9 @@ other context could build it and a reviewer could objectively verify it:
 Read the repository as needed to check paths and feasibility.
 Use a blocking kind only when a named acceptance criterion or required behaviour cannot be verified as written
 ("untestable"), contradicts another ("contradictory"), a requirement needed for the stated Goal is missing
-("missing_for_goal"), or the spec asks for something unsafe ("unsafe"); "criterion" quotes or names it.
+("missing_for_goal"), the spec asks for something unsafe ("unsafe"), or the spec contradicts one of the person's
+DECISIONS or does not serve the PURPOSE OF THIS STEP given above ("decision_conflict": "criterion" names the
+decision id or "purpose"); "criterion" quotes or names it.
 Everything else, including extra edge cases and wording, is "advice" (non-blocking; it is passed to the
 implementer, which may ignore it).
 
@@ -116,7 +120,7 @@ FINDING = {"type": "object", "additionalProperties": False,
            "required": ["severity", "basis", "category", "summary", "evidence", "reproduction", "guarantee"],
            "properties": {"severity": {"enum": ["blocking", "minor"]},
                           "basis": {"enum": ["acceptance-criterion", "spec", "regression", "security",
-                                              "out-of-spec", "spec-conflict"]},
+                                              "out-of-spec", "spec-conflict", "decision"]},
                           "category": {"type": "string"},
                           "summary": {"type": "string"}, "evidence": {"type": "string"},
                           "reproduction": {"type": "string"}, "guarantee": {"type": "string"}}}
@@ -126,7 +130,7 @@ CONTRACT_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
                                       "type": "object", "additionalProperties": False,
                                       "required": ["kind", "criterion", "detail"],
                                       "properties": {"kind": {"enum": ["untestable", "contradictory", "missing_for_goal",
-                                                                        "unsafe", "advice"]},
+                                                                        "unsafe", "decision_conflict", "advice"]},
                                                       "criterion": {"type": "string"},
                                                       "detail": {"type": "string"}}}}}}
 PREVIOUS = {"type": "object", "additionalProperties": False, "required": ["number", "status", "evidence"],
@@ -190,8 +194,9 @@ def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dic
 
 
 def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path, scratch: Path,
-                    brief: str | None = None) -> dict:
-    prompt = CONTRACT_PROMPT.format(brief=brief_section(brief), spec=spec_text)
+                    brief: str | None = None, context: str = "") -> dict:
+    """`context`: the roadmap step and the decisions (agentkit/roadmap.py, agentkit/decisions.py)."""
+    prompt = CONTRACT_PROMPT.format(brief=brief_section(brief) + context, spec=spec_text)
     return normalize_contract(judge_call(model, "contract", worktree, prompt, CONTRACT_SCHEMA, log_path, scratch))
 
 
@@ -217,23 +222,30 @@ GUARANTEE_PARAGRAPH = ('guarantee: if the spec has a `## Guarantees` section, a 
                        'the finding is about something else (a regression, security, a spec conflict).')
 
 
+DECISION_PARAGRAPH = ('decision: a change that contradicts one of the person\'s DECISIONS listed above may block '
+                      'with basis "decision"; put the decision id (for example "D-0025") in "guarantee" and show '
+                      'the contradiction in "reproduction". A decision id that is not listed above cannot block.')
+
+
 def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Path, brief: str | None = None,
-                       follow_up: str = "", guarantees: tuple[str, ...] = ()) -> str:
+                       follow_up: str = "", guarantees: tuple[str, ...] = (), context: str = "",
+                       decision_ids: tuple[str, ...] = ()) -> str:
     template = REVIEW_PROMPT
-    if guarantees:  # insert into the template (before formatting): the rendered text contains the spec
+    extra = ([GUARANTEE_PARAGRAPH] if guarantees else []) + ([DECISION_PARAGRAPH] if decision_ids else [])
+    if extra:  # insert into the template (before formatting): the rendered text contains the spec
         head, _, tail = REVIEW_PROMPT.partition("\n\nSPEC:\n")
-        template = head + "\n\n" + GUARANTEE_PARAGRAPH + "\n\nSPEC:\n" + tail
-    return template.format(brief=brief_section(brief), spec=spec_text, base=base, verify=verify_label,
+        template = head + "".join("\n\n" + x for x in extra) + "\n\nSPEC:\n" + tail
+    return template.format(brief=brief_section(brief) + context, spec=spec_text, base=base, verify=verify_label,
                            scratch=scratch) + follow_up
 
 
 def review_code(model: Model, worktree: Path, prompt: str, log_path: Path, scratch: Path,
-                guarantees: tuple[str, ...] = ()) -> dict:
+                guarantees: tuple[str, ...] = (), decision_ids: tuple[str, ...] = ()) -> dict:
     """One reviewer's verdict on the diff in `worktree`, schema-checked and calibrated."""
     result = judge_call(model, "review", worktree, prompt, REVIEW_SCHEMA, log_path, scratch)
     if not valid_review(result):
         raise AgentError(f"{model.name} returned output that does not match the review schema", "unavailable")
-    return normalize_review(result, guarantees)
+    return normalize_review(result, guarantees, decision_ids)
 
 
 def valid_review(result: dict) -> bool:
@@ -262,11 +274,12 @@ def normalize_contract(result: dict) -> dict:
     return {"agree": not blocking, "issues": blocking, "advice": advice}
 
 
-def normalize_review(result: dict, guarantees: tuple[str, ...] = ()) -> dict:
+def normalize_review(result: dict, guarantees: tuple[str, ...] = (), decision_ids: tuple[str, ...] = ()) -> dict:
     """Enforce what the schema cannot express, identically for every reviewer:
     an out-of-spec finding never blocks, a blocking finding needs a reproduction, a blocking finding with
-    basis acceptance-criterion or spec must name one of the declared guarantees (when the spec has any), and
-    a blocking finding forces request_changes."""
+    basis acceptance-criterion or spec must name one of the declared guarantees (when the spec has any), a
+    blocking finding with basis decision must name one of the decisions the reviewers were given, and a
+    blocking finding forces request_changes."""
     def calibrated(f: dict) -> dict:
         if f.get("severity") != "blocking":
             return f
@@ -277,6 +290,8 @@ def normalize_review(result: dict, guarantees: tuple[str, ...] = ()) -> dict:
         if (guarantees and f.get("basis") in ("acceptance-criterion", "spec")
                 and str(f.get("guarantee") or "").strip() not in guarantees):
             return {**f, "severity": "minor", "downgraded": "names no declared guarantee"}
+        if f.get("basis") == "decision" and str(f.get("guarantee") or "").strip() not in decision_ids:
+            return {**f, "severity": "minor", "downgraded": "names no decision given to the reviewers"}
         return f
     findings = [calibrated(f) for f in result["findings"]]
     previous = [p for p in result.get("previous") or [] if isinstance(p, dict) and p.get("status") in ("fixed", "not_fixed")]
