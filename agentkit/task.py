@@ -580,7 +580,8 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
                     fresh = m is not first
                     p = (f"{base_prompt}\n\nThe work so far is in the repository; continue it.\n\n{prompt}"
                          if fresh and not prompt.startswith(base_prompt) else prompt)
-                    return agents.implement(m, wt, p, t.dir / "logs" / f"implement-{n}.txt",
+                    log = f"implement-{n}.txt" if not fresh else f"implement-{n}-{m.name}.txt"  # keep the failed one's
+                    return agents.implement(m, wt, p, t.dir / "logs" / log,
                                             resume=t.implementer_session if resumable() else None,
                                             pane=rexui.agent_host(t))
 
@@ -918,8 +919,7 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
                   brief: str | None, models: dict, cast: fit.Team, context: str = "",
                   decision_ids: tuple[str, ...] = ()) -> dict:
     when_ = reviewers.review_when()
-    gone = _out_of_service(t)  # resting or out of service in this task: never asked (lifecycle/S5)
-    extra = reviewers.chosen({k: m for k, m in models.items() if k not in gone}, cast.reviewer, cast.implementer)
+    extra = reviewers.chosen(models, cast.reviewer, cast.implementer)
     ch = gitutil.changes(wt, t.base_sha)
     extra_globs = policy.parse_extra_globs(_base_policy_text(repo, t.base_sha))
     risks = policy.risk_reasons(ch, gitutil.diff(wt, t.base_sha), spec.allowed_paths, extra_globs)
@@ -952,17 +952,23 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
         primary = _call(t, cast, "reviewer", lambda m: agents.review_code(
             m, wt, review_prompt, t.dir / "logs" / f"review-{n}.txt", scratch, spec.guarantees, decision_ids))
         tracing.annotate(output=primary)
-    extra = [m for m in extra if m.name != cast.reviewer.name]  # the reviewer may have been re-cast to one of them
-    names = [m.name for m in extra]
-    run_extra = run_extra and bool(extra)
-    results = {}
-    if run_extra:
+    # A second opinion that cannot be asked (its model resting or out of service, or it became the primary
+    # reviewer in a re-cast) is recorded as unavailable, never dropped: merge then needs a human, as for any
+    # reviewer that could not review (lifecycle/S5).
+    gone = _out_of_service(t)
+    missing = {m.name: ("took the primary review after a re-cast" if m.name == cast.reviewer.name
+                        else "out of service (resting or unavailable in this task)")
+               for m in extra if m.name in gone or m.name == cast.reviewer.name}
+    ask = [m for m in extra if m.name not in missing]
+    names = [m.name for m in ask]
+    results: dict = dict(missing) if run_extra else {}
+    if run_extra and ask:
         with tracing.phase(f"round {n}: review ({', '.join(names)})", "evaluator",
                            **tracing.metadata(reviewers=names, round=n)):
-            results = reviewers.review_extra(extra, wt, review_prompt, t.dir / "logs", n, scratch, spec.guarantees,
-                                             decision_ids)
+            results.update(reviewers.review_extra(ask, wt, review_prompt, t.dir / "logs", n, scratch,
+                                                  spec.guarantees, decision_ids))
             tracing.annotate(output=results, level="WARNING" if any(isinstance(r, str) for r in results.values()) else None)
-    elif extra:
+    elif extra and not run_extra:
         _say(f"round {n}: extra reviewers skipped (low risk)")
     review = reviewers.merge(cast.reviewer.name, primary, results)
     for name, why in review.get("unavailable", {}).items():
