@@ -181,7 +181,8 @@ def _closed(block: str | None) -> bool:
     the pane is retried instead of a second one opening beside it."""
     if not block or _rex("block", "close", block) is not None:
         return True
-    listing = _rex("block", "ls", "--json")  # gone only when Rex answers and does not list it; no answer: unknown
+    # gone only when Rex answers and lists it in no session; no answer: unknown (the holder stays on record)
+    listing = _rex("block", "ls", "--all", "--json")
     return listing is not None and block not in {b.get("block_id") for b in listing.get("blocks", [])}
 
 
