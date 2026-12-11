@@ -337,8 +337,10 @@ def amend_spec(model: Model, worktree: Path, spec_text: str, findings: list[dict
     if (not isinstance(paths, list) or not all(isinstance(x, str) for x in paths) or not isinstance(body, str)
             or not isinstance(result.get("answers"), list)):
         raise AgentError(f"{model.name} returned an amendment that does not match the schema", "unavailable")
+    # only the schema's fields, as strings: nothing else from the model reaches events, traces or reviewers
     return {"allowed_paths": paths, "body": body,
-            "answers": [a for a in result["answers"] if isinstance(a, dict)]}
+            "answers": [{"id": str(a.get("id", "")), "how": str(a.get("how", ""))}
+                        for a in result["answers"] if isinstance(a, dict)]}
 
 
 def weak_tests_section(tests: tuple[str, ...], guarantees: tuple[str, ...] = ()) -> str:

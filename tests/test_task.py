@@ -1032,6 +1032,21 @@ class SpecRepairTest(RepoFixture):
                 self.assertNotIn("P-0042", f.read_text(errors="replace"), f)
         self.assertEqual(self.calls("contract"), 1)  # never sent to the reviewer
 
+    def test_fields_outside_the_amendment_schema_are_dropped(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.script("codex-architect-1.json", json.dumps({"allowed_paths": ["calc.py"], "body": self.BODY, "answers": [
+            {"id": "C1", "how": "added AC", "P-9876": "extra"}]}))
+        self.script("contract-2.json", json.dumps({"agree": True, "issues": [], "previous": [
+            {"id": "C1", "status": "resolved", "evidence": "ok"}]}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        db = sqlite3.connect(self.state / "events.db")
+        events = "\n".join(row[0] for row in db.execute("SELECT payload FROM events WHERE task_id=?", (r["task"],)))
+        db.close()
+        self.assertIn("added AC", events)  # the answers are recorded: the check below is not vacuous
+        self.assertNotIn("P-9876", events + (self.fake / "prompt-contract-2.txt").read_text())
+
     def test_an_amended_spec_gets_a_fresh_intent_review_on_resume(self):
         self.script("implement-1.sh", "echo 'KEEP = 1' >> calc.py\n")
         self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
