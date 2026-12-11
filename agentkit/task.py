@@ -599,8 +599,9 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         with tracing.phase("spec amendment", "agent", **tracing.metadata(architect=cast.architect.name)):
             amendment = agents.amend_spec(cast.architect, wt, spec.visible, open_,
                                           t.dir / "logs" / f"architect-{revision}.txt", scratch, brief, context)
-            personal = specmod.cites_personal("\n".join(
-                [amendment["body"], *amendment["allowed_paths"], *(str(v) for a in amendment["answers"] for v in a.values())]))
+            texts = [amendment["body"], *amendment["allowed_paths"],
+                     *(str(a.get(k, "")) for a in amendment["answers"] for k in ("id", "how"))]
+            personal = specmod.cites_personal("\n".join(texts))
             tracing.annotate(output={"refused": "cites a personal decision"} if personal else amendment)
         if personal:  # private entries never reach a spec, a reviewer, an event or a trace; nor does the id
             events.append(t.id, "spec_amendment_refused", revision=revision + 1,
