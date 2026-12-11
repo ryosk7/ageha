@@ -747,12 +747,13 @@ def _redesign(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
 
 
 def _failure_print(v: verify.Result) -> str:
-    """What a verification failure looked like, without what changes on every run (durations, temp paths,
-    addresses): two rounds failing alike have the same print (decide.after_round: no progress)."""
+    """What a verification failure looked like, without what changes on every run: numbers (durations, pids,
+    counts, line numbers), the random directory of a temp path (its file names stay) and addresses. Two rounds
+    failing alike have the same print (decide.after_round: no progress)."""
     if v.ok:
         return ""
-    text = re.sub(r"\d+(\.\d+)?\s*(s|ms|seconds?)\b", "T", v.tail)
-    text = re.sub(r"/tmp/\S+|0x[0-9a-f]+", "X", text)
+    text = re.sub(r"/tmp/[^/\s]+", "/tmp/X", v.tail)
+    text = re.sub(r"0x[0-9a-fA-F]+|\d+", "N", text)
     return pins.digest(f"{v.label}\n{v.summary}\n{text}")
 
 
