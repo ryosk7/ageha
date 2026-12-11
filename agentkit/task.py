@@ -14,7 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, config, decide, decisions, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, settings, store, tracing, verify, worktrees
+from . import agents, config, decide, decisions, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, settings, store, tracing, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -368,6 +368,23 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
             events.append(t.id, "verified", round=n, ok=strength.catches, label="tests on the original code",
                           summary=strength.detail)
 
+        if not any(r.get("intent") for r in t.rounds):  # once per task, before the first code review
+            _step(t, "intent", f"round {n}: intent review: is this the right change for the step? "
+                  f"(independent {cast.reviewer.name})", round=n, who=[cast.reviewer.name])
+            with tracing.phase(f"round {n}: intent review ({cast.reviewer.name})", "evaluator",
+                               **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
+                rnd["intent"] = agents.review_intent(cast.reviewer, wt, spec.visible, t.base_sha,
+                                                     t.dir / "logs" / f"intent-{n}.txt", scratch, brief, context,
+                                                     decision_ids)
+                tracing.annotate(output=rnd["intent"])
+            if not gitutil.is_clean(wt):
+                gitutil.discard_changes(wt)
+            t.save()
+            events.append(t.id, "intent_reviewed", round=n, verdict=rnd["intent"]["verdict"],
+                          reasons=rnd["intent"]["reasons"])
+            if rnd["intent"]["verdict"] == "redesign":
+                why = "; ".join(f"{r['kind']}: {r['detail']}" for r in rnd["intent"]["reasons"])
+                return _stop(t, "intent", Status.ESCALATED, f"not the right change for the step: {why}")
         review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief, models, cast, context, decision_ids)
         rnd["review"] = review
         rnd["outcome"] = review["verdict"]
@@ -579,14 +596,8 @@ def _sync_local(t: Task) -> None:
 
 
 def _pr_body(t: Task) -> str:
-    lines = [f"Automated by `agent-task` ({t.id}). Implemented by {t.implementer}; independent adversarial review by {t.team.get('reviewer', '?')}.", ""]
-    for r in t.rounds:
-        lines.append(f"- round {r['round']}: {r.get('outcome')} (verify: {r.get('verify_summary', '-')})")
-        for f in (r.get("review") or {}).get("findings", []):
-            lines.append(f"  - [{f['severity']}/{f['category']}] {f['summary']}")
-    if t.human_reasons:
-        lines += ["", "**Needs human review:**"] + [f"- {x}" for x in t.human_reasons]
-    return "\n".join(lines)
+    spec_file = t.dir / "spec.md"
+    return prrecord.render(t, spec_file.read_text() if spec_file.is_file() else "")
 
 
 # ---------------------------------------------------------------- human actions

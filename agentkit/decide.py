@@ -71,7 +71,7 @@ def open_blocking(rnd: dict) -> list[dict]:
 # States with a next step for people (text: next_step()).
 NEXT_STEP_STATES = ("running", "stale", "needs_human", "contract_rejected", "not_fixed", "no_progress", "max_rounds",
                     "spec_conflict", "timeout", "output_cap", "budget", "interrupted", "agent_error", "gate_failure",
-                    "merged", "discarded", "error", "consult")
+                    "merged", "discarded", "error", "consult", "intent")
 
 
 @dataclass(frozen=True)
@@ -100,6 +100,9 @@ def next_step(state: str) -> str:
         "consult": say("The implementer stopped to consult (its evidence and proposal are in the task state, "
                        "rounds[-1].consult). Amend the spec and continue with `ageha resume ID --spec NEW_SPEC`, "
                        "or split the task"),
+        "intent": say("The intent review found this is not the right change for the step (reasons in the task "
+                      "state, rounds[0].intent). Redesign the spec or the roadmap step, then continue with "
+                      "`ageha resume ID --spec NEW_SPEC`"),
         "timeout": say("Timed out. Look at the saved diff, split the task into smaller ones and resubmit"),
         "budget": say("The implementer used more tokens than the task budget allows. Look at the saved diff; split the task or sharpen the spec, then resubmit"),
         "output_cap": say("The implementer's output exceeded the limit. Split the task into smaller ones and resubmit"),

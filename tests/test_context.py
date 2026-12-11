@@ -66,7 +66,7 @@ class ContextReachesEveryRoleTest(RepoFixture):
         self.use_spec("areas: [chat]\n")
         self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         finding = {"severity": "blocking", "basis": "decision", "category": "decision", "summary": "adds a chat subcommand",
-                   "evidence": "cli.py:3", "reproduction": "ageha chat runs", "guarantee": "D-0001"}
+                   "evidence": "cli.py:3", "reproduction": "the chat subcommand runs", "guarantee": "D-0001"}
         self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [finding], "previous": []}))
         self.script("implement-2.sh", "echo 'y = 2' >> calc.py\n")
         rc, r = self.run_task()
@@ -104,7 +104,7 @@ class NormalizeDecisionFindingTest(unittest.TestCase):
 
 class ConsultAndSpecTest(unittest.TestCase):
     def test_decision_conflict_is_a_consult_kind(self):
-        line = 'CONSULT {"kind": "decision-conflict", "evidence": "spec adds `ageha chat`; D-0025", "proposal": "drop it"}'
+        line = 'CONSULT {"kind": "decision-conflict", "evidence": "spec adds a chat subcommand; D-0025", "proposal": "drop it"}'
         self.assertEqual(agents.parse_consult(line)["kind"], "decision-conflict")
         self.assertIn("decision-conflict", agents.IMPLEMENTER_PROMPT)
 
@@ -116,6 +116,70 @@ class ConsultAndSpecTest(unittest.TestCase):
         for bad in ("roadmap: process\n", "roadmap: 3\n", "areas: [misc]\n", "areas: chat\n"):
             with self.subTest(bad), self.assertRaises(specmod.SpecError):
                 specmod.parse(base.format(bad))
+
+
+class IntentReviewTest(RepoFixture):
+    """The intent review runs once, before the first code review; it stops the task only with evidence."""
+
+    def redesign(self, **reason):
+        r = {"kind": "off_purpose", "decision": "", "detail": "adds a parser instead of div", "evidence": "calc.py:3"}
+        r.update(reason)
+        return json.dumps({"verdict": "redesign", "reasons": [r]})
+
+    def test_a_redesign_with_evidence_stops_before_the_code_review(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("intent-1.json", self.redesign())
+        rc, r = self.run_task()
+        st = self.task_state(r)
+        self.assertEqual((r["status"], st["stop_reason"]), ("escalated", "intent"), r)
+        self.assertEqual(self.calls("review"), 0)
+        self.assertIn("off_purpose", r["message"])
+        self.assertIn("x = 1", Path(st["final_patch"]).read_text())  # the work is kept
+
+    def test_a_redesign_without_evidence_or_with_an_unknown_decision_proceeds(self):
+        for reason in ({"evidence": ""}, {"kind": "decision_conflict", "decision": "D-0099"}):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+                self.script("intent-1.json", self.redesign(**reason))
+                rc, r = self.run_task()
+                self.assertEqual(rc, 0, r)
+                st = self.task_state(r)
+                self.assertEqual(st["rounds"][0]["intent"]["verdict"], "proceed")
+                self.assertEqual(len(st["rounds"][0]["intent"]["advice"]), 1)
+
+    def test_intent_runs_once_per_task(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("review-1.json", json.dumps({"verdict": "request_changes", "previous": [], "findings": [
+            {"severity": "blocking", "basis": "regression", "category": "c", "summary": "s", "evidence": "e",
+             "reproduction": "r", "guarantee": ""}]}))
+        self.script("implement-2.sh", "echo 'y = 2' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(rc, 0, r)
+        self.assertEqual(self.calls("intent"), 1)
+        self.assertEqual(self.calls("review"), 2)
+
+
+class InternalPrRecordTest(unittest.TestCase):
+    def test_purpose_comes_first_in_the_pr_body_and_the_approval_screen(self):
+        from agentkit import prrecord
+        from agentkit.store import Status, Task
+        from ageha import views
+        t = Task(id="t1", repo="/r", base="main", base_sha="0" * 40, mode="local", title="Add div",
+                 status=Status.NEEDS_HUMAN, implementer="impl", team={"reviewer": "rev"},
+                 context={"roadmap": "demo/S1", "step": "S1: Add div", "purpose": "callers can divide",
+                          "goal": "ship division", "decisions": ["D-0001"], "open_questions": ["D-0002"]},
+                 rounds=[{"round": 1, "outcome": "approve", "intent": {"verdict": "proceed", "reasons": []}}])
+        body = prrecord.render(t, "---\ntitle: x\n---\n## Goal\n\nDivide two\nnumbers.\n\n## Out of scope\n")
+        self.assertLess(body.index("Purpose: callers can divide"), body.index("## Rounds"))
+        self.assertIn("Decisions held to: D-0001", body)
+        self.assertIn("Open questions (not decided): D-0002", body)
+        self.assertIn("Divide two numbers.", body)
+        self.assertIn("Intent review: proceed", body)
+        summary = views.approval_summary(t)
+        self.assertIn("Step: demo/S1 S1: Add div", summary)
+        self.assertIn("Purpose: callers can divide", summary)
+        self.assertEqual(prrecord.spec_goal("no goal here"), "")
 
 
 if __name__ == "__main__":
