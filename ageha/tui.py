@@ -1,5 +1,6 @@
 """Live views of the pipeline, drawn with rich: the dashboard (`ageha watch`), one task (`ageha watch ID`) and the
-agents' live actions in a task (`ageha watch ID --feed`). Rex shows them in a tab per task (agentkit/rexui.py).
+agents' live actions in a task (`ageha watch ID --feed`). In Rex the dashboard is a pane beside the caller
+(agentkit/rexui.py; no tab per task, D-0046).
 
 In a terminal, `ageha watch` is interactive: the agents at work (tasks and Claude Code subagents), a detail view of
 the selected one's actions and thoughts, jumps to its Rex tab or pane, and instructions typed to an interactive

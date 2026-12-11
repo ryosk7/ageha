@@ -44,7 +44,7 @@ class RunWithoutSpecTest(unittest.TestCase):
         self.store, self._root = store, store.ROOT
         store.ROOT = Path(self.tmp.name) / "state"
         self._run = mock.patch.object(task, "run", side_effect=AssertionError("task.run was called"))
-        self._tab = mock.patch.object(rexui, "run_in_tab", side_effect=AssertionError("rexui.run_in_tab was called"))
+        self._tab = mock.patch.object(rexui, "run_in_background", side_effect=AssertionError("rexui.run_in_background was called"))
         self._run.start()
         self._tab.start()
 

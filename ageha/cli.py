@@ -5,7 +5,7 @@
                                delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
   ageha watch [ID [--feed]] [--once]  the agents at work (keys: Enter details, t tab, p pane, i instruct the
-                               implementer), one task, or its agents' live actions (Rex opens a tab per task)
+                               implementer), one task, or its agents' live actions
   ageha approve [ID]           review and approve waiting tasks: a summary, then y / N / q
   ageha recheck [ID]           put tasks waiting for a human through the current gate again (no approval implied)
   ageha discard ID             drop a task (its work is kept as a patch)
