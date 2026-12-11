@@ -150,6 +150,27 @@ class ImplementerPaneTest(unittest.TestCase):
             holder.status = Status.MERGED  # it ended without giving the pane back (a crash): the pane is free
             self.assertIsNotNone(rexui.agent_host(other))
 
+    def test_the_pane_of_a_holder_that_died_is_closed_when_another_takes_it(self):
+        dead = task(id="dead", status=Status.RUNNING, pid=999999999, agent_block="block:old")
+        other = task(id="other", status=Status.RUNNING, pid=os.getpid())
+        with mock.patch.object(rexui.store, "load", return_value=dead):
+            self.assertIsNotNone(rexui.agent_host(dead.__class__(**{**dead.__dict__, "pid": os.getpid()})))
+            self.assertIsNotNone(rexui.agent_host(other))
+        self.assertIn(["block", "close", "block:old"], self.calls())
+
+    def test_claims_are_serialized_by_a_lock(self):
+        import fcntl, threading
+        other = task(id="other", status=Status.RUNNING, pid=os.getpid())
+        got = []
+        with open(self.base / "state" / (rexui.PANE_LOCK + ".lock"), "w") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # someone is deciding who holds the pane
+            th = threading.Thread(target=lambda: got.append(rexui._claim(other)))
+            th.start()
+            th.join(0.5)
+            self.assertEqual(got, [])  # waits for that decision
+        th.join(5)
+        self.assertEqual(got, [True])
+
     def test_without_a_dashboard_the_implementer_runs_headless(self):
         with mock.patch.dict(os.environ, {"AGEHA_DASHBOARD_BLOCK": ""}):
             self.assertIsNone(rexui.agent_host(task(status=Status.RUNNING, pid=os.getpid())))
@@ -310,7 +331,7 @@ class RunInBackgroundTest(unittest.TestCase):
 
     def test_the_run_is_followed_and_returns_its_exit_code_without_opening_a_tab(self):
         self.pipeline_reports("merged", 0)
-        rc, out = self.run_it(["-C", "/r", "spec.md"])
+        rc, out = self.run_it(["run", "-C", "/r", "spec.md"])
         self.assertEqual(rc, 0)
         self.assertIn("[agent-task] progress line", out)
         self.assertIn("report of run -C /r spec.md", out)
@@ -320,12 +341,26 @@ class RunInBackgroundTest(unittest.TestCase):
 
     def test_a_stopped_run_returns_its_code_too(self):
         self.pipeline_reports("escalated", 4)
-        self.assertEqual(self.run_it(["spec.md"])[0], 4)
+        self.assertEqual(self.run_it(["run", "spec.md"])[0], 4)
+
+    def test_a_run_without_a_report_keeps_its_own_exit_code(self):
+        self.pipeline.write_text("#!/bin/sh\nexit 2\n")
+        self.pipeline.chmod(0o755)
+        self.assertEqual(self.run_it(["run", "spec.md"])[0], 2)
+
+    def test_a_character_split_across_reads_comes_out_whole(self):
+        self.pipeline.write_text(f"#!{sys.executable}\nimport sys, time\nb = '日'.encode()\n"
+                                 "sys.stdout.buffer.write(b[:1]); sys.stdout.flush(); time.sleep(1.2)\n"
+                                 "sys.stdout.buffer.write(b[1:]); sys.stdout.flush()\n")
+        self.pipeline.chmod(0o755)
+        out = self.run_it(["run", "spec.md"])[1]
+        self.assertIn("日", out)
+        self.assertNotIn("\ufffd", out)
 
     def test_no_report_means_failure_and_the_output_is_kept(self):
         self.pipeline.write_text("#!/bin/sh\necho boom\nexit 0\n")
         self.pipeline.chmod(0o755)
-        rc, out = self.run_it(["spec.md"])
+        rc, out = self.run_it(["run", "spec.md"])
         self.assertEqual(rc, 1)
         self.assertIn("without a result", out)
         (kept,) = (Path(self.tmp.name) / "state" / "reports").glob("*.log")
