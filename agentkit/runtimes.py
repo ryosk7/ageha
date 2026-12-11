@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import json
+import re
 import os
 import socket
 import subprocess
@@ -35,7 +36,8 @@ PROXY = ROOT / "adapters" / "anthropic_proxy.py"
 
 class AgentError(RuntimeError):
     """kind: "timeout" | "output_cap" (a single response hit the output-token cap) | "unavailable" (not
-    installed, not logged in, bad output) | "agent_error"."""
+    installed, not logged in, bad output) | "rate_limited" (a usage, rate or quota limit: the model is out of
+    service for a while) | "agent_error"."""
 
     def __init__(self, message: str, kind: str = "agent_error"):
         super().__init__(message)
@@ -313,14 +315,16 @@ def claude_code(model: Model, req: Request) -> Reply:
     def _parse(p: subprocess.CompletedProcess) -> Reply:
         lines = [line for line in p.stdout.strip().splitlines() if line.startswith("{")]
         if not lines:
-            raise AgentError(f"{model.name} exited {p.returncode} without a JSON result; see {req.log}")
+            raise AgentError(f"{model.name} exited {p.returncode} without a JSON result; see {req.log}",
+                             "rate_limited" if limited(p.stderr + p.stdout) else "agent_error")
         try:
             d = json.loads(lines[-1])
         except json.JSONDecodeError as e:
             raise AgentError(f"{model.name} printed invalid JSON; see {req.log}") from e
         if d.get("is_error"):
             text = str(d.get("result"))
-            kind = "output_cap" if "output token maximum" in text or "max_output_tokens" in text else "agent_error"
+            kind = ("output_cap" if "output token maximum" in text or "max_output_tokens" in text
+                    else "rate_limited" if limited(text) else "agent_error")
             raise AgentError(f"{model.name} reported an error: {text[:500]}; see {req.log}", kind)
         usage = {k: d.get(k) for k in ("usage", "total_cost_usd", "duration_ms", "duration_api_ms", "num_turns")}
         tracing.annotate(**tracing.usage_attrs(usage), **tracing.metadata(agent_session=d.get("session_id")))
@@ -413,10 +417,18 @@ def _strict(schema):
     return schema
 
 
+LIMIT_WORDS = re.compile(r"usage limit|rate.?limit|quota|too many requests|\b429\b|overloaded|try again at",
+                         re.IGNORECASE)
+
+
+def limited(text: str) -> bool:
+    """A CLI's words for a usage, rate or quota limit."""
+    return bool(LIMIT_WORDS.search(text or ""))
+
+
 def _codex_error_detail(stdout: str, stderr: str) -> str:
-    """Failed codex detail: stderr, else the last error message in JSONL events, else the end of stdout."""
-    if stderr.strip():
-        return stderr.strip()[-300:]
+    """Failed codex detail: the last error message in JSONL events (it names the cause; stderr may hold only
+    warnings), else stderr, else the end of stdout."""
     last_err = ""
     for line in stdout.split("\n"):
         try:
@@ -435,6 +447,8 @@ def _codex_error_detail(stdout: str, stderr: str) -> str:
                 last_err = d["message"]
     if last_err:
         return last_err.strip()[-300:]
+    if stderr.strip():
+        return stderr.strip()[-300:]
     return stdout.strip()[-300:]
 
 
@@ -455,8 +469,9 @@ def codex_cli(model: Model, req: Request) -> Reply:
 
         def _parse(p: subprocess.CompletedProcess) -> Reply:
             if p.returncode != 0 or not last.is_file():
-                raise AgentError(f"{model.name} exited {p.returncode}: {_codex_error_detail(p.stdout, p.stderr)}",
-                                 "unavailable")
+                detail = _codex_error_detail(p.stdout, p.stderr)
+                raise AgentError(f"{model.name} exited {p.returncode}: {detail}",
+                                 "rate_limited" if limited(detail) else "unavailable")
             text = last.read_text()
             if req.schema is None:
                 return Reply(None, text, None, str(req.log))
@@ -484,14 +499,17 @@ def agy_cli(model: Model, req: Request) -> Reply:
     def _parse(p: subprocess.CompletedProcess) -> Reply:
         lines = [ln for ln in p.stdout.strip().splitlines() if ln.startswith("{")]
         if p.returncode != 0 or not lines:
-            raise AgentError(f"{model.name} exited {p.returncode}: {(p.stderr or p.stdout).strip()[-300:]}", "unavailable")
+            detail = (p.stderr or p.stdout).strip()[-300:]
+            raise AgentError(f"{model.name} exited {p.returncode}: {detail}",
+                             "rate_limited" if limited(p.stderr + p.stdout) else "unavailable")
         try:
             d = json.loads(lines[-1])
         except json.JSONDecodeError as e:
             raise AgentError(f"{model.name} printed invalid JSON; see {req.log}", "unavailable") from e
         if d.get("status") != "SUCCESS":  # {conversation_id, status, response, structured_output, ...}
-            raise AgentError(f"{model.name} status {d.get('status')}: {str(d.get('error') or d.get('response'))[:300]}",
-                             "unavailable")
+            detail = str(d.get('error') or d.get('response'))[:300]
+            raise AgentError(f"{model.name} status {d.get('status')}: {detail}",
+                             "rate_limited" if limited(detail) else "unavailable")
         structured = d.get("structured_output")
         if req.schema is not None and not isinstance(structured, dict):
             raise AgentError(f"{model.name} returned no structured output; see {req.log}", "unavailable")

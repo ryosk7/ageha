@@ -22,10 +22,12 @@ FALLBACK_AGENTS = ("claude", "codex", "agy", "ageha-agent")
 
 
 def agent_commands() -> list[str]:
-    """Every model's CLI plus the interactive launcher and its aliases; the fallback keeps the gate working."""
+    """Every model's CLI plus the interactive launcher and its aliases; the fallback keeps the gate working, and
+    is always included: a model resting or disabled in the local overlay still has its CLI on this machine."""
     try:
         from agentkit import registry
-        names = {m.command_name for m in registry.load().values()} | {"ageha-agent"} | set(registry.aliases())
+        names = ({m.command_name for m in registry.load().values()} | {"ageha-agent"} | set(registry.aliases())
+                 | set(FALLBACK_AGENTS))
         return sorted(names, key=len, reverse=True)
     except Exception:
         return list(FALLBACK_AGENTS)

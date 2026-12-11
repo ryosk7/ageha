@@ -18,7 +18,7 @@ from pathlib import Path
 from . import store
 
 TYPES = frozenset({
-    "task_started", "context_loaded", "contract_reviewed", "contract_pinned", "spec_amended", "spec_amendment_refused", "redesign", "implemented", "verified", "reviewed", "decided",
+    "task_started", "context_loaded", "contract_reviewed", "contract_pinned", "spec_amended", "spec_amendment_refused", "redesign", "model_unavailable", "environment_repaired", "implemented", "verified", "reviewed", "decided",
     "consulted", "intent_reviewed", "budget_override", "step", "stopped", "carried", "merged", "needs_human", "approved", "discarded", "synced", "imported",
 })
 

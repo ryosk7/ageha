@@ -296,6 +296,110 @@ def check_budget(repo: Path, spec: Spec, resume_from: Task | None, over_budget: 
     return spent
 
 
+# Model failures that are about the model being out of service, not about the task: the role moves to another
+# eligible model inside the task (roadmap lifecycle/S5).
+TRANSIENT = ("unavailable", "rate_limited")
+# How long a rate-limited model rests when its CLI does not say when it is back: a starting value (D-0044) until
+# the tunables registry learns it (lifecycle/S4).
+REST_S = 1800
+ROLE_FIELDS = ("implementer", "contract", "reviewer", "architect")
+
+
+def _resting_file() -> Path:
+    return store.ROOT / "resting.json"
+
+
+def resting(now: float | None = None) -> dict[str, float]:
+    """Models out of service until a time (a usage or rate limit): name -> epoch seconds."""
+    now = now or time.time()
+    try:
+        d = json.loads(_resting_file().read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: float(v) for k, v in d.items() if isinstance(v, (int, float)) and v > now}
+
+
+def _back_at(message: str, now: float) -> float:
+    """When a limit message says the model is back ("try again at 2:12 PM", local time), else now + REST_S."""
+    m = re.search(r"try again at (\d{1,2}):(\d{2})\s*([AP]M)?", message, re.IGNORECASE)
+    if not m:
+        return now + REST_S
+    h, mi, ampm = int(m.group(1)), int(m.group(2)), (m.group(3) or "").upper()
+    h = h % 12 + (12 if ampm == "PM" else 0) if ampm else h
+    t = time.localtime(now)
+    at = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, h, mi, 0, 0, 0, -1))
+    return at + 86400 if at <= now else at
+
+
+def rest(name: str, message: str, now: float | None = None) -> float:
+    """Record that a model is out of service until it is back; returns that time."""
+    now = now or time.time()
+    until = _back_at(message, now)
+    d = resting(now)
+    d[name] = max(until, d.get(name, 0.0))
+    f = _resting_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d))
+    tmp.replace(f)
+    return until
+
+
+def _available_cast(exclude: set[str] = frozenset()) -> fit.Team:
+    """The cast from the models in service: resting ones and `exclude` are left out, and so are role pins that
+    name them (the role is then derived from traits among the rest)."""
+    out = set(exclude) | set(resting())
+    models = {k: m for k, m in registry.load().items() if k not in out}
+    roles = {r: n for r, n in (registry.roles() or {}).items() if n not in out}
+    return fit.team(models, roles)
+
+
+def _recast(t: Task, cast: fit.Team, role: str, err: "agents.AgentError") -> bool:
+    """A role's model is out of service (TRANSIENT): move every role it holds to the cast from the models still
+    in service, in place, and say so. False when the error is about the task, or no cast is left."""
+    if err.kind not in TRANSIENT:
+        return False
+    failed = getattr(cast, role)
+    if failed is None:
+        return False
+    out = t.context.setdefault("unavailable", [])
+    if failed.name not in out:
+        out.append(failed.name)
+    until = rest(failed.name, str(err)) if err.kind == "rate_limited" else None
+    try:
+        new = _available_cast(set(out))
+    except fit.NoModel as e:
+        events.append(t.id, "model_unavailable", role=role, model=failed.name, kind=err.kind, replaced=False,
+                      reason=str(e))
+        return False
+    changed = {}
+    for f in ROLE_FIELDS:
+        cur = getattr(cast, f)
+        if getattr(new, f) is not cur and (cur is None or cur.name in out or changed):
+            changed[f] = getattr(new, f).name if getattr(new, f) else None
+    for f in changed:  # a changed role changes who may judge whom: take the new cast's roles from there on
+        setattr(cast, f, getattr(new, f))
+    if "implementer" in changed:
+        t.implementer = cast.implementer.name
+        t.implementer_session = None  # a session of another model cannot be resumed
+    t.team = {f: (getattr(cast, f).name if getattr(cast, f) else None) for f in ROLE_FIELDS}
+    t.save()
+    events.append(t.id, "model_unavailable", role=role, model=failed.name, kind=err.kind, replaced=True,
+                  cast=changed, until=until)
+    _say(f"{failed.name} is out of service ({err.kind}): {', '.join(f'{k} -> {v}' for k, v in changed.items())}")
+    return True
+
+
+def _call(t: Task, cast: fit.Team, role: str, fn):
+    """fn(model) for the model holding `role`; when that model is out of service, again with the re-cast role."""
+    while True:
+        try:
+            return fn(getattr(cast, role))
+        except agents.AgentError as e:
+            if not _recast(t, cast, role, e):
+                raise
+
+
 def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_from: Task | None = None,
         over_budget: str = "") -> int:
     """resume_from: a stopped task whose work continues here, carried onto the base as it is now.
@@ -303,7 +407,7 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     repo = gitutil.toplevel(repo_dir)
     spent = check_budget(repo, spec, resume_from, over_budget)
     models = registry.load()
-    cast = fit.team(models, registry.roles())
+    cast = _available_cast()
     base = base or (resume_from.base if resume_from else None) or gitutil.current_branch(repo)
     if not base:
         raise SystemExit("agent-task: repository is on a detached HEAD; pass --base")
@@ -441,9 +545,20 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         with tracing.phase(f"round {n}: implement", "agent", input=prompt,
                            **tracing.metadata(agent=cast.implementer.name, round=n)):
             try:
-                reply = agents.implement(cast.implementer, wt, prompt, t.dir / "logs" / f"implement-{n}.txt",
-                                         resume=t.implementer_session if can_resume else None,
-                                         pane=rexui.agent_host(t))
+                first = cast.implementer
+
+                def implement(m: registry.Model):
+                    # a model that took over mid-task starts afresh: the whole brief, and the work so far is in
+                    # the repository
+                    fresh = m is not first
+                    p = (f"{base_prompt}\n\nThe work so far is in the repository; continue it.\n\n{prompt}"
+                         if fresh and can_resume and n > 1 else prompt)
+                    return agents.implement(m, wt, p, t.dir / "logs" / f"implement-{n}.txt",
+                                            resume=None if fresh else t.implementer_session if can_resume else None,
+                                            pane=rexui.agent_host(t))
+
+                reply = _call(t, cast, "implementer", implement)
+                can_resume = cast.implementer.runtime in runtimes.RESUMES
             finally:
                 gitutil.commit_all(wt, f"agent-task {t.id} round {n}")  # keep partial work even when the agent fails
             tracing.annotate(output=reply.text[-4000:])
@@ -488,6 +603,14 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         _step(t, "verify", f"round {n}: verifying", round=n)
         with tracing.phase(f"round {n}: verify", "tool", **tracing.metadata(round=n)):
             v = verify.run(wt)
+            fixed = None if v.ok or t.context.get("environment_repaired") else verify.repair(wt, v)
+            if fixed is not None:  # once per task: a deterministic repair either works or is not the cause
+                t.context["environment_repaired"] = True
+                events.append(t.id, "environment_repaired", round=n, command=fixed.label, ok=fixed.ok,
+                              summary=fixed.summary)
+                _say(f"round {n}: a dependency was missing; ran `{fixed.label}` ({fixed.summary})")
+                if fixed.ok:
+                    v = verify.run(wt)
             tracing.annotate(output=v.summary, **tracing.metadata(ok=v.ok, command=v.label),
                              level=None if v.ok else "WARNING")
         rnd.update(verify_ok=v.ok, verify_label=v.label, verify_summary=v.summary, verify_failure=_failure_print(v))
@@ -536,9 +659,9 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
                   f"(independent {cast.reviewer.name})", round=n, who=[cast.reviewer.name])
             with tracing.phase(f"round {n}: intent review ({cast.reviewer.name})", "evaluator",
                                **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
-                rnd["intent"] = agents.review_intent(cast.reviewer, wt, spec.visible, t.base_sha,
+                rnd["intent"] = _call(t, cast, "reviewer", lambda m: agents.review_intent(m, wt, spec.visible, t.base_sha,
                                                      t.dir / "logs" / f"intent-{n}.txt", scratch, brief, context,
-                                                     decision_ids)
+                                                     decision_ids))
                 tracing.annotate(output=rnd["intent"])
             if (gitutil.rev(wt, "HEAD") != rnd["head"] or not gitutil.is_clean(wt)
                     or gitutil.current_branch(wt) != t.branch):
@@ -629,8 +752,8 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         k = t.context["contract_logs"] = t.context.get("contract_logs", 0) + 1  # across every contract loop
         log = t.dir / "logs" / ("contract.txt" if k == 1 else f"contract-{k}.txt")
         with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer=cast.contract.name)):
-            result = agents.review_contract(cast.contract, wt, spec.visible, log, scratch, brief, context,
-                                            decision_ids, has_roadmap, follow_up)
+            result = _call(t, cast, "contract", lambda m: agents.review_contract(
+                m, wt, spec.visible, log, scratch, brief, context, decision_ids, has_roadmap, follow_up))
             tracing.annotate(output=result)
         advice += result["advice"]
         if follow_up:
@@ -682,8 +805,8 @@ def _amend(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: 
     seen = t.context.setdefault("revisions", {pins.digest(spec.visible): 1})
     _step(t, "architect", f"architect amends the spec ({cast.architect.name})...", who=[cast.architect.name])
     with tracing.phase("spec amendment", "agent", **tracing.metadata(architect=cast.architect.name, reason=reason)):
-        amendment = agents.amend_spec(cast.architect, wt, spec.visible, issues,
-                                      t.dir / "logs" / f"architect-{revision}.txt", scratch, brief, context)
+        amendment = _call(t, cast, "architect", lambda m: agents.amend_spec(
+            m, wt, spec.visible, issues, t.dir / "logs" / f"architect-{revision}.txt", scratch, brief, context))
         texts = [amendment["body"], *amendment["allowed_paths"],
                  *(str(a.get(k, "")) for a in amendment["answers"] for k in ("id", "how"))]
         personal = specmod.cites_personal("\n".join(texts))
@@ -796,8 +919,8 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
                                               spec.guarantees, context, decision_ids)
     with tracing.phase(f"round {n}: review ({cast.reviewer.name})", "evaluator",
                        **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
-        primary = agents.review_code(cast.reviewer, wt, review_prompt, t.dir / "logs" / f"review-{n}.txt", scratch,
-                                     spec.guarantees, decision_ids)
+        primary = _call(t, cast, "reviewer", lambda m: agents.review_code(
+            m, wt, review_prompt, t.dir / "logs" / f"review-{n}.txt", scratch, spec.guarantees, decision_ids))
         tracing.annotate(output=primary)
     results = {}
     if run_extra:
@@ -1006,7 +1129,7 @@ def resume(task_id: str, spec: Spec | None, over_budget: str = "") -> int:
     from .spec import parse
     spec = spec or parse((old.dir / "spec.md").read_text())
     check_budget(gitutil.toplevel(Path(old.repo)), spec, old, over_budget)  # before the old PR is closed
-    fit.team(registry.load(), registry.roles())
+    _available_cast()
     if old.mode == "remote" and old.pr_url:
         _gh("pr", "close", old.pr_url, cwd=Path(old.repo), check=False)
     return run(Path(old.repo), spec, None, None, resume_from=old, over_budget=over_budget)

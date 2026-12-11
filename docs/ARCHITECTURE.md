@@ -47,6 +47,10 @@ Every event goes into an append-only event log (SQLite). State and the next step
    The same holds during implementation: a consult (except `too-big`), an intent redesign and a spec conflict go
    to the architect, the amendment passes the contract review, and the implementer continues in the same
    worktree on the new revision (which gets its own intent review and a fresh code review).
+   A model out of service (a usage or rate limit, not installed, not logged in) gives its role to another
+   eligible model inside the task, and a rate-limited one rests until its CLI says it is back (`resting.json` in
+   the state dir; later tasks leave it out). A verification that fails for a missing dependency runs the
+   repository's own setup (`make setup`, a `setup` script, `npm ci`) once and verifies again.
 5. **Small tasks.** About 1-3 files, 150-300 lines, under 20 minutes; never beyond the size the implementer
    handles well (`good_diff_lines`). (A ~700-line task stopped with its findings never going down.)
 6. **Never discard work.** However a task stops, the diff is saved and the reason recorded with its type. Nothing
@@ -138,7 +142,7 @@ A model is treated the same wherever it runs. Only its traits differ, and the ha
 
 ## Event log
 `~/.local/state/agent-task/events.db`, table `events(task_id, seq, ts, type, payload)`, append-only.
-Types: `task_started`, `contract_reviewed`, `contract_pinned`, `spec_amended`, `spec_amendment_refused`, `redesign`,
+Types: `task_started`, `contract_reviewed`, `contract_pinned`, `spec_amended`, `spec_amendment_refused`, `redesign`, `model_unavailable`, `environment_repaired`,
 `implemented`, `verified`, `reviewed`, `decided`, `stopped`, `merged`, `needs_human`, `approved`, `discarded`, `synced`, `imported`. `task.json` is a copy for
 display; the log is the source of truth.
 
