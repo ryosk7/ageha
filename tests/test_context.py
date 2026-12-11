@@ -73,6 +73,31 @@ class ContextReachesEveryRoleTest(RepoFixture):
         st = self.task_state(r)
         self.assertEqual(st["rounds"][0]["review"]["verdict"], "request_changes")  # D-0001 was given: it blocks
 
+    def test_an_invalid_decision_file_stops_before_any_model_runs(self):
+        (self.repo / "docs/decisions/D-0004.md").write_text(DECISION.replace("D-0001", "D-0004").replace(
+            "area: chat", "area: nope"))
+        self.git("add", "-A")
+        self.git("commit", "-qm", "broken ledger")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "error", r)
+        self.assertIn("area must be one of", r["message"])
+        self.assertEqual((self.calls("contract"), self.calls("implement")), (0, 0))
+
+    def test_an_extra_reviewer_s_decision_finding_blocks_too(self):
+        self.use_spec("areas: [chat]\n")
+        self.env["AGENTKIT_REVIEWERS"] = "codex"
+        self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "always"
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        finding = {"severity": "blocking", "basis": "decision", "category": "decision", "summary": "a chat subcommand",
+                   "evidence": "cli.py:3", "reproduction": "the chat subcommand runs", "guarantee": "D-0001"}
+        self.script("codex-review-1.json", json.dumps({"verdict": "request_changes", "findings": [finding],
+                                                       "previous": []}))
+        self.script("implement-2.sh", "echo 'y = 2' >> calc.py\n")
+        rc, r = self.run_task()
+        review = self.task_state(r)["rounds"][0]["review"]
+        self.assertTrue(any(f.get("reviewer") == "codex" and f["severity"] == "blocking" for f in review["findings"]),
+                        review)
+
     def test_an_unknown_roadmap_step_stops_before_any_model_runs(self):
         self.use_spec("roadmap: demo/S9\n")
         rc, r = self.run_task()
@@ -100,6 +125,19 @@ class NormalizeDecisionFindingTest(unittest.TestCase):
         self.assertNotIn('basis "decision"', plain)
         self.assertEqual(plain, agents.code_review_prompt("S", "b", "v", Path("/s"), context="", decision_ids=()))
         self.assertIn('basis "decision"', agents.code_review_prompt("S", "b", "v", Path("/s"), decision_ids=("D-0001",)))
+
+
+class ContractDecisionConflictTest(unittest.TestCase):
+    def issue(self, criterion):
+        return {"agree": False, "issues": [{"kind": "decision_conflict", "criterion": criterion, "detail": "d"}]}
+
+    def test_only_a_given_decision_or_a_step_purpose_blocks(self):
+        cases = [(("D-0001",), False, "D-0001", True), (("D-0001",), False, "D-0009", False),
+                 ((), True, "purpose", True), ((), False, "purpose", False)]
+        for ids, has_roadmap, criterion, blocks in cases:
+            with self.subTest(criterion=criterion, ids=ids, roadmap=has_roadmap):
+                out = agents.normalize_contract(self.issue(criterion), ids, has_roadmap)
+                self.assertEqual(out["agree"], not blocks)
 
 
 class ConsultAndSpecTest(unittest.TestCase):

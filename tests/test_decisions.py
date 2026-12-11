@@ -29,11 +29,11 @@ class RepositoryLedgerTest(unittest.TestCase):
         self.assertIn("process", maps)
         ids = {d.id for d in decisions.load_dir(ROOT / decisions.DIR)}
         for r in maps.values():  # every decision a roadmap goal cites exists
-            for cited in re.findall(r"\bD-[0-9]{4}\b", r.goal):
+            for cited in re.findall(r"\bD-[0-9]{4}\b", (ROOT / roadmap.DIR / f"{r.name}.md").read_text()):
                 self.assertIn(cited, ids, f"roadmap {r.name} cites {cited}, which is not in the ledger")
 
     def test_no_personal_data_in_the_ledger(self):
-        for f in (ROOT / decisions.DIR).glob("*.md"):
+        for f in [*(ROOT / decisions.DIR).glob("*.md"), *(ROOT / roadmap.DIR).glob("*.md"), ROOT / "AGENTS.md"]:
             self.assertNotRegex(f.read_text(), r"[\w.+-]+@[\w-]+\.[\w.]+", f"{f.name} contains an e-mail address")
 
 
@@ -95,9 +95,32 @@ class LedgerParserTest(unittest.TestCase):
         text = decisions.prompt_section(decisions.select(ledger, ("chat",)))
         self.assertIn("- D-0001 [chat]", text)
         self.assertIn("OPEN QUESTIONS", text)
-        self.assertLess(text.index("D-0002"), text.index("OPEN QUESTIONS"))
+        self.assertLess(text.index("OPEN QUESTIONS"), text.index("DECISIONS"))  # open questions are never last
+        self.assertLess(text.index("D-0004"), text.index("D-0001"))
         self.assertEqual(decisions.ids(ledger), ("D-0001", "D-0002", "D-0003"))
         self.assertEqual(decisions.prompt_section([]), "")
+
+    def test_too_many_entries_raise_instead_of_being_cut(self):
+        big = [decisions.parse(f"D-{i:04d}.md", GOOD.replace("D-0001", f"D-{i:04d}").replace(
+            "Bare `ageha` opens the chat.", "x" * 400)) for i in range(1, 60)]
+        with self.assertRaises(decisions.LedgerError):
+            decisions.prompt_section(big)
+
+    def test_a_misnamed_file_is_an_error_not_a_dropped_decision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "D-0041-chat.md").write_text(GOOD)
+            with self.assertRaises(decisions.LedgerError):
+                decisions.load_dir(Path(tmp))
+            (Path(tmp) / "D-0041-chat.md").unlink()
+            (Path(tmp) / "README.md").write_text("how to write an entry")
+            self.assertEqual(decisions.load_dir(Path(tmp)), [])
+
+    def test_changes_to_decisions_roadmaps_and_the_brief_need_the_person(self):
+        from agentkit import policy
+        for path in ("docs/decisions/D-0007.md", "docs/roadmaps/process.md", "AGENTS.md", "CLAUDE.md"):
+            with self.subTest(path):
+                reasons = policy.human_review_reasons([policy.Change("M", path, None)], "", ("**",))
+                self.assertTrue(any(r.startswith("decision:") for r in reasons), reasons)
 
     def test_load_at_reads_the_commit_not_the_worktree(self):
         with tempfile.TemporaryDirectory() as tmp:

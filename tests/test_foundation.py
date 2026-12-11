@@ -311,7 +311,7 @@ class PipelineFoundationTest(RepoFixture):
         rc, r = self.run_task()
         self.assertEqual(rc, 0, r)
         self.assertEqual([e for e in self.events(r["task"]) if e != "step"],
-                         ["task_started", "contract_reviewed", "implemented", "verified", "intent_reviewed", "reviewed", "decided",
+                         ["task_started", "context_loaded", "contract_reviewed", "implemented", "verified", "intent_reviewed", "reviewed", "decided",
                           "merged"])
         con = sqlite3.connect(self.state / "events.db")
         kinds = [json.loads(p)["kind"] for (p,) in con.execute(
