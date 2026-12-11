@@ -13,7 +13,7 @@ is told the goal and the step's purpose with the task.
 What good work looks like here:
 - Code names roles and reads model traits; it never names a model (tests/test_no_model_names.py).
 - Small and direct. Plain Python 3.12 standard library (plus PyYAML; LangGraph through the `ageha setup` venv,
-  used today in ageha/council.py; its wider scope is open question D-0013: do not add or remove it). No
+  used in ageha/council.py, and the pipeline moves onto it too: D-0043). No
   speculative abstractions, no defensive code for inputs the spec declares out of scope.
 - Tests are unittest, run from `tests/` and `hooks/`; they never touch the network, the real state dirs
   (~/.local/state/...) or the real Langfuse. Use temp dirs and the existing fixtures/fakes.

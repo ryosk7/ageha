@@ -24,6 +24,8 @@ class DecisionsNoticeTest(unittest.TestCase):
         (self.repo / "docs/decisions").mkdir(parents=True)
         (self.repo / "docs/decisions/D-0001.md").write_text(ENTRY.format(id="D-0001", status="active",
                                                                          text="PROJECT-MARKER no chat subcommand."))
+        (self.repo / "docs/decisions/D-0002.md").write_text(ENTRY.format(id="D-0002", status="open",
+                                                                         text="REPO-OPEN which way?"))
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         self.env = {k: v for k, v in os.environ.items() if k != "AGENT_TO_AGENT"}
         self.env["XDG_CONFIG_HOME"] = str(self.config)
@@ -45,7 +47,7 @@ class DecisionsNoticeTest(unittest.TestCase):
         self.assertIn("D-0025", text)                         # ageha's own ledger (bare `ageha` is the chat)
         self.assertIn("needs the person's OK", text)
         self.assertLess(text.index("Open questions"), text.index("PERSONAL-MARKER"))
-        self.assertLess(text.index("PERSONAL-MARKER"), text.index("D-0013"))  # personal open questions come first
+        self.assertLess(text.index("PERSONAL-MARKER"), text.index("REPO-OPEN"))  # personal open questions first
 
     def test_agent_to_agent_sessions_get_nothing(self):
         self.assertEqual(self.run_hook(env={**self.env, "AGENT_TO_AGENT": "1"}), "")
