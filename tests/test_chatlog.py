@@ -191,12 +191,13 @@ class TurnsTest(Base):
             self.log.end_turn(tid, state, **kw)
             self.assertIsNone(self.log.claim_turn("alpha", mid), f"state {state}")
 
-    def test_the_name_you_is_a_valid_bot_name(self):
-        # "you" matches the bot pattern [a-z][a-z0-9-]{0,23}; the spec does not exclude it
+    def test_the_name_you_is_refused_as_a_bot_name(self):
+        # "you" is reserved for the person: bots can never claim turns or look up sessions under it
         mid = self.log.add_message("you", "hi")
-        tid = self.log.claim_turn("you", mid)
-        self.log.end_turn(tid, "done", text="ok")
-        self.assertEqual(self.log.session_id("you"), None)  # accepted as a bot name, no session id stored
+        before = self.snapshot()
+        self.assert_chatlog_error(lambda: self.log.claim_turn("you", mid))
+        self.assert_chatlog_error(lambda: self.log.session_id("you"))
+        self.assertEqual(self.snapshot(), before)
 
     def test_racing_claimers_get_exactly_one_id(self):
         mid = self.log.add_message("you", "hi")
@@ -448,6 +449,10 @@ class InvalidArgumentsTest(Base):
             self.log.end_turn("t", "running")
         with self.assertRaises(chatlog.ChatLogError):
             self.log.session_id("Alpha")
+        with self.assertRaises(chatlog.ChatLogError):
+            self.log.claim_turn("you", "m")
+        with self.assertRaises(chatlog.ChatLogError):
+            self.log.session_id("you")
         self.assertFalse(self.db.is_file())
 
     def test_conversation_names(self):

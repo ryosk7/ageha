@@ -1,5 +1,6 @@
 """ageha: one command for the harness.
 
+  ageha                        open the chat (when stdin and stdout are terminals; otherwise print this help)
   ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|remote]
                                delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
@@ -37,9 +38,9 @@ from agentkit import cli as agentkit_cli
 from agentkit import events, human, store, task
 from agentkit.text import say
 
-from . import approval, views
+from . import approval, chat, views
 
-APPROVE_REFUSAL = "ageha approve is run by a person in a terminal (such as a Rex pane). Agents cannot approve."
+APPROVE_REFUSAL = approval.REFUSAL
 
 
 def _tasks() -> list:
@@ -68,52 +69,7 @@ def cmd_status(task_id: str | None) -> int:
 
 
 def cmd_approve(task_id: str | None, ask=input) -> int:
-    # One human predicate for both CLIs. This early check only spares a non-human a prompt that could not
-    # succeed (G3): the check that decides is task.approve at the merge entry point (G1), whose refusal is
-    # mapped below. A new screen should rely on task.approve, not copy this check.
-    if not human.human_terminal():
-        print(say(APPROVE_REFUSAL), file=sys.stderr)
-        return 2
-    candidates = approval.candidates(task_id)
-    if not candidates:
-        print(say("No changes are waiting for approval."))
-        return 0
-    rc = 0
-    for i, t in enumerate(candidates, 1):
-        print(f"\n[{i}/{len(candidates)}]")
-        print(views.approval_summary(t))
-        question = "\n" + say("Approve and merge this change? [y/N/q] ")
-        if t.status.value == "escalated":
-            question = "\n" + say("This task stopped without passing review. Merge it anyway, with the open findings? "
-                                  "(To keep fixing it: `ageha resume {task_id}`) [y/N/q] ", task_id=t.id)
-        answer = ask(question).strip().lower()
-        if answer == "q":
-            print(say("Quitting."))
-            break
-        if answer != "y":
-            print(say("Not approved (left as is)."))
-            continue
-        try:
-            result = approval.approve(t.id, "terminal")
-        except human.NotHuman:
-            # the merge entry point refused (G1): same refusal and exit code as above
-            print(say(APPROVE_REFUSAL), file=sys.stderr)
-            return 2
-        if result.kind == "conflict":
-            # the base moved with a conflicting change: the approval came back at once, nothing merged,
-            # and the work is handed back to the implementer. This is not a failure of the approval,
-            # and it contributes nothing to the exit code.
-            print(say("Approved, but {base} moved and conflicts with this change. "
-                      "Hand it back to the implementer with `ageha resume {task_id}` (or ask your orchestrator).",
-                      base=result.task.base, task_id=result.task.id))
-            continue
-        if result.kind == "merged":
-            print(say("Merged."))
-        else:
-            print(say("Approved, but the merge failed (exit code {code}). See why with `ageha status {task_id}`.",
-                      code=result.code, task_id=result.task.id))
-            rc = rc or result.code
-    return rc
+    return approval.review(task_id, via="terminal", ask=ask)
 
 
 def cmd_discard(task_id: str) -> int:
@@ -192,7 +148,12 @@ def with_venv(argv: list[str]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    if not argv or argv[0] in ("-h", "--help", "help"):
+    if not argv:
+        if human.human_terminal():
+            return chat.run()
+        print(__doc__)
+        return 0
+    if argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return 0
     from . import onboarding

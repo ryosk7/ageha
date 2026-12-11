@@ -27,13 +27,17 @@ class AgehaFixture(RepoFixture):
         from agenttrace import otlp
         self.store, self._root = store, store.ROOT
         store.ROOT = self.state
-        env = {k: v for k, v in self.env.items()
-               if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))}
-        env.update({k: "" for k in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")})
-        # in-process runs must not reach the real Langfuse: scrub any ambient LANGFUSE_* from the env, and
-        # stub the config seam an import-time otlp.ENV_FILE would otherwise feed the exporter (the env
-        # scrub alone cannot reach a config file read before this test ran)
-        self._env = mock.patch.dict(os.environ, env)
+        # in-process runs must not reach the real Langfuse or the caller's Rex report/tab state: scrub any
+        # ambient LANGFUSE_* and Rex report/tab vars from os.environ, and stub the config seam an import-time
+        # otlp.ENV_FILE would otherwise feed the exporter
+        patched = {k: v for k, v in os.environ.items()
+                   if k not in ("AGEHA_REPORT", "AGEHA_IN_TAB", "AGEHA_CALLER_PID", "TRACEPARENT",
+                                "AGENTKIT_EXTRA_REVIEW_WHEN")
+                   and not k.startswith("LANGFUSE_")}
+        patched.update({k: v for k, v in self.env.items()
+                        if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))})
+        patched.update({k: "" for k in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY")})
+        self._env = mock.patch.dict(os.environ, patched, clear=True)
         self._env.start()
         self._no_trace = mock.patch.object(otlp, "load_config", return_value=None)
         self._no_trace.start()
@@ -95,6 +99,66 @@ class HumanTerminalTest(unittest.TestCase):
                 mock.patch.object(sys.stdout, "isatty", return_value=True), \
                 self._env():
             self.assertFalse(human.human_terminal())
+
+
+class BareAgehaTest(unittest.TestCase):
+    """Bare `ageha` (no arguments) opens the chat iff `human.human_terminal()` is true; else prints help and exits 0."""
+
+    def _env(self, claude_code=None):
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        if claude_code is not None:
+            env["CLAUDECODE"] = claude_code
+        return mock.patch.dict(os.environ, env, clear=True)
+
+    def test_non_terminal_prints_help_and_exits_0(self):
+        from ageha import chat, cli
+        for stdin_tty, stdout_tty in ((False, False), (False, True), (True, False)):
+            with self.subTest(stdin_tty=stdin_tty, stdout_tty=stdout_tty):
+                out = io.StringIO()
+                with redirect_stdout(out), self._env(), \
+                        mock.patch.object(sys.stdin, "isatty", return_value=stdin_tty), \
+                        mock.patch.object(sys.stdout, "isatty", return_value=stdout_tty), \
+                        mock.patch.object(chat, "run", side_effect=AssertionError("chat.run should not be called")):
+                    rc = cli.main([])
+                self.assertEqual(rc, 0)
+                self.assertIn("open the chat", out.getvalue())
+                self.assertIn("ageha run", out.getvalue())
+
+    def test_terminals_with_claudecode_set_prints_help_and_exits_0(self):
+        from ageha import chat, cli
+        for value in ("1", ""):  # even empty CLAUDECODE counts as an agent
+            with self.subTest(claudecode=value):
+                out = io.StringIO()
+                with redirect_stdout(out), self._env(claude_code=value), \
+                        mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                        mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                        mock.patch.object(chat, "run", side_effect=AssertionError("chat.run should not be called")):
+                    rc = cli.main([])
+                self.assertEqual(rc, 0)
+                self.assertIn("open the chat", out.getvalue())
+
+    def test_terminals_without_claudecode_calls_chat_run(self):
+        from ageha import chat, cli
+        with self._env(), \
+                mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                mock.patch.object(chat, "run", return_value=0) as run_mock:
+            rc = cli.main([])
+        self.assertEqual(rc, 0)
+        run_mock.assert_called_once_with()
+
+    def test_help_flags_still_print_help_in_a_human_terminal(self):
+        from ageha import chat, cli
+        for flag in ("-h", "--help", "help"):
+            with self.subTest(flag=flag):
+                out = io.StringIO()
+                with redirect_stdout(out), self._env(), \
+                        mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                        mock.patch.object(sys.stdout, "isatty", return_value=True), \
+                        mock.patch.object(chat, "run", side_effect=AssertionError("chat.run should not be called")):
+                    rc = cli.main([flag])
+                self.assertEqual(rc, 0)
+                self.assertIn("open the chat", out.getvalue())
 
 
 class ApproveTest(AgehaFixture):
