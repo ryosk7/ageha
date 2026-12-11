@@ -11,7 +11,7 @@ purpose: Turn each call's report (usage, stated limits, overflow and rate-limit 
   kept per scope; no decisions yet.
 
 ### S2: Wire into the runtimes
-status: todo
+status: doing
 purpose: Every call records its observation; `ageha models` shows what has been seen per endpoint.
 
 ### S3: Adaptive admission
