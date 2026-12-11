@@ -221,6 +221,8 @@ resolved, then answer each issue by id.
 - Resolve an issue by making the behaviour precise, by adding an acceptance criterion, by fixing allowed_paths,
   or by declaring a case out of scope (`## Out of scope`) when the Goal does not need it.
 - Read the repository as needed; base every statement about the code on what you read.
+- Never write "P-" followed by four digits, not even as an example or test data: such ids name the person's
+  private decisions and an amendment containing one is refused. Write a placeholder such as P-NNNN instead.
 - Return the whole amended body (everything after the front matter) and the complete allowed_paths list.
 
 ISSUES:

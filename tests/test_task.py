@@ -1155,6 +1155,11 @@ class ContractNormalizationTest(unittest.TestCase):
         self.assertEqual(r["issues"], ["contradictory: AC2: new"])
         self.assertEqual(r["advice"], ["untestable: AC1: old"])
 
+    def test_the_architect_is_told_not_to_write_personal_ids_even_as_examples(self):
+        from agentkit.agents import ARCHITECT_PROMPT
+        self.assertIn("not even as an example", ARCHITECT_PROMPT)
+        ARCHITECT_PROMPT.format(brief="", issues="", spec="x {y}")  # no stray braces
+
     def test_contract_prompt_formats_spec_with_braces(self):
         CONTRACT_PROMPT.format(brief="", spec="x {y}")  # must not raise: the template has no stray braces
 
