@@ -54,11 +54,12 @@ the same way.
    - what must not be done
    A good size is 1-3 files, 150-300 lines; split anything larger. After two rejections, split rather than grow.
 4. **Run it**: `ageha run -C <repo> spec.md` with Bash's run_in_background, then wait for the notification.
-   Inside Rex the task runs in a tab of its own: its progress, the agents' actions, a shell in the worktree, the
-   pipeline's log, and the implementer itself as an interactive Claude Code session in a pane (when its config
-   trusts the worktree: `ageha setup`). `ageha watch` lists every agent at work (tasks and Claude Code subagents):
-   Enter shows one's actions and thoughts, `t` / `p` jump to its tab or pane, `i` types an instruction to the
-   implementer. `ageha watch ID` shows one task. The task keeps going in Rex when its caller ends.
+   Inside Rex no tab is opened (D-0046): the task runs in the background and `ageha run` follows its output; the
+   dashboard is a pane beside the caller, and under it one pane shows one task's implementer as an interactive
+   Claude Code session (when its config trusts the worktree: `ageha setup`; other tasks run it headless).
+   `ageha watch` lists every agent at work (tasks and Claude Code subagents): Enter shows one's actions and
+   thoughts, `p` jumps to the implementer's pane, `i` types an instruction to it. `ageha watch ID` shows one
+   task. The task keeps going when its caller ends.
    The outcome is the exit code and the last JSON (`status`, `stop_reason`, `final_patch`); `ageha status <id>`
    also gives the next step.
    - `0` merged: done. Check what was merged with `git show` before reporting (on GitHub the local branch is

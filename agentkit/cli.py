@@ -106,13 +106,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"agent-task: invalid spec: {e}", file=sys.stderr)
             return 2
         from . import rexui
-        if rexui.available() and not os.environ.get(rexui.IN_TAB):
-            rc = rexui.run_in_tab(argv[argv.index("run") + 1:], Path.cwd())
-            if rc is not None:
-                return rc
-        rc = task.run(a.dir, s, a.base, a.mode, over_budget=a.over_budget)
-        rexui.close_if_orphaned(rc)
-        return rc
+        if rexui.available() and not os.environ.get(rexui.DETACHED):
+            return rexui.run_in_background(argv[argv.index("run") + 1:], Path.cwd())
+        return task.run(a.dir, s, a.base, a.mode, over_budget=a.over_budget)
     if a.cmd == "approve":
         # Human-in-the-loop: agents run commands without a terminal, so they cannot approve.
         # This early check only spares a non-human the JSON and the prompt (G3); the check that decides

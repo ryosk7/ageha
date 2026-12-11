@@ -45,7 +45,7 @@ def task_entry(t: Task) -> Entry:
     cur = steps[-1] if steps else None
     since = cur.start if cur and cur.state == board.ACTIVE else t.created
     implementing = bool(cur and cur.state == board.ACTIVE and cur.kind == "implement")
-    return Entry(t.id, "task", t.title, (t.team or {}).get("implementer") or t.implementer or "", window=t.rex_window,
+    return Entry(t.id, "task", t.title, (t.team or {}).get("implementer") or t.implementer or "", window=None,
                  block=t.agent_block, transcripts=tuple(_task_transcripts(t, since)), worktree=t.worktree, since=since,
                  implementing=implementing, task=t)
 
@@ -212,6 +212,7 @@ def press(state: State, key: str, items: list[Entry], pane_alive=lambda block: T
         if e.window:
             return [Effect("focus", e.window)]
         state.note = (say("A subagent has no tab; it works inside its parent session.") if e.kind == "subagent"
+                      else say("A task has no tab; press p for its implementer's pane.") if e.kind == "task"
                       else say("Rex did not say which tab this pane is in."))
     elif key == "p" and e:
         if e.block and pane_alive(e.block):  # between rounds the last pane stays for reading
@@ -219,7 +220,8 @@ def press(state: State, key: str, items: list[Entry], pane_alive=lambda block: T
         if e.window:
             state.note = say("The implementer is not working in a pane now; opened the task's tab.")
             return [Effect("focus", e.window)]
-        state.note = say("A subagent has no pane; it works inside its parent session.")
+        state.note = (say("A subagent has no pane; it works inside its parent session.") if e.kind == "subagent"
+                      else say("The implementer is not working in a pane now (headless, or between rounds)."))
     elif key == "i" and e:
         if can_instruct(e) and pane_alive(e.block or ""):
             state.typing, state.open = True, True
