@@ -179,7 +179,10 @@ def _pane_lock():
 def _closed(block: str | None) -> bool:
     """Close a pane; True once it is gone (closed now, or already). A failed close keeps the holder on record, so
     the pane is retried instead of a second one opening beside it."""
-    return not block or _rex("block", "close", block) is not None or not block_alive(block)
+    if not block or _rex("block", "close", block) is not None:
+        return True
+    listing = _rex("block", "ls", "--json")  # gone only when Rex answers and does not list it; no answer: unknown
+    return listing is not None and block not in {b.get("block_id") for b in listing.get("blocks", [])}
 
 
 def _holder_gone(holder: str) -> tuple[bool, Task | None]:
