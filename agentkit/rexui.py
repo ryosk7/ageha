@@ -176,6 +176,12 @@ def _pane_lock():
         yield store.ROOT / PANE_LOCK
 
 
+def _closed(block: str | None) -> bool:
+    """Close a pane; True once it is gone (closed now, or already). A failed close keeps the holder on record, so
+    the pane is retried instead of a second one opening beside it."""
+    return not block or _rex("block", "close", block) is not None or not block_alive(block)
+
+
 def _holder_gone(holder: str) -> tuple[bool, Task | None]:
     try:
         h = store.load(holder)
@@ -193,9 +199,7 @@ def reap() -> None:
         if not holder:
             return
         gone, h = _holder_gone(holder)
-        if gone:
-            if h is not None and h.agent_block:
-                _rex("block", "close", h.agent_block)
+        if gone and _closed(h.agent_block if h else None):
             holder_file.unlink()
 
 
@@ -206,10 +210,8 @@ def _claim(t: Task) -> bool:
         holder = holder_file.read_text().strip() if holder_file.exists() else ""
         if holder and holder != t.id:
             gone, h = _holder_gone(holder)
-            if not gone:
+            if not gone or not _closed(h.agent_block if h else None):
                 return False
-            if h is not None and h.agent_block:
-                _rex("block", "close", h.agent_block)
         if holder != t.id:
             tmp = holder_file.with_suffix(".tmp")
             tmp.write_text(t.id)
@@ -222,9 +224,7 @@ def _release(t: Task) -> None:
         return  # it never had the pane
     with _pane_lock() as holder_file:
         mine = holder_file.exists() and holder_file.read_text().strip() == t.id
-        if t.agent_block:
-            _rex("block", "close", t.agent_block)
-        if mine:
+        if _closed(t.agent_block) and mine:
             holder_file.unlink()
 
 

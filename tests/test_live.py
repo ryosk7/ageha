@@ -193,6 +193,22 @@ class ImplementerPaneTest(unittest.TestCase):
         self.assertEqual(self.calls()[-1], ["block", "close", "block:impl"])
         self.assertFalse((self.base / "state" / rexui.PANE_LOCK).exists())
 
+    def test_a_failed_close_keeps_the_holder_so_no_second_pane_opens(self):
+        t = task(id="killed", status=Status.RUNNING, pid=os.getpid())
+        with mock.patch.object(Task, "save"):
+            rexui.agent_host(t).open(["impl"], Path("/w"))
+        t.pid, t.status = 999999999, Status.ERROR
+        other = task(id="other", status=Status.RUNNING, pid=os.getpid())
+        with mock.patch.object(rexui.store, "load", return_value=t), \
+                mock.patch.object(rexui, "_rex", side_effect=lambda *a: None if a[:2] == ("block", "close") else {}):
+            # the close fails while the pane is still there
+            rexui.reap()
+            self.assertIsNone(rexui.agent_host(other))  # still held: no second pane
+        self.assertTrue((self.base / "state" / rexui.PANE_LOCK).exists())
+        with mock.patch.object(rexui.store, "load", return_value=t):
+            rexui.reap()  # Rex answers again: closed now, and the pane is free
+        self.assertFalse((self.base / "state" / rexui.PANE_LOCK).exists())
+
     def test_a_task_that_never_had_the_pane_touches_nothing(self):
         rexui.finish(task(status=Status.MERGED, pid=os.getpid()))
         self.assertEqual(list((self.base / "state").iterdir()), [])
