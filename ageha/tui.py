@@ -31,7 +31,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-from agentkit import events, registry, rexui, store
+from agentkit import events, rexui, store
 from agentkit.store import Task
 from agentkit.text import say
 
@@ -89,20 +89,8 @@ def stepper(steps: list[board.Step], ahead: list[board.Step]) -> Text:
 
 
 def activity(t: Task, since: float | None = None) -> list[board.Action]:
-    """Live actions of every Claude Code model working in the task's worktree, oldest first."""
-    if not t.worktree:
-        return []
-    seen, out = set(), []
-    for m in registry.load().values():
-        cfg = m.config_dir()
-        if not cfg or cfg in seen:
-            continue
-        seen.add(cfg)
-        proj = board.project_dir(cfg, t.worktree)
-        for f in sorted(proj.glob("*.jsonl")) if proj.is_dir() else []:
-            if f.stat().st_mtime >= (since or t.created):
-                out += board.transcript_actions(f, m.family or m.name, t.worktree)
-    return sorted(out, key=lambda a: a.ts)
+    """Live actions of every model working on the task, oldest first."""
+    return fleet.task_actions(t, since)
 
 
 # ---------------------------------------------------------------- dashboard

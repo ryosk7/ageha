@@ -8,6 +8,7 @@ for a person, stopped). The views (ageha/tui.py) only draw what this module retu
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -174,11 +175,44 @@ class Action:
     who: str
     text: str       # one line
     body: str = ""  # the whole thought or message, for the detail view (empty for tool calls)
+    seq: int = 0
+
+
+def _shorten(value: object, worktree: str) -> str:
+    text = str(value)
+    if worktree:
+        text = text.replace(worktree + "/", "").replace(worktree, ".")
+    return text.replace("\n", " ")
+
+
+def _claude_content_actions(content: list, ts: float, who: str, worktree: str, seq: int = 0) -> list[Action]:
+    out: list[Action] = []
+    for c in content:
+        if not isinstance(c, dict):
+            continue
+        ctype = c.get("type")
+        if ctype == "tool_use":
+            i = c.get("input")
+            if not isinstance(i, dict):
+                i = {}
+            arg = i.get("file_path") or i.get("command") or i.get("pattern") or i.get("description") or ""
+            arg = _shorten(arg, worktree)
+            name = str(c.get("name") or "").strip()
+            if name:
+                out.append(Action(ts, who, f"{name} {arg}".strip(), seq=seq))
+        elif ctype == "thinking":  # Claude's own models leave the text out; others keep it
+            out.append(Action(ts, who, say("thinking…"), str(c.get("thinking") or "").strip(), seq=seq))
+        elif ctype == "text":
+            txt = c.get("text")
+            if isinstance(txt, str) and txt.strip():
+                body = txt.strip()
+                out.append(Action(ts, who, "💬 " + body.splitlines()[0], body, seq=seq))
+    return out
 
 
 def transcript_actions(path: Path, who: str, worktree: str, limit: int = 400) -> list[Action]:
     """Tool calls and thinking from a Claude Code transcript (JSON lines, written as the agent works)."""
-    out = []
+    out: list[Action] = []
     for line in path.read_text(errors="replace").splitlines()[-limit:]:
         try:
             d = json.loads(line)
@@ -187,19 +221,130 @@ def transcript_actions(path: Path, who: str, worktree: str, limit: int = 400) ->
         if not isinstance(d, dict):
             continue
         m = d.get("message") or {}
-        if m.get("role") != "assistant" or not isinstance(m.get("content"), list):
+        if not isinstance(m, dict) or m.get("role") != "assistant" or not isinstance(m.get("content"), list):
             continue
-        ts = _ts(d.get("timestamp"))
-        for c in m["content"]:
-            if c.get("type") == "tool_use":
-                i = c.get("input") or {}
-                arg = i.get("file_path") or i.get("command") or i.get("pattern") or i.get("description") or ""
-                arg = str(arg).replace(worktree + "/", "").replace(worktree, ".").replace("\n", " ")
-                out.append(Action(ts, who, f"{c.get('name')} {arg}".strip()))
-            elif c.get("type") == "thinking":  # Claude's own models leave the text out; others keep it
-                out.append(Action(ts, who, say("thinking…"), str(c.get("thinking") or "").strip()))
-            elif c.get("type") == "text" and c.get("text", "").strip():
-                out.append(Action(ts, who, "💬 " + c["text"].strip().splitlines()[0], c["text"].strip()))
+        out += _claude_content_actions(m["content"], _ts(d.get("timestamp")), who, worktree)
+    return out
+
+
+def stream_actions(path: Path, worktree: str, limit: int = 400) -> list[Action]:
+    """Actions from a headless call's `.stream` file (only complete `\\n`-terminated lines)."""
+    if limit <= 0:
+        return []
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    # A later call on the same log path appends its `#who` line right after a fragment an earlier failed write
+    # left: start such a line at its last `#who\t` (a data line never contains `#who\t`: its JSON escapes tabs),
+    # so the fragment is dropped and the new call keeps its own name.
+    complete = [line[line.rfind(b"#who\t"):] if line.rfind(b"#who\t") > 0 else line for line in raw.split(b"\n")[:-1]]
+    if not complete:
+        return []
+    first = complete[0].decode("utf-8", "replace")
+    if not first.startswith("#who\t"):
+        return []
+    who = first[len("#who\t"):].strip()
+    if not who:
+        return []
+
+    out: list[Action] = []
+    agy_step: tuple[object, list[str], float, int] | None = None
+
+    def _flush_agy() -> None:
+        nonlocal agy_step
+        if agy_step is None:
+            return
+        _, chunks, last_ts, last_seq = agy_step
+        agy_step = None
+        joined = "".join(chunks).strip()
+        if joined:
+            out.append(Action(last_ts, who, "💬 " + joined.splitlines()[0], joined, seq=last_seq))
+
+    for raw_line in complete[1:][-limit:]:
+        line = raw_line.decode("utf-8", "replace")
+        if line.startswith("#who\t"):
+            nxt = line[len("#who\t"):].strip()
+            if nxt:
+                _flush_agy()
+                who = nxt
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        try:
+            ts = float(parts[0])
+            seq = int(parts[1])
+            d = json.loads(parts[2])
+        except (ValueError, RecursionError):
+            continue
+        if not math.isfinite(ts) or not isinstance(d, dict):
+            continue
+
+        su = d.get("step_update") if d.get("event") == "step_update" else None
+        is_agy_delta = (isinstance(su, dict) and su.get("step_type") == "agent_response"
+                        and isinstance(su.get("text_delta"), str))
+        if is_agy_delta:
+            assert isinstance(su, dict)
+            si = su.get("step_index")
+            delta = su["text_delta"]
+            if agy_step is not None and agy_step[0] == si:
+                agy_step[1].append(delta)
+                agy_step = (si, agy_step[1], ts, seq)
+            else:
+                _flush_agy()
+                agy_step = (si, [delta], ts, seq)
+            continue
+
+        _flush_agy()
+
+        etype = d.get("type")
+        if etype == "assistant":
+            m = d.get("message")
+            if isinstance(m, dict) and isinstance(m.get("content"), list):
+                out += _claude_content_actions(m["content"], ts, who, worktree, seq=seq)
+            continue
+
+        if etype in ("item.started", "item.completed") and isinstance(d.get("item"), dict):
+            item = d["item"]
+            itype = item.get("type")
+            if itype == "command_execution":
+                cmd = _shorten(item.get("command") or "", worktree).strip()
+                if etype == "item.started":
+                    out.append(Action(ts, who, f"$ {cmd}".strip(), seq=seq))
+                else:
+                    ec = item.get("exit_code")
+                    if type(ec) is int and ec != 0:
+                        out.append(Action(ts, who, f"$ {cmd} (exit {ec})".strip(), seq=seq))
+            elif itype == "file_change":
+                changes = item.get("changes")
+                if isinstance(changes, list):
+                    paths = [_shorten(ch["path"], worktree) for ch in changes
+                             if isinstance(ch, dict) and ch.get("path")]
+                    if paths:
+                        out.append(Action(ts, who, "edit " + " ".join(paths), seq=seq))
+            elif itype == "reasoning":
+                out.append(Action(ts, who, say("thinking…"), str(item.get("text") or "").strip(), seq=seq))
+            elif itype == "agent_message" and etype == "item.completed":
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    body = txt.strip()
+                    out.append(Action(ts, who, "💬 " + body.splitlines()[0], body, seq=seq))
+            continue
+
+        if isinstance(su, dict) and su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
+            tool_name = str(su.get("tool_name") or "").strip()
+            ti = su.get("tool_info")
+            params = ti.get("parameters") if isinstance(ti, dict) and isinstance(ti.get("parameters"), dict) else {}
+            arg = ""
+            for k in ("Path", "CommandLine", "Command", "Query", "Pattern"):
+                if params.get(k):
+                    arg = _shorten(params[k], worktree)
+                    break
+            if tool_name:
+                out.append(Action(ts, who, f"{tool_name} {arg}".strip(), seq=seq))
+
+    _flush_agy()
     return out
 
 

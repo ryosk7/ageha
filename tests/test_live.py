@@ -8,15 +8,20 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from ageha import board, tui  # noqa: E402
-from agentkit import rexui, worktrees  # noqa: E402
+from ageha import board, fleet, tui  # noqa: E402
+from agentkit import rexui, runtimes, worktrees  # noqa: E402
+from test_stream import (AGY_LINES, CLAUDE_LINES, CODEX_LINES, NAMES, TEXTS, StateFixture,  # noqa: E402
+                         model)
 from agentkit.events import Event  # noqa: E402
 from agentkit.store import Status, Task  # noqa: E402
 from rich.console import Console  # noqa: E402
@@ -511,6 +516,115 @@ class ModeNameTest(unittest.TestCase):
             (d / "task.json").write_text(json.dumps({"id": "old", "repo": "/r", "base": "main", "base_sha": "0",
                                                      "mode": "github", "title": "x", "status": "merged"}))
             self.assertEqual(store.load("old").mode, "remote")
+
+
+class LiveStreamTest(StateFixture):
+    """chat/S7: while a headless call runs, every view shows its model and its latest action (G9, G13-G15)."""
+
+    ACTION = {"claude-code": (CLAUDE_LINES[1], CLAUDE_LINES[-1], "Read /w/a.txt"),
+              "codex-cli": (CODEX_LINES[2], CODEX_LINES[-1], "$ /bin/bash -lc 'cat a.txt'"),
+              "agy-cli": (AGY_LINES[1], AGY_LINES[-1], "read_file /w/a.txt")}
+
+    def _start(self, m, req) -> tuple[threading.Thread, dict]:
+        result: dict = {}
+        th = threading.Thread(target=lambda: result.update(reply=runtimes.call(m, req)), daemon=True)
+        th.start()
+        return th, result
+
+    def _wait_lines(self, stream: Path, n: int) -> None:
+        end = time.monotonic() + 20  # time.time may be frozen by the test
+        while time.monotonic() < end:
+            if stream.is_file() and len(stream.read_text().splitlines()) >= n:
+                return
+            time.sleep(0.01)
+        self.fail(f"{stream} never held {n} lines")
+
+    def test_each_runtime_is_shown_while_its_call_runs(self):
+        for runtime, (action, result_line, text) in self.ACTION.items():
+            with self.subTest(runtime=runtime):
+                t = self.running_task(f"live-{runtime}")
+                release = self.base / f"release-{runtime}"
+                req = self.req(log=t.dir / "logs" / "review.log")
+                m = model(NAMES[runtime], runtime, self.cli([action, f"@wait {release}", result_line]))
+                th, result = self._start(m, req)
+                self._wait_lines(req.log.with_suffix(".stream"), 2)
+                self.assertTrue(th.is_alive())
+                for name, view in (("feed", self.feed(t)), ("rows", self.rows(t)), ("side", self.side(t)),
+                                   ("detail", self.detail(t)), ("doing", self.doing())):
+                    self.assertIn(m.name, view, name)
+                    self.assertIn(text, view, name)
+                self.assertIn(f"  {m.name}: {text}", self.doing())
+                release.write_text("")
+                th.join(30)
+                self.assertEqual(result["reply"].text, TEXTS[runtime])
+                t.status = Status.DISCARDED
+                t.save()
+
+    def _parallel(self, frozen: bool) -> None:
+        t = self.running_task("par-frozen" if frozen else "par")
+        release, go = self.base / f"release-{frozen}", self.base / f"go-{frozen}"
+        b_action = json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Grep", "input": {"pattern": "needle"}}]}})
+        a = model("revA", "claude-code", self.cli([CLAUDE_LINES[1], f"@wait {release}", CLAUDE_LINES[-1]]))
+        b = model("revB", "claude-code", self.cli([f"@wait {go}", b_action, f"@wait {release}", CLAUDE_LINES[-1]]))
+        req_a = self.req(log=t.dir / "logs" / "review-a.log")
+        req_b = self.req(log=t.dir / "logs" / "review-b.log")
+        with mock.patch.object(time, "time", return_value=time.time() + 5) if frozen else ExitStack():
+            ta, ra = self._start(a, req_a)
+            tb, rb = self._start(b, req_b)
+            try:
+                self._wait_lines(req_a.log.with_suffix(".stream"), 2)
+                go.write_text("")
+                self._wait_lines(req_b.log.with_suffix(".stream"), 2)
+                self.assertTrue(ta.is_alive() and tb.is_alive())
+                [line_a] = req_a.log.with_suffix(".stream").read_text().splitlines()[1:]
+                [line_b] = req_b.log.with_suffix(".stream").read_text().splitlines()[1:]
+                if frozen:
+                    self.assertEqual(line_a.split("\t")[0], line_b.split("\t")[0])
+                self.assertLess(int(line_a.split("\t")[1]), int(line_b.split("\t")[1]))
+                self.assertEqual([(x.who, x.text) for x in fleet.task_actions(t)],
+                                 [("revA", "Read /w/a.txt"), ("revB", "Grep needle")])
+                feed = self.feed(t)
+                self.assertLess(feed.index("Read /w/a.txt"), feed.index("Grep needle"))
+                for view in (feed, self.detail(t), self.doing()):
+                    for s in ("revA", "revB", "Read /w/a.txt", "Grep needle"):
+                        self.assertIn(s, view)
+                for view in (self.rows(t), self.side(t)):
+                    self.assertIn("revB: Grep needle", view)
+                    self.assertNotIn("Read /w/a.txt", view)
+                doing = self.doing()
+                self.assertLess(doing.index("  revA: Read /w/a.txt"), doing.index("  revB: Grep needle"))
+            finally:
+                release.write_text("")
+                ta.join(30)
+                tb.join(30)
+        self.assertEqual((ra["reply"].text, rb["reply"].text), ("hello", "hello"))
+        t.status = Status.DISCARDED
+        t.save()
+
+    def test_parallel_calls_with_the_real_clock(self):
+        self._parallel(frozen=False)
+
+    def test_parallel_calls_with_equal_times_keep_the_order_they_were_read(self):
+        self._parallel(frozen=True)
+
+    def test_watch_feed_once_shows_the_implementer_and_a_reviewer_in_time_order(self):
+        from ageha import cli
+        t = self.running_task("w1")
+        now = time.time()
+        r = runtimes._StreamReducer(())
+        say_line = lambda txt: r.line(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": txt}]}}))  # noqa: E731
+        (t.dir / "logs" / "implement.stream").write_text(
+            f"#who\timpl\n{now:.3f}\t1\t{say_line('first')}\n{now + 2:.3f}\t3\t{say_line('third')}\n")
+        (t.dir / "logs" / "review.stream").write_text(f"#who\trev\n{now + 1:.3f}\t2\t{say_line('second')}\n")
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.dict(os.environ, {"COLUMNS": "120", "LINES": "50"}):
+            self.assertEqual(cli.main(["watch", t.id, "--feed", "--once"]), 0)
+        text = out.getvalue()
+        self.assertLess(text.index("impl   💬 first"), text.index("rev    💬 second"))
+        self.assertLess(text.index("rev    💬 second"), text.index("impl   💬 third"))
+        t.status = Status.DISCARDED
+        t.save()
 
 
 if __name__ == "__main__":

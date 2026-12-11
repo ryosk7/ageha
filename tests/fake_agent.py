@@ -9,6 +9,7 @@ Role comes from FAKE_ROLE (implement|claude). Script dir FAKE_DIR holds, per cal
   architect-<n>.json     structured output for a spec amendment (default: an invalid one, which is refused)
   review-<n>.sh          optional shell run by the reviewer (e.g. to dirty the worktree)
 Missing files: implement does nothing; contract agrees; review approves.
+Output is claude's stream-json: an init line, with FAKE_ACTIONS=1 an assistant text line, then the result line.
 """
 
 import json
@@ -82,9 +83,13 @@ elif kind == "intent":
 elif kind == "review":
     f = d / f"review-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {"verdict": "approve", "findings": []}
+print(json.dumps({"type": "system", "subtype": "init", "session_id": f"{kind}-session"}), flush=True)
 override = d / f"{kind}-{n}.result.json"  # a whole CLI result, e.g. an API error such as the output-token cap
 if override.exists():
-    print(override.read_text())
+    print(override.read_text(), flush=True)
     sys.exit(0)
-print(json.dumps({"type": "result", "is_error": False, "session_id": f"{kind}-session",
-                  "result": f"fake {kind} {n}", "structured_output": structured}))
+if os.environ.get("FAKE_ACTIONS") == "1":  # an action line for the dashboard (tests of the live views opt in)
+    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": f"fake {kind} {n}"}]}}),
+          flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "session_id": f"{kind}-session",
+                  "result": f"fake {kind} {n}", "structured_output": structured}), flush=True)

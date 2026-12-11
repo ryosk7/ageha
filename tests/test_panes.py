@@ -256,9 +256,10 @@ class RuntimeTest(unittest.TestCase):
     def test_an_untrusted_worktree_runs_headless(self):
         calls = []
 
-        def fake_exec(cmd, req, env, argv_prompt=None):
+        def fake_exec(cmd, req, env, argv_prompt=None, who=""):
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({"session_id": "h", "result": "ok"}), "")
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"type": "result", "session_id": "h", "result": "ok"}), "")
 
         with mock.patch.object(panes, "run", self.fake_run), mock.patch.object(runtimes, "_exec", fake_exec):
             reply = runtimes.claude_code(self.model, self.req(self.base / "elsewhere"))

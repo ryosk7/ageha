@@ -22,7 +22,8 @@ sys.path.insert(0, str(HERE.parent))
 
 from test_ageha import AGEHA, AgehaFixture  # noqa: E402
 from test_task import fail_review  # noqa: E402
-from ageha import approval, chat, chatlog, views  # noqa: E402
+from test_stream import StateFixture  # noqa: E402
+from ageha import approval, chat, chatlog, fleet, views  # noqa: E402
 from agentkit import events, human  # noqa: E402
 
 
@@ -67,6 +68,7 @@ def _spawn_in_pty(env: dict[str, str]):
     proc = None
 
     def attach_ctty():
+        signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl-C must reach the chat even if the run ignores SIGINT
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
@@ -110,8 +112,12 @@ class ChatLogScreenTest(unittest.TestCase):
         self._env = mock.patch.dict(os.environ, {"AGEHA_STATE_DIR": self.tmp.name})
         self._env.start()
         self.log = chatlog.ChatLog()
+        # These tests send SIGINT: give it Python's usual handler even when the test run inherited it ignored
+        # (a background job), as a person's terminal session has it.
+        self._sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
 
     def tearDown(self):
+        signal.signal(signal.SIGINT, self._sigint)
         self._env.stop()
         self.tmp.cleanup()
 
@@ -576,6 +582,49 @@ class ChatApproveTest(AgehaFixture):
         self.assertEqual(self.store.load(tid).status.value, "merged")
         approved = [e for e in events.for_task(tid) if e.type == "approved"]
         self.assertEqual([e.payload.get("via") for e in approved], ["chat"])
+
+
+class ChatDoingTest(StateFixture):
+    """/doing: each running task with each working model's latest action, read live; never stored (chat/S7)."""
+
+    def _chat(self, *lines: str) -> str:
+        out = io.StringIO()
+        self.assertEqual(chat.run(input_fn=_script(*lines, "/quit"), out=out), 0)
+        return out.getvalue()
+
+    def _stream(self, t, name: str, who: str, *said: tuple[float, int, str]) -> None:
+        def line(text):
+            return json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+        (t.dir / "logs" / f"{name}.stream").write_text(
+            f"#who\t{who}\n" + "".join(f"{ts:.3f}\t{seq}\t{line(text)}\n" for ts, seq, text in said))
+
+    def test_help_usage_and_no_running_task(self):
+        out = self._chat("/help", "/doing x", "/doing")
+        self.assertIn("  /doing         show what each running task's models are doing", out)
+        self.assertIn("Usage: /doing", out)
+        self.assertIn("No tasks are running.", out)
+
+    def test_each_running_task_lists_each_models_latest_action_and_nothing_is_stored(self):
+        log = chatlog.ChatLog()
+        log.add_message("you", "before")
+        t = self.running_task("d1", title="First")
+        now = time.time()
+        self._stream(t, "implement", "impl", (now, 1, "editing"), (now + 3, 4, "impl latest"))
+        self._stream(t, "review", "rev", (now + 1, 2, "reviewing"), (now + 2, 3, "rev latest"))
+        idle = self.running_task("d2", title="Second")
+        idle.created = t.created + 1
+        idle.save()
+        out = self._chat("/doing")
+        self.assertIn("d1  First\n  rev: 💬 rev latest\n  impl: 💬 impl latest\nd2  Second\n  No activity yet.\n", out)
+        self.assertNotIn("editing", out)
+        self.assertEqual([m["text"] for m in log.view().messages], ["before"])
+
+    def test_a_read_error_is_reported_and_the_chat_goes_on(self):
+        self.running_task("d3")
+        with mock.patch.object(fleet, "task_actions", side_effect=OSError("boom")):
+            out = self._chat("/doing", "/help")
+        self.assertIn("Could not read activity: boom", out)
+        self.assertIn("/doing", out.split("Could not read activity")[1])
 
 
 if __name__ == "__main__":

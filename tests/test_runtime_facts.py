@@ -86,8 +86,11 @@ class RuntimeFactsTest(unittest.TestCase):
     def test_successful_calls_for_all_three_runtimes_record_usage(self):
         claude_fake = _make_script(
             self.base / "fake-claude",
-            "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'session_id': 's1', 'result': 'ok', "
-            "'usage': {'input_tokens': 11, 'output_tokens': 22}, "
+            "import json\n"
+            "print(json.dumps({'type': 'system', 'subtype': 'init'}))\n"
+            "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'working'}]}}))\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 's1', "
+            "'result': 'ok', 'usage': {'input_tokens': 11, 'output_tokens': 22}, "
             "'modelUsage': {'mid-1': {'contextWindow': 65536, 'maxOutputTokens': 8192}}}))\n",
         )
         codex_fake = _make_script(
@@ -95,12 +98,17 @@ class RuntimeFactsTest(unittest.TestCase):
             "import json, sys; from pathlib import Path\nargs = sys.argv[1:]\nassert '--json' in args, args\n"
             "Path(args[args.index('-o') + 1]).write_text('codex answer')\n"
             "print(json.dumps({'type': 'thread.started', 'thread_id': 't1'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}}))\n"
             "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 33, 'output_tokens': 44}}))\n",
         )
         agy_fake = _make_script(
             self.base / "fake-agy",
-            "import json\nprint(json.dumps({'conversation_id': 'c1', 'status': 'SUCCESS', 'response': 'agy answer', "
-            "'usage': {'input_tokens': 55, 'output_tokens': 66}}))\n",
+            "import json\n"
+            "print(json.dumps({'event': 'init'}))\n"
+            "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'ACTIVE', "
+            "'step_type': 'agent_response', 'text_delta': 'agy answer'}}))\n"
+            "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c1', 'status': 'SUCCESS', "
+            "'response': 'agy answer', 'usage': {'input_tokens': 55, 'output_tokens': 66}}}))\n",
         )
 
         m_claude = self._model("mc", "claude-code", claude_fake, model_id="mid-1")
@@ -146,7 +154,8 @@ class RuntimeFactsTest(unittest.TestCase):
         fake = _make_script(
             self.base / "claude-exit1-ok",
             "import json, sys\n"
-            "print(json.dumps({'is_error': False, 'result': 'ok', 'usage': {'input_tokens': 3, 'output_tokens': 4}}))\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', "
+            "'usage': {'input_tokens': 3, 'output_tokens': 4}}))\n"
             "sys.exit(1)\n",
         )
         m = self._model("mc-ok1", "claude-code", fake)
@@ -211,6 +220,85 @@ class RuntimeFactsTest(unittest.TestCase):
                 self.assertFalse(obs.ok)
                 self.assertTrue(obs.rate_limited)
 
+    def test_stream_failures_after_preceding_lines_record_the_same_error_facts(self):
+        pre_c = ("import json, sys\nprint(json.dumps({'type': 'system', 'subtype': 'init'}))\n"
+                 "print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'x'}]}}))\n")
+        pre_a = ("import json, sys\nprint(json.dumps({'event': 'init'}))\n"
+                 "print(json.dumps({'event': 'step_update', 'step_update': {'step_index': 1, 'state': 'ACTIVE', "
+                 "'step_type': 'agent_response', 'text_delta': 'x'}}))\n")
+        pre_x = ("import json, sys\nprint(json.dumps({'type': 'thread.started'}))\n"
+                 "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'x'}}))\n")
+        cases = [
+            ("c-over", "claude-code", pre_c + "print(json.dumps({'type': 'result', 'is_error': True, "
+             "'result': 'Context size has been exceeded.', 'usage': {'input_tokens': 7, 'output_tokens': 1}}))\n",
+             "agent_error", True, False),
+            ("c-rate", "claude-code", pre_c + "print(json.dumps({'type': 'result', 'is_error': True, "
+             "'result': 'API Error: 429 Too Many Requests'}))\n", "rate_limited", False, True),
+            ("a-over", "agy-cli", pre_a + "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c', "
+             "'status': 'ERROR', 'error': 'Context size has been exceeded.'}}))\n", "unavailable", True, False),
+            ("a-rate", "agy-cli", pre_a + "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c', "
+             "'status': 'ERROR', 'response': 'rate limit reached'}}))\n", "rate_limited", False, True),
+            ("x-tf", "codex-cli", pre_x + "print(json.dumps({'type': 'turn.failed', 'error': {'message': "
+             "'prompt is too long: 900 tokens > 800 maximum'}}))\nsys.exit(1)\n", "unavailable", True, False),
+        ]
+        for name, runtime, body, kind, overflow, rate in cases:
+            with self.subTest(name=name):
+                m = self._model(name, runtime, _make_script(self.base / f"fake-{name}", body))
+                with self.assertRaises(runtimes.AgentError) as ctx:
+                    runtimes.call(m, self._req(name))
+                self.assertEqual(ctx.exception.kind, kind)
+                [obs] = mf.load(mf.scope(m))
+                self.assertFalse(obs.ok)
+                self.assertEqual((obs.overflow, obs.rate_limited), (overflow, rate))
+                if name == "c-over":
+                    self.assertEqual((obs.input_tokens, obs.output_tokens), (7, 1))
+
+    def test_a_timeout_after_stream_lines_passes_the_adapted_stdout(self):
+        tail = "sys.stderr.write('429 Too Many Requests\\n')\nsys.stderr.flush()\ntime.sleep(30)\n"
+        claude_result = {"type": "result", "is_error": False, "result": "r", "usage": {"input_tokens": 5, "output_tokens": 6}}
+        agy_result = {"conversation_id": "c", "status": "SUCCESS", "response": "r",
+                      "usage": {"input_tokens": 5, "output_tokens": 6}}
+        lines = {
+            "claude-code": [{"type": "system"}, {"type": "assistant", "message": {"content": []}}],
+            "agy-cli": [{"event": "init"}, {"event": "step_update", "step_update": {"step_index": 1}}],
+            "codex-cli": [{"type": "thread.started"}, {"type": "turn.completed",
+                                                        "usage": {"input_tokens": 5, "output_tokens": 6}}],
+        }
+        finals = {"claude-code": json.dumps(claude_result),
+                  "agy-cli": json.dumps({"event": "result", "result": agy_result})}
+        parsers = {"claude-code": "from_claude", "codex-cli": "from_codex", "agy-cli": "from_agy"}
+        for runtime, pre in lines.items():
+            for with_result in ((False, True) if runtime != "codex-cli" else (True,)):
+                with self.subTest(runtime=runtime, with_result=with_result):
+                    printed = [json.dumps(x) for x in pre] + ([finals[runtime]] if with_result and runtime in finals else [])
+                    body = "import sys, time\n" + "".join(f"print({x!r}, flush=True)\n" for x in printed) + tail
+                    name = f"to-{runtime}-{with_result}"
+                    m = self._model(name, runtime, _make_script(self.base / f"fake-{name}", body))
+                    seen: list[str] = []
+                    orig = getattr(mf, parsers[runtime])
+
+                    def spy(scope, model_id, outcome, stdout, *, at, concurrent=0, _orig=orig):
+                        seen.append(stdout)
+                        return _orig(scope, model_id, outcome, stdout, at=at, concurrent=concurrent)
+
+                    with mock.patch.object(mf, parsers[runtime], side_effect=spy):
+                        with self.assertRaises(runtimes.AgentError) as ctx:
+                            runtimes.call(m, self._req(name, timeout_s=1))
+                    self.assertEqual(ctx.exception.kind, "timeout")
+                    if runtime == "codex-cli":
+                        self.assertEqual(seen, ["".join(x + "\n" for x in printed)])
+                    elif not with_result:
+                        self.assertEqual(seen, [""])
+                    elif runtime == "claude-code":
+                        self.assertEqual(seen, [finals[runtime]])
+                    else:
+                        self.assertEqual(json.loads(seen[0]), agy_result)
+                    [obs] = mf.load(mf.scope(m))
+                    self.assertFalse(obs.ok)
+                    self.assertTrue(obs.rate_limited)
+                    if with_result:
+                        self.assertEqual((obs.input_tokens, obs.output_tokens), (5, 6))
+
     def test_prestart_failures_record_nothing(self):
         models = [
             self._model("missing", "claude-code", str(self.base / "does-not-exist")),
@@ -233,7 +321,10 @@ class RuntimeFactsTest(unittest.TestCase):
         self.assertEqual(mf.scopes(), [])
 
     def test_lock_held_by_another_process_bounds_wait_and_reports_measured_wait(self):
-        fake = _make_script(self.base / "claude-fast", "import json\nprint(json.dumps({'is_error': False, 'result': 'ok'}))\n")
+        fake = _make_script(
+            self.base / "claude-fast",
+            "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}))\n",
+        )
         m = self._model("mc-lock", "claude-code", fake)
         lock_file = mf._file(mf.scope(m))
         with subprocess.Popen(
@@ -260,7 +351,10 @@ class RuntimeFactsTest(unittest.TestCase):
         self.assertRegex(err.getvalue(), r"\d+\.\d+s")
 
     def test_lock_held_by_another_thread_bounds_wait_and_warns_once(self):
-        fake = _make_script(self.base / "claude-fast-t", "import json\nprint(json.dumps({'is_error': False, 'result': 'ok'}))\n")
+        fake = _make_script(
+            self.base / "claude-fast-t",
+            "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}))\n",
+        )
         m = self._model("mc-tlock", "claude-code", fake)
         lock_file = mf._file(mf.scope(m))
         locked, release = threading.Event(), threading.Event()
@@ -291,7 +385,10 @@ class RuntimeFactsTest(unittest.TestCase):
         self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
 
     def test_unwritable_facts_dir_does_not_change_reply(self):
-        fake = _make_script(self.base / "claude-ro", "import json\nprint(json.dumps({'is_error': False, 'result': 'still-ok'}))\n")
+        fake = _make_script(
+            self.base / "claude-ro",
+            "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'still-ok'}))\n",
+        )
         ro_dir = self.base / "ro-facts"
         ro_dir.mkdir()
         ro_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
@@ -310,7 +407,7 @@ class RuntimeFactsTest(unittest.TestCase):
             "import json, sys, time; from pathlib import Path\nprompt = sys.stdin.read()\n"
             f"(Path({str(started1)!r}) if 'one' in prompt else Path({str(started2)!r})).write_text('1')\n"
             f"deadline = time.monotonic() + 10\nwhile not Path({str(go)!r}).exists() and time.monotonic() < deadline:\n"
-            "    time.sleep(0.02)\nprint(json.dumps({'is_error': False, 'result': prompt.strip()}))\n",
+            "    time.sleep(0.02)\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': prompt.strip()}))\n",
         )
         m = self._model("mc-conc", "claude-code", fake)
         replies, errors = [], []
@@ -380,7 +477,7 @@ class RuntimeFactsTest(unittest.TestCase):
     def test_headless_log_write_failure_still_records_ok_false(self):
         fake = _make_script(
             self.base / "claude-logfail",
-            "import json\nprint(json.dumps({'is_error': False, 'result': 'ok', "
+            "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', "
             "'usage': {'input_tokens': 7, 'output_tokens': 9}}))\n",
         )
         m = self._model("mc-logfail", "claude-code", fake)

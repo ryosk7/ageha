@@ -44,7 +44,7 @@ if (d / f"{vendor}-limit").exists():
         print(json.dumps({"type": "turn.failed", "error": {"message": msg}}))
         sys.stderr.write("WARNING: This thread is configured to ask a human for approval.\n")
         sys.exit(1)
-    print(json.dumps({"conversation_id": "c", "status": "ERROR", "error": msg}))
+    print(json.dumps({"event": "result", "result": {"conversation_id": "c", "status": "ERROR", "error": msg}}))
     sys.exit(0)
 if (d / f"{vendor}-review-{n}.sh").exists():
     subprocess.run(["sh", str(d / f"{vendor}-review-{n}.sh")], check=True)
@@ -60,7 +60,16 @@ else:
     f = d / f"{vendor}-review-{n}.json"
     review = json.loads(f.read_text()) if f.exists() else {"verdict": "approve", "findings": []}
 if vendor == "codex":
+    print(json.dumps({"type": "thread.started"}), flush=True)
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f"fake codex {n}"}}),
+          flush=True)
     Path(args[args.index("-o") + 1]).write_text(json.dumps(review))
+    print(json.dumps({"type": "turn.completed"}), flush=True)
 else:
-    print(json.dumps({"conversation_id": "c", "status": "SUCCESS", "response": json.dumps(review),
-                      "structured_output": review}))
+    print(json.dumps({"event": "init"}), flush=True)
+    print(json.dumps({"event": "step_update", "step_update": {
+        "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": f"fake agy {n}"}}),
+          flush=True)
+    print(json.dumps({"event": "result", "result": {
+        "conversation_id": "c", "status": "SUCCESS", "response": json.dumps(review),
+        "structured_output": review}}), flush=True)

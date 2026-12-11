@@ -71,8 +71,45 @@ def _task_transcripts(t: Task, since: float) -> list[Path]:
     out = []
     for _, cfg in _config_dirs():
         proj = board.project_dir(cfg, t.worktree)
-        out += [f for f in sorted(proj.glob("*.jsonl")) if f.stat().st_mtime >= since] if proj.is_dir() else []
+        for f in sorted(proj.glob("*.jsonl")) if proj.is_dir() else []:
+            try:
+                if f.stat().st_mtime >= since:
+                    out.append(f)
+            except OSError:
+                continue
     return out
+
+
+def _task_streams(t: Task, since: float) -> list[Path]:
+    logs = t.dir / "logs"
+    if not logs.is_dir():
+        return []
+    out = []
+    for f in sorted(logs.glob("*.stream")):
+        try:
+            if f.stat().st_mtime >= since:
+                out.append(f)
+        except OSError:
+            continue
+    return out
+
+
+def task_actions(t: Task, since: float | None = None) -> list[board.Action]:
+    """Live actions of every model working on `t` (Claude Code transcripts and stream files), oldest first."""
+    cutoff = since or t.created
+    out: list[board.Action] = []
+    if t.worktree:
+        for who, cfg in _config_dirs():
+            proj = board.project_dir(cfg, t.worktree)
+            for f in sorted(proj.glob("*.jsonl")) if proj.is_dir() else []:
+                try:
+                    if f.stat().st_mtime >= cutoff:
+                        out += board.transcript_actions(f, who, t.worktree)
+                except OSError:
+                    continue
+    for f in _task_streams(t, cutoff):
+        out += board.stream_actions(f, t.worktree)
+    return sorted(out, key=lambda a: (a.ts, a.seq))
 
 
 def subagents(config_dirs: list[Path], now: float | None = None) -> list[Entry]:
@@ -146,8 +183,13 @@ def detail(e: Entry, rows: int = 60) -> list[board.Action]:
     """What the agent did, thought and said lately, oldest first."""
     acts: list[board.Action] = []
     for f in e.transcripts:
-        acts += [a for a in board.transcript_actions(f, e.who, e.worktree) if a.ts >= e.since]
-    return sorted(acts, key=lambda a: a.ts)[-rows:]
+        if f.is_file():
+            acts += [a for a in board.transcript_actions(f, e.who, e.worktree) if a.ts >= e.since]
+    if e.kind == "task" and e.task is not None:
+        wt = e.worktree or e.task.worktree
+        for f in _task_streams(e.task, e.since):
+            acts += [a for a in board.stream_actions(f, wt) if a.ts >= e.since]
+    return sorted(acts, key=lambda a: (a.ts, a.seq))[-rows:]
 
 
 # ---------------------------------------------------------------- keys

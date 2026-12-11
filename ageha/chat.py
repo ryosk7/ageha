@@ -11,9 +11,10 @@ import signal
 import sys
 import termios
 
+from agentkit import store
 from agentkit.text import say
 
-from . import approval, chatlog, views
+from . import approval, chatlog, fleet, views
 
 INITIAL_LIMIT = 20
 PROMPT = "> "
@@ -22,6 +23,7 @@ HELP_TEXT = (
     "Commands:\n"
     "  /help          show this help\n"
     "  /tasks         list tasks waiting for approval\n"
+    "  /doing         show what each running task's models are doing\n"
     "  /approve [ID]  review and approve waiting changes\n"
     "  /quit          exit the chat"
 )
@@ -86,6 +88,35 @@ def _handle_command(cmd: str, args: list[str], *, input_fn, stream, tty_fd: int 
             return
         for t in items:
             print(f"{t.id}  {views.status_label(t)}  {t.title}", file=stream, flush=True)
+        return
+    if cmd == "/doing":
+        if args:
+            print(say("Usage: /doing"), file=stream, flush=True)
+            return
+        try:
+            running = [t for t in sorted(store.all_tasks(), key=lambda t: t.created)
+                       if t.status.value == "running" and store.pid_alive(t.pid)]
+            rows = [(t, fleet.task_actions(t)) for t in running]
+        except KeyboardInterrupt:
+            _flush_input(tty_fd)
+            print(say("Cancelled."), file=stream, flush=True)
+            return
+        except Exception as exc:
+            print(say("Could not read activity: {error}", error=exc), file=stream, flush=True)
+            return
+        if not rows:
+            print(say("No tasks are running."), file=stream, flush=True)
+            return
+        for t, acts in rows:
+            print(f"{t.id}  {t.title}", file=stream, flush=True)
+            if not acts:
+                print("  " + say("No activity yet."), file=stream, flush=True)
+                continue
+            latest = {}
+            for a in acts:
+                latest[a.who] = a
+            for a in sorted(latest.values(), key=lambda a: (a.ts, a.seq)):
+                print(f"  {a.who}: {a.text}", file=stream, flush=True)
         return
     if cmd == "/approve":
         if len(args) > 1:

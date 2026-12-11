@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import itertools
 import json
 import re
 import os
@@ -23,7 +24,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -84,15 +85,255 @@ def child_env() -> dict:
     return env
 
 
-def _exec(cmd: list[str], req: Request, env: dict, argv_prompt: list[str] | None = None) -> subprocess.CompletedProcess:
-    """Runs cmd with the prompt on stdin, or cmd + argv_prompt."""
+_STREAM_SEQ_LOCK = threading.Lock()
+_STREAM_SEQ = itertools.count(1)
+_SECRET_NAME_PARTS = ("TOKEN", "KEY", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+_TOP_KEYS = ("type", "subtype", "is_error", "event")
+_CLAUDE_INPUT_KEYS = ("file_path", "command", "pattern", "description")
+_CODEX_ITEM_KEYS = ("type", "command", "exit_code", "text")
+_AGY_STEP_KEYS = ("step_index", "state", "step_type", "tool_name")
+_AGY_PARAM_KEYS = ("Path", "CommandLine", "Command", "Query", "Pattern")
+
+
+def _stream_stamp() -> tuple[float, int]:
+    with _STREAM_SEQ_LOCK:
+        return time.time(), next(_STREAM_SEQ)
+
+
+def _stream_write(f, data: bytes) -> None:
+    """Write one complete stream line; a short write is treated as an OSError."""
+    n = f.write(data)
+    if n is None or n < len(data):
+        raise OSError(f"short stream write: {n} of {len(data)} bytes")
+
+
+def _close_quietly(f) -> None:
+    if f is not None:
+        try:
+            f.close()
+        except OSError:
+            pass
+
+
+def _env_secrets(env: dict) -> tuple[str, ...]:
+    """Secret values (>= 8 chars) from env vars whose name indicates a credential."""
+    return tuple(dict.fromkeys(
+        v for k, v in env.items()
+        if isinstance(k, str) and isinstance(v, str) and len(v) >= 8
+        and any(part in k.upper() for part in _SECRET_NAME_PARTS)
+    ))
+
+
+def mask(s: str, secrets: Sequence[str]) -> str:
+    """Mask every secret in `s` (overlapping occurrences and secrets formed by `***` included)."""
+    active = tuple(sec for sec in secrets if isinstance(sec, str) and len(sec) >= 8)
+    if not s or not active:
+        return s
+    while True:
+        marked = bytearray(len(s))
+        found = False
+        for sec in active:
+            slen, start = len(sec), 0
+            while (idx := s.find(sec, start)) != -1:
+                found = True
+                marked[idx:idx + slen] = b"\x01" * slen
+                start = idx + 1
+        if not found:
+            return s
+        out, i, n = [], 0, len(s)
+        while i < n:
+            j, flag = i, marked[i]
+            while j < n and marked[j] == flag:
+                j += 1
+            out.append("***" if flag else s[i:j])
+            i = j
+        s = "".join(out)
+
+
+def _safe_prefix_len(masked: str, secrets: tuple[str, ...]) -> int:
+    """Largest k (0 <= k <= len(masked)) where no non-empty suffix of masked[:k] is a proper prefix of a secret."""
+    if not masked or not secrets:
+        return len(masked)
+    for k in range(len(masked), 0, -1):
+        last = masked[k - 1]
+        if not any(sec[n - 1] == last and masked[k - n:k] == sec[:n]
+                   for sec in secrets for n in range(1, min(k, len(sec) - 1) + 1)):
+            return k
+    return 0
+
+
+class _StreamReducer:
+    """Per-call reducer: allowlists event fields, masks secrets, and buffers split agy text_delta prefixes."""
+
+    def __init__(self, secrets: Sequence[str] = ()):
+        self._secrets = tuple(sec for sec in secrets if isinstance(sec, str) and len(sec) >= 8)
+        self._pending: dict[int | str | None, str] = {}
+
+    def mask(self, s: str) -> str:
+        return mask(s, self._secrets)
+
+    def _copy(self, src: dict, keys: tuple[str, ...]) -> dict:
+        out: dict = {}
+        for k in keys:
+            if k not in src:
+                continue
+            v = src[k]
+            if isinstance(v, str):
+                out[k] = self.mask(v)
+            elif v is None or isinstance(v, (bool, int, float)):
+                out[k] = v
+        return out
+
+    def line(self, raw: str) -> str:
+        try:
+            d = json.loads(raw)
+        except (ValueError, RecursionError):
+            return "{}"
+        if not isinstance(d, dict):
+            return "{}"
+        out = self._copy(d, _TOP_KEYS)
+        if d.get("type") == "assistant" and isinstance(msg := d.get("message"), dict) and isinstance(msg.get("content"), list):
+            content = []
+            for c in msg["content"]:
+                if not isinstance(c, dict):
+                    continue
+                rc, ctype = self._copy(c, ("type",)), c.get("type")
+                if ctype == "tool_use":
+                    rc.update(self._copy(c, ("name",)))
+                    if isinstance(c.get("input"), dict):
+                        rc["input"] = self._copy(c["input"], _CLAUDE_INPUT_KEYS)
+                elif ctype in ("thinking", "text"):
+                    rc.update(self._copy(c, (ctype,)))
+                content.append(rc)
+            out["message"] = {"content": content}
+        if isinstance(item := d.get("item"), dict):
+            ritem = self._copy(item, _CODEX_ITEM_KEYS)
+            if isinstance(item.get("changes"), list):
+                ritem["changes"] = [p for ch in item["changes"] if isinstance(ch, dict) and (p := self._copy(ch, ("path",)))]
+            out["item"] = ritem
+        if isinstance(su := d.get("step_update"), dict):
+            rsu = self._copy(su, _AGY_STEP_KEYS)
+            if isinstance(delta := su.get("text_delta"), str):
+                si = su.get("step_index")
+                key = si if (type(si) is int or isinstance(si, str)) else None
+                masked = self.mask(self._pending.get(key, "") + delta)
+                k = _safe_prefix_len(masked, self._secrets)
+                rsu["text_delta"], self._pending[key] = masked[:k], masked[k:]
+            if isinstance(ti := su.get("tool_info"), dict) and isinstance(ti.get("parameters"), dict):
+                rsu["tool_info"] = {"parameters": self._copy(ti["parameters"], _AGY_PARAM_KEYS)}
+            out["step_update"] = rsu
+        return json.dumps(out, ensure_ascii=False)
+
+
+def _text(raw: bytes) -> str:
+    """Child output as text with universal newlines ("\\r\\n" and a lone "\\r" become "\\n"), as text=True gave.
+    Undecodable bytes are replaced: the output of a started call is always returned."""
+    return raw.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _exec(cmd: list[str], req: Request, env: dict, argv_prompt: list[str] | None = None,
+          who: str = "") -> subprocess.CompletedProcess:
+    """Runs cmd with the prompt on stdin (or cmd + argv_prompt) and streams reduced events."""
+    full_cmd = cmd + (argv_prompt or [])
+    stdin_bytes = ("" if argv_prompt else req.prompt).encode("utf-8")
+    reducer = _StreamReducer(_env_secrets(env))
+    stream_lock, io_lock = threading.Lock(), threading.Lock()
+    sf = None
+    if who:
+        stream_path = req.log.with_suffix(".stream")
+        try:
+            stream_path.parent.mkdir(parents=True, exist_ok=True)
+            sf = open(stream_path, "ab", buffering=0)
+            _stream_write(sf, f"#who\t{who}\n".encode("utf-8"))
+        except OSError:
+            _close_quietly(sf)
+            sf = None
     try:
-        return subprocess.run(cmd + (argv_prompt or []), cwd=req.cwd, capture_output=True, text=True,
-                              input="" if argv_prompt else req.prompt, timeout=req.timeout_s, env=env)
-    except subprocess.TimeoutExpired as e:
-        raise AgentError(f"{cmd[0]} timed out after {req.timeout_s}s", "timeout") from e
-    except FileNotFoundError as e:
-        raise AgentError(f"{cmd[0]} is not installed", "unavailable") from e
+        try:
+            proc = subprocess.Popen(full_cmd, cwd=req.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, env=env)
+        except FileNotFoundError as e:
+            raise AgentError(f"{cmd[0]} is not installed", "unavailable") from e
+
+        stdout_parts: list[str] = []
+        stderr_chunks: list[bytes] = []
+
+        def _write_stdin() -> None:
+            try:
+                if stdin_bytes and proc.stdin is not None:
+                    proc.stdin.write(stdin_bytes)
+            except OSError:
+                pass
+            finally:
+                _close_quietly(proc.stdin)
+
+        def _read_stderr() -> None:
+            try:
+                assert proc.stderr is not None
+                while chunk := proc.stderr.read1(4096):
+                    with io_lock:
+                        stderr_chunks.append(chunk)
+            except OSError:
+                pass
+            finally:
+                _close_quietly(proc.stderr)
+
+        def _read_stdout() -> None:
+            nonlocal sf
+            try:
+                assert proc.stdout is not None
+                while raw_bytes := proc.stdout.readline():
+                    line = raw_bytes.decode("utf-8", "replace").removesuffix("\n").removesuffix("\r")
+                    with io_lock:
+                        stdout_parts.append(_text(raw_bytes))
+                    with stream_lock:
+                        active = sf is not None
+                    if active:
+                        ts, seq = _stream_stamp()
+                        payload = f"{ts:.3f}\t{seq}\t{reducer.line(line)}\n".encode("utf-8")
+                        with stream_lock:
+                            if sf is not None:
+                                try:
+                                    _stream_write(sf, payload)
+                                except OSError:
+                                    _close_quietly(sf)
+                                    sf = None
+            except OSError:
+                pass
+            finally:
+                _close_quietly(proc.stdout)
+
+        threads = [threading.Thread(target=fn, daemon=True) for fn in (_write_stdin, _read_stderr, _read_stdout)]
+        deadline = time.monotonic() + req.timeout_s
+        for th in threads:
+            th.start()
+        try:
+            proc.wait(timeout=req.timeout_s)
+            # timeout_s bounds the whole read, as communicate(timeout) did: a process the CLI left behind may
+            # keep its stdout or stderr open after the CLI itself exited.
+            for th in threads[2], threads[1]:
+                th.join(timeout=max(0.0, deadline - time.monotonic()))
+                if th.is_alive():
+                    raise subprocess.TimeoutExpired(full_cmd, req.timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            for th in threads:
+                th.join(timeout=2.0)
+            with io_lock:
+                out_so_far = "".join(stdout_parts)
+                err_so_far = _text(b"".join(stderr_chunks))
+            te = subprocess.TimeoutExpired(full_cmd, req.timeout_s, output=out_so_far, stderr=err_so_far)
+            raise AgentError(f"{cmd[0]} timed out after {req.timeout_s}s", "timeout") from te
+        threads[0].join(timeout=1.0)
+        with io_lock:
+            out_text = "".join(stdout_parts)
+            err_text = _text(b"".join(stderr_chunks))
+        return subprocess.CompletedProcess(full_cmd, proc.returncode, out_text, err_text)
+    finally:
+        with stream_lock:
+            _close_quietly(sf)
+            sf = None
 
 
 _IN_FLIGHT_LOCK = threading.Lock()
@@ -156,6 +397,43 @@ def _as_text(v: str | bytes | None) -> str:
     return v if isinstance(v, str) else ""
 
 
+def _last_claude_result(stdout: str) -> tuple[str, dict] | None:
+    """The last stdout line whose JSON object has type == 'result', as (line, parsed)."""
+    found: tuple[str, dict] | None = None
+    for line in stdout.split("\n"):
+        try:
+            d = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(d, dict) and d.get("type") == "result":
+            found = (line, d)
+    return found
+
+
+def _last_agy_result(stdout: str) -> dict | None:
+    """The inner 'result' dict of the last stdout line whose JSON object has event == 'result'."""
+    found: dict | None = None
+    for line in stdout.split("\n"):
+        try:
+            d = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(d, dict) and d.get("event") == "result" and isinstance(d.get("result"), dict):
+            found = d["result"]
+    return found
+
+
+def _facts_stdout(parser_name: str, stdout: str) -> str:
+    """Adapt multi-line stream-json stdout to the single-object input modelfacts parsers expect."""
+    if parser_name == "from_claude":
+        found = _last_claude_result(stdout)
+        return found[0] if found is not None else ""
+    if parser_name == "from_agy":
+        res = _last_agy_result(stdout)
+        return json.dumps(res, ensure_ascii=False) if res is not None else ""
+    return stdout
+
+
 def _run_cli(model: Model, cmd: list[str], req: Request, env: dict, parser_name: str,
              parse_reply: Callable[[subprocess.CompletedProcess], Reply],
              argv_prompt: list[str] | None = None) -> Reply:
@@ -166,7 +444,7 @@ def _run_cli(model: Model, cmd: list[str], req: Request, env: dict, parser_name:
     with _track_in_flight(sc) as concurrent:
         t0 = time.monotonic()
         try:
-            p = _exec(cmd, req, env, argv_prompt=argv_prompt)
+            p = _exec(cmd, req, env, argv_prompt=argv_prompt, who=model.name)
         except AgentError as err:
             if err.kind != "timeout":
                 raise
@@ -179,7 +457,7 @@ def _run_cli(model: Model, cmd: list[str], req: Request, env: dict, parser_name:
         stdout = _as_text(cause.stdout) if isinstance(cause, subprocess.TimeoutExpired) else ""
         stderr = _as_text(cause.stderr) if isinstance(cause, subprocess.TimeoutExpired) else ""
         outcome = modelfacts.Outcome(exit_code=None, timed_out=True, elapsed_s=elapsed, stderr=stderr)
-        _parse_and_record(parser_name, sc, model_id, outcome, stdout, concurrent, ok=False)
+        _parse_and_record(parser_name, sc, model_id, outcome, _facts_stdout(parser_name, stdout), concurrent, ok=False)
         raise timed_out_err
     outcome = modelfacts.Outcome(exit_code=p.returncode, timed_out=False, elapsed_s=elapsed, stderr=p.stderr)
     ok = False
@@ -191,7 +469,7 @@ def _run_cli(model: Model, cmd: list[str], req: Request, env: dict, parser_name:
         ok = True
         return reply
     finally:
-        _parse_and_record(parser_name, sc, model_id, outcome, p.stdout, concurrent, ok=ok)
+        _parse_and_record(parser_name, sc, model_id, outcome, _facts_stdout(parser_name, p.stdout), concurrent, ok=ok)
 
 
 # ---------------------------------------------------------------- claude-code
@@ -311,23 +589,20 @@ def claude_code(model: Model, req: Request) -> Reply:
         if why is None:
             return claude_code_pane(model, req)
         print(f"[agent-task] the implementer runs headless: {why}", flush=True)
-    cmd = [model.command(), "-p", "--output-format", "json"]
+    cmd = [model.command(), "-p", "--output-format", "stream-json", "--verbose"]
     if req.schema is not None:
         cmd += ["--json-schema", json.dumps(req.schema)]
     cmd += _claude_code_args(model, req, "acceptEdits")
     env = claude_code_env(model, req.thinking_budget, child_env())
 
     def _parse(p: subprocess.CompletedProcess) -> Reply:
-        lines = [line for line in p.stdout.strip().splitlines() if line.startswith("{")]
-        if not lines:
+        found = _last_claude_result(p.stdout)
+        if found is None:
             out = (p.stderr + p.stdout).strip()
             raise AgentError(f"{model.name} exited {p.returncode} without a JSON result; see {req.log}"
                              + (f": {out[-300:]}" if limited(out) else ""),  # the limit's own words say when it is back
                              "rate_limited" if limited(out) else "agent_error")
-        try:
-            d = json.loads(lines[-1])
-        except json.JSONDecodeError as e:
-            raise AgentError(f"{model.name} printed invalid JSON; see {req.log}") from e
+        _, d = found
         if d.get("is_error"):
             text = str(d.get("result"))
             kind = ("output_cap" if "output token maximum" in text or "max_output_tokens" in text
@@ -496,7 +771,7 @@ def agy_cli(model: Model, req: Request) -> Reply:
     if model.model_id:
         raise AgentError("the agy-cli runtime cannot select a model_id", "unavailable")
     req = _with_system(req)
-    cmd = [model.command(), "--output-format", "json", "--sandbox", "--dangerously-skip-permissions",
+    cmd = [model.command(), "--output-format", "stream-json", "--sandbox", "--dangerously-skip-permissions",
            "--disable-slash-commands"]
     if req.schema is not None:
         cmd += ["--json-schema", json.dumps(req.schema)]
@@ -504,15 +779,11 @@ def agy_cli(model: Model, req: Request) -> Reply:
         cmd += ["--add-dir", str(d)]
 
     def _parse(p: subprocess.CompletedProcess) -> Reply:
-        lines = [ln for ln in p.stdout.strip().splitlines() if ln.startswith("{")]
-        if p.returncode != 0 or not lines:
+        d = _last_agy_result(p.stdout)
+        if p.returncode != 0 or d is None:
             detail = (p.stderr or p.stdout).strip()[-300:]
             raise AgentError(f"{model.name} exited {p.returncode}: {detail}",
                              "rate_limited" if limited(p.stderr) else "unavailable")
-        try:
-            d = json.loads(lines[-1])
-        except json.JSONDecodeError as e:
-            raise AgentError(f"{model.name} printed invalid JSON; see {req.log}", "unavailable") from e
         if d.get("status") != "SUCCESS":  # {conversation_id, status, response, structured_output, ...}
             detail = str(d.get('error') or d.get('response'))[:300]
             raise AgentError(f"{model.name} status {d.get('status')}: {detail}",
