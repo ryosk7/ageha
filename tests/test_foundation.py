@@ -542,3 +542,11 @@ class FailurePrintTest(unittest.TestCase):
         self.assertEqual(a, task._failure_print(r("FAIL: test_div\nRan 655 tests in 99.8s\n/tmp/tmpzz/x")))
         self.assertNotEqual(a, task._failure_print(r("FAIL: test_mod\nRan 655 tests in 103.2s\n/tmp/tmpab12/x")))
         self.assertEqual(task._failure_print(verify.Result(True, "make verify", "exit 0", "")), "")
+
+    def test_a_new_missing_file_is_a_new_failure_but_a_new_pid_is_not(self):
+        from agentkit import task, verify
+        def p(tail):
+            return task._failure_print(verify.Result(False, "make verify", "exit 1", tail))
+        self.assertNotEqual(p("Missing required file: /tmp/tmpa1/source.csv"),
+                            p("Missing required file: /tmp/tmpb2/report.csv"))
+        self.assertEqual(p("worker 4121: Required report missing"), p("worker 5307: Required report missing"))
