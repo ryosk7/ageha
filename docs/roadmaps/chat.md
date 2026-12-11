@@ -38,3 +38,8 @@ status: todo
 purpose: Every runtime streams its actions (edits, commands, thoughts, replies) into the task's logs as it works,
   and the dashboard and the chat show who is doing what, live, for every model; the final result is unchanged.
   Comes before S4 (D-0048).
+
+### S8: Any runtime can be chief
+status: todo
+purpose: The codex-cli and agy-cli adapters confine what a read-only call can read, so a model reached through
+  them can be chief too, as D-0025 says (D-0049 limits S3 to claude-code until then).
