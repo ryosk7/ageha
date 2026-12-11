@@ -24,7 +24,7 @@ NOT_CONVERGED = ("not_fixed", "no_progress", "oscillation", "max_rounds")
 class Observed:
     reviews: int = 0
     blocking: int = 0
-    downgraded: int = 0          # blocking claims without a reproduction or out of spec
+    downgraded: int = 0          # blocking claims downgraded (no reproduction, out of spec, or no declared guarantee)
     unavailable: int = 0         # failed or schema-invalid reviews
     implemented: int = 0
     merged_diffs: list[int] = field(default_factory=list)       # diff lines of tasks merged within 2 rounds
@@ -97,7 +97,7 @@ def suggest(models: dict[str, registry.Model], obs: dict[str, Observed]) -> list
             want = 1 if rate >= 0.5 else 3 if rate <= 0.1 else 2
             if want != m.calibration:
                 out.append(Suggestion(name, "calibration", m.calibration, want,
-                                      f"{o.downgraded}/{o.blocking} blocking claims lacked a reproduction or were out of spec"))
+                                      f"{o.downgraded}/{o.blocking} blocking claims were downgraded (no reproduction, out of spec, or no declared guarantee)"))
         if o.reviews >= MIN_ROUNDS and o.unavailable / o.reviews >= 0.3 and m.structured > 1:
             out.append(Suggestion(name, "structured", m.structured, m.structured - 1,
                                   f"{o.unavailable}/{o.reviews} reviews failed or did not match the schema"))

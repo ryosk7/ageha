@@ -113,13 +113,13 @@ SPEC:
 {spec}"""
 
 FINDING = {"type": "object", "additionalProperties": False,
-           "required": ["severity", "basis", "category", "summary", "evidence", "reproduction"],
+           "required": ["severity", "basis", "category", "summary", "evidence", "reproduction", "guarantee"],
            "properties": {"severity": {"enum": ["blocking", "minor"]},
                           "basis": {"enum": ["acceptance-criterion", "spec", "regression", "security",
                                               "out-of-spec", "spec-conflict"]},
                           "category": {"type": "string"},
                           "summary": {"type": "string"}, "evidence": {"type": "string"},
-                          "reproduction": {"type": "string"}}}
+                          "reproduction": {"type": "string"}, "guarantee": {"type": "string"}}}
 CONTRACT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["agree", "issues"],
                    "properties": {"agree": {"type": "boolean"},
                                   "issues": {"type": "array", "items": {
@@ -195,26 +195,45 @@ def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path
     return normalize_contract(judge_call(model, "contract", worktree, prompt, CONTRACT_SCHEMA, log_path, scratch))
 
 
-def weak_tests_section(tests: tuple[str, ...]) -> str:
+def weak_tests_section(tests: tuple[str, ...], guarantees: tuple[str, ...] = ()) -> str:
+    if guarantees:
+        blocking = ("If the tests leave a declared guarantee undemonstrated, that is a blocking finding (basis: "
+                    "acceptance-criterion, guarantee: its id; this measurement is the reproduction): ask for a test "
+                    "that fails without the change. If they only leave details outside the guarantees undemonstrated, "
+                    "it is minor.")
+    else:
+        blocking = ("If the spec asks for new or changed behaviour, that is a blocking finding "
+                    "(basis: acceptance-criterion): ask for a test that fails without the change.")
     return (f"\n\nMeasured, not opinion: the tests this change adds or edits ({', '.join(tests)}) also PASS on the "
             "original code (they were "
-            "run there with the same verification). So they do not demonstrate the change. If the spec asks for new or "
-            "changed behaviour, that is a blocking finding (basis: acceptance-criterion): ask for a test that fails "
-            "without the change. If the spec is behaviour-preserving (a refactor), it is expected; ignore it.")
+            "run there with the same verification). So they do not demonstrate the change. " + blocking +
+            " If the spec is behaviour-preserving (a refactor), it is expected; ignore it.")
+
+
+GUARANTEE_PARAGRAPH = ('guarantee: if the spec has a `## Guarantees` section, a blocking finding with basis '
+                       'acceptance-criterion or spec must name, in "guarantee", the id of the guarantee it breaks '
+                       '(for example "G2"), and its reproduction must show that guarantee failing. A difference '
+                       'from the spec\'s wording that breaks no guarantee is minor. Leave "guarantee" empty when '
+                       'the finding is about something else (a regression, security, a spec conflict).')
 
 
 def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Path, brief: str | None = None,
-                       follow_up: str = "") -> str:
-    return REVIEW_PROMPT.format(brief=brief_section(brief), spec=spec_text, base=base, verify=verify_label,
-                                scratch=scratch) + follow_up
+                       follow_up: str = "", guarantees: tuple[str, ...] = ()) -> str:
+    template = REVIEW_PROMPT
+    if guarantees:  # insert into the template (before formatting): the rendered text contains the spec
+        head, _, tail = REVIEW_PROMPT.partition("\n\nSPEC:\n")
+        template = head + "\n\n" + GUARANTEE_PARAGRAPH + "\n\nSPEC:\n" + tail
+    return template.format(brief=brief_section(brief), spec=spec_text, base=base, verify=verify_label,
+                           scratch=scratch) + follow_up
 
 
-def review_code(model: Model, worktree: Path, prompt: str, log_path: Path, scratch: Path) -> dict:
+def review_code(model: Model, worktree: Path, prompt: str, log_path: Path, scratch: Path,
+                guarantees: tuple[str, ...] = ()) -> dict:
     """One reviewer's verdict on the diff in `worktree`, schema-checked and calibrated."""
     result = judge_call(model, "review", worktree, prompt, REVIEW_SCHEMA, log_path, scratch)
     if not valid_review(result):
         raise AgentError(f"{model.name} returned output that does not match the review schema", "unavailable")
-    return normalize_review(result)
+    return normalize_review(result, guarantees)
 
 
 def valid_review(result: dict) -> bool:
@@ -243,10 +262,11 @@ def normalize_contract(result: dict) -> dict:
     return {"agree": not blocking, "issues": blocking, "advice": advice}
 
 
-def normalize_review(result: dict) -> dict:
+def normalize_review(result: dict, guarantees: tuple[str, ...] = ()) -> dict:
     """Enforce what the schema cannot express, identically for every reviewer:
-    an out-of-spec finding never blocks, a blocking finding needs a reproduction, and a blocking finding
-    forces request_changes."""
+    an out-of-spec finding never blocks, a blocking finding needs a reproduction, a blocking finding with
+    basis acceptance-criterion or spec must name one of the declared guarantees (when the spec has any), and
+    a blocking finding forces request_changes."""
     def calibrated(f: dict) -> dict:
         if f.get("severity") != "blocking":
             return f
@@ -254,6 +274,9 @@ def normalize_review(result: dict) -> dict:
             return {**f, "severity": "minor", "downgraded": "out-of-spec cannot block"}
         if not str(f.get("reproduction") or "").strip():
             return {**f, "severity": "minor", "downgraded": "blocking needs a reproduction"}
+        if (guarantees and f.get("basis") in ("acceptance-criterion", "spec")
+                and str(f.get("guarantee") or "").strip() not in guarantees):
+            return {**f, "severity": "minor", "downgraded": "names no declared guarantee"}
         return f
     findings = [calibrated(f) for f in result["findings"]]
     previous = [p for p in result.get("previous") or [] if isinstance(p, dict) and p.get("status") in ("fixed", "not_fixed")]
@@ -261,5 +284,5 @@ def normalize_review(result: dict) -> dict:
     if any(f["severity"] == "blocking" for f in findings):
         verdict = "request_changes"
     elif verdict == "request_changes" and any(f.get("downgraded") for f in findings):
-        verdict = "approve"  # its only blocking objections were out-of-spec
+        verdict = "approve"  # its only blocking objections were downgraded
     return {**result, "verdict": verdict, "findings": findings, "previous": previous}

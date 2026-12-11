@@ -14,7 +14,8 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from agentkit import agents, decide  # noqa: E402
+from agentkit import agents, decide, reviewers  # noqa: E402
+from agentkit.registry import Model  # noqa: E402
 from test_task import FAIL_REVIEW, AGENT_TASK, RepoFixture, fail_review  # noqa: E402
 
 
@@ -132,6 +133,98 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(a.state, "spec_conflict")
         self.assertIn("Redesign the spec", a.next_step)
         self.assertIn("ageha resume", a.next_step)
+
+
+class GuaranteeTest(unittest.TestCase):
+    """When the spec declares guarantees, a blocking spec-based finding must name the one it breaks."""
+
+    def finding(self, basis="spec", guarantee=""):
+        f = {"severity": "blocking", "basis": basis, "category": "missing-edge-case",
+             "summary": "s", "evidence": "e", "reproduction": "repro"}
+        if guarantee is not None:
+            f["guarantee"] = guarantee
+        return f
+
+    def review(self, finding):
+        return {"verdict": "request_changes", "findings": [finding], "previous": []}
+
+    def test_naming_a_declared_guarantee_stays_blocking(self):
+        for basis in ("spec", "acceptance-criterion"):
+            with self.subTest(basis=basis):
+                r = agents.normalize_review(self.review(self.finding(basis=basis, guarantee="G1")), ("G1", "G2"))
+                self.assertEqual(r["findings"][0]["severity"], "blocking")
+                self.assertEqual(r["verdict"], "request_changes")
+
+    def test_naming_no_declared_guarantee_is_minor_and_approves(self):
+        for basis in ("spec", "acceptance-criterion"):
+            for guarantee in ("", "G7", None):
+                with self.subTest(basis=basis, guarantee=guarantee):
+                    r = agents.normalize_review(self.review(self.finding(basis=basis, guarantee=guarantee)),
+                                                ("G1", "G2"))
+                    f = r["findings"][0]
+                    self.assertEqual((f["severity"], f.get("downgraded")), ("minor", "names no declared guarantee"))
+                    self.assertEqual(r["verdict"], "approve")  # its only blocking finding was downgraded
+
+    def test_regression_security_and_spec_conflict_are_never_downgraded(self):
+        for basis in ("regression", "security", "spec-conflict"):
+            with self.subTest(basis=basis):
+                r = agents.normalize_review(self.review(self.finding(basis=basis, guarantee="")), ("G1", "G2"))
+                self.assertEqual(r["findings"][0]["severity"], "blocking")
+                self.assertEqual(r["verdict"], "request_changes")
+
+    def test_a_spec_without_guarantees_is_unchanged(self):
+        r = agents.normalize_review(self.review(self.finding(guarantee="")))  # guarantees=()
+        self.assertEqual(r["findings"][0]["severity"], "blocking")
+        self.assertEqual(r["verdict"], "request_changes")
+
+    def test_finding_schema_requires_guarantee(self):
+        self.assertIn("guarantee", agents.FINDING["required"])
+        self.assertIn("guarantee", agents.FINDING["properties"])
+
+    def test_review_prompt_without_guarantees_is_unchanged(self):
+        p = agents.code_review_prompt("SPECTEXT", "base", "make test", Path("/scratch"))
+        self.assertEqual(p, agents.code_review_prompt("SPECTEXT", "base", "make test", Path("/scratch"),
+                                                      guarantees=()))
+        self.assertNotIn("guarantee", p.lower())
+        self.assertNotIn("Guarantees", p)
+
+    def test_review_prompt_with_guarantees_carries_the_paragraph_before_the_spec(self):
+        p = agents.code_review_prompt("SPECTEXT", "base", "make test", Path("/scratch"), guarantees=("G1",))
+        self.assertIn("guarantee: if the spec has a `## Guarantees` section", p)
+        self.assertLess(p.index("guarantee: if the spec has a"), p.index("\n\nSPEC:\n"))
+        self.assertIn("SPECTEXT", p.split("SPEC:\n", 1)[1])
+
+    def test_weak_tests_section_without_guarantees_is_unchanged(self):
+        w = agents.weak_tests_section(("t1.py",))
+        self.assertEqual(w, agents.weak_tests_section(("t1.py",), guarantees=()))
+        self.assertNotIn("guarantee", w.lower())
+        self.assertNotIn("Guarantees", w)
+
+    def test_weak_tests_section_with_guarantees_demands_a_test_for_the_guarantee(self):
+        w = agents.weak_tests_section(("t1.py",), guarantees=("G1",))
+        self.assertIn("leave a declared guarantee undemonstrated", w)
+        self.assertIn("behaviour-preserving (a refactor), it is expected; ignore it.", w)
+
+    def test_review_extra_passes_guarantees_to_every_reviewer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env = {**os.environ, "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@e",
+                   "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@e"}
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True, env=env)
+            (repo / "a.txt").write_text("x\n")
+            subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True, env=env)
+            subprocess.run(["git", "commit", "-qm", "c1"], cwd=repo, check=True, env=env)
+            models = [Model(name="alpha", runtime="claude-code", family="f-alpha"),
+                      Model(name="beta", runtime="claude-code", family="f-beta")]
+            valid = {"verdict": "approve", "findings": [], "previous": []}
+            with mock.patch.object(agents, "review_code", return_value=valid) as stub:
+                out = reviewers.review_extra(models, repo, "prompt", Path(tmp) / "logs", 1, Path(tmp) / "scratch",
+                                             guarantees=("G1",))
+            self.assertEqual(set(out), {"alpha", "beta"})
+            self.assertEqual(stub.call_count, 2)
+            for call in stub.call_args_list:
+                self.assertEqual(call.kwargs["guarantees"], ("G1",))
 
 
 class InProcessState(unittest.TestCase):
