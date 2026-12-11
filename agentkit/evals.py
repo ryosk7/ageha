@@ -16,8 +16,10 @@ harness cannot rewrite its own grading (docs/ARCHITECTURE.md).
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -57,7 +59,7 @@ def _env(base: Path, wrapper: Path, extra: dict) -> dict:
     return env
 
 
-def replay(case_file: Path) -> Outcome:
+def replay(case_file: Path, *, on_tasks=None) -> Outcome:
     case = json.loads(case_file.read_text())
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -93,6 +95,8 @@ def replay(case_file: Path) -> Outcome:
                 return Outcome(case_file.stem, False, f"no report: {(p.stderr or p.stdout)[-300:]}")
         counts = {k: int((fake / f"count-{k}").read_text()) if (fake / f"count-{k}").exists() else 0
                   for k in ("contract", "implement", "review")}
+        if on_tasks is not None:
+            on_tasks(_observed_events(base / "state" / "events.db"))
         got = {"status": report.get("status"), "stop_reason": report.get("stop_reason"), "rounds": report.get("rounds"),
                "contract_calls": counts["contract"], "implement_calls": counts["implement"],
                "patch_saved": bool(report.get("final_patch") and Path(report["final_patch"]).is_file())}
@@ -100,6 +104,16 @@ def replay(case_file: Path) -> Outcome:
     if wrong:
         return Outcome(case_file.stem, False, "; ".join(f"{k}: expected {e!r}, got {g!r}" for k, (e, g) in wrong.items()))
     return Outcome(case_file.stem, True, "ok")
+
+
+def _observed_events(db: Path) -> list[tuple[str, list[str]]]:
+    """For each task in events.db, in creation order, return (task_id, [event_type, ...])."""
+    if not db.is_file():
+        return []
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        order = [r[0] for r in con.execute("SELECT task_id FROM events GROUP BY task_id ORDER BY MIN(rowid)")]
+        return [(tid, [r[0] for r in con.execute("SELECT type FROM events WHERE task_id = ? ORDER BY seq", (tid,))])
+                for tid in order]
 
 
 def run_suite() -> list[Outcome]:

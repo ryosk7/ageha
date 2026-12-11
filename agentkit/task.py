@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -443,10 +444,10 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     (t.dir / "spec.md").write_text(spec.raw)
     scratch = t.dir / "scratch"
     scratch.mkdir(exist_ok=True)
-    t.save()
-    start = base_sha
     if resume_from:
         t.resumed_from = resume_from.id
+    t.save()
+    start = base_sha
     events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
                   spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start)
     if spent:
@@ -454,23 +455,32 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     _say(f"task {t.id} ({mode}) on {base}@{base_sha[:8]}; state: {t.dir}")
     tracing.begin(t.id, spec.title, mode).open_root("agent-task run", "agent", input=spec.visible,
                                                    **tracing.metadata(repo=str(repo), base=base))
+    rt = None
     previous = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        return _loop(t, spec, repo, start, scratch, models, cast, resume_from)
+        from . import graph
+        rt = graph.Runtime(task=t, repo=repo, start=start, scratch=scratch, models=models,
+                           cast=cast, resume_from=resume_from)
+        out = graph.run_task(rt, t.dir / "graph.sqlite")
     except Interrupted as e:
-        return _stop(t, "interrupted", Status.ERROR, f"interrupted by {e}; work saved, worktree kept")
+        return _stop(rt.task if rt else t, "interrupted", Status.ERROR, f"interrupted by {e}; work saved, worktree kept")
     except agents.AgentError as e:
-        return _stop(t, e.kind, Status.ERROR, f"AgentError: {e}")
-    except (gitutil.GitError, GateFailure, OSError, config.ConfigError) as e:
-        return _stop(t, "gate_failure" if isinstance(e, GateFailure) else "error", Status.ERROR,
+        return _stop(rt.task if rt else t, e.kind, Status.ERROR, f"AgentError: {e}")
+    except (gitutil.GitError, GateFailure, OSError, config.ConfigError, sqlite3.Error) as e:
+        return _stop(rt.task if rt else t, "gate_failure" if isinstance(e, GateFailure) else "error", Status.ERROR,
                      f"{type(e).__name__}: {e}")
     finally:
         for s, h in previous.items():
             signal.signal(s, h)
+    if out.get("resume_task_id"):
+        return resume(out["resume_task_id"], None)
+    return int(out["exit_code"])
 
 
-def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: dict[str, registry.Model],
-          cast: fit.Team, resume_from: Task | None = None) -> int:
+def _prepare_phase(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, cast: fit.Team,
+                   resume_from: Task | None = None) -> tuple[int | None, str | None, str, list[str], int | None]:
+    """Graph `prepare` node: worktree, context, cast, carried work, contract review.
+    Returns (budget, brief, context, conflicts, contract_rejected_exit_code)."""
     made = worktrees.create(repo, t.branch, t.id, start, store.ROOT / "worktrees" / t.id)
     t.worktree, t.workmux = made.path, made.handle
     t.save()
@@ -506,10 +516,24 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         _write_record(resume_from)
         events.append(resume_from.id, "discarded", superseded_by=t.id)
 
-    spec, stopped = _contract(t, spec, wt, scratch, cast, brief, context, decision_ids)
-    if stopped is not None:
-        return stopped
+    spec, stop_info = _contract(t, spec, wt, scratch, cast, brief, context, decision_ids)
+    if stop_info is not None:
+        reason, status, message = stop_info
+        return budget, brief, context, conflicts, _stop(t, reason, status, message)
+    return budget, brief, context, conflicts, None
 
+
+def _stop_result(t: Task, reason: str, status: Status, message: str) -> dict:
+    t.save()
+    return {"outcome": "stop", "stop_reason": reason, "stop_status": status.value, "stop_message": message}
+
+
+def _rounds_phase(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[str, registry.Model],
+                  cast: fit.Team, resume_from: Task | None, budget: int | None, brief: str | None,
+                  context: str, conflicts: list[str]) -> dict:
+    """Graph `rounds` node: implement -> verify -> intent review -> code review -> decide."""
+    wt = Path(t.worktree)
+    decision_ids = tuple(t.context["decisions"])
     base_prompt = agents.brief_section(brief) + context + spec.visible
     if resume_from:
         base_prompt += ("\n\nRESUMED TASK: the repository already contains your earlier work on this spec (an earlier "
@@ -536,14 +560,14 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
     prompt = base_prompt
     n = 0
 
-    def redesigned(reason: str, issues: list[dict], stop: tuple[str, str]) -> tuple[Spec | None, int | None]:
+    def redesigned(reason: str, issues: list[dict], stop: tuple[str, str]) -> tuple[Spec | None, tuple[str, Status, str] | None]:
         """Hand a design stop to the architect (lifecycle/S2); on success the implementer continues on the new
         revision in this worktree. Without an architect (or at the rail) the task stops as `stop` says."""
-        new, stopped = _redesign(t, spec, wt, scratch, cast, brief, context, decision_ids, reason, issues, stop[1])
-        if stopped is not None:
-            return None, stopped
+        new, stop_info = _redesign(t, spec, wt, scratch, cast, brief, context, decision_ids, reason, issues, stop[1])
+        if stop_info is not None:
+            return None, stop_info
         if new is None:
-            return None, _stop(t, stop[0], Status.ESCALATED, stop[1])
+            return None, (stop[0], Status.ESCALATED, stop[1])
         _say(f"round {n}: {reason} answered by the architect: the spec is now revision {t.context['revision']}")
         return new, None
 
@@ -599,25 +623,25 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             events.append(t.id, "consulted", round=n, kind=consult["kind"])
             message = f"{consult['kind']}: {consult['proposal']}"
             if consult["kind"] not in ARCHITECT_CONSULTS or over_budget:  # over the budget nothing more is spent
-                return _stop(t, "consult", Status.ESCALATED, message)
-            new, stopped = redesigned("consult", [{
+                return _stop_result(t, "consult", Status.ESCALATED, message)
+            new, stop_info = redesigned("consult", [{
                 "id": "D1", "kind": consult["kind"], "criterion": "the implementer's consult", "quote": "",
                 "detail": f"{consult['evidence']} Proposal: {consult['proposal']}"}], ("consult", message))
-            if stopped is not None:
-                return stopped
+            if stop_info is not None:
+                return _stop_result(t, *stop_info)
             spec, prompt = new, continue_on(new, "consult")
             continue
         if over_budget:
-            return _stop(t, "budget", Status.ESCALATED,
-                         f"the implementer used {t.tokens_used} tokens, over the task budget of {budget} "
-                         f"(task_token_budget in agentkit.json); the work so far is saved")
+            return _stop_result(t, "budget", Status.ESCALATED,
+                                f"the implementer used {t.tokens_used} tokens, over the task budget of {budget} "
+                                f"(task_token_budget in agentkit.json); the work so far is saved")
         rev_rounds = [r for r in t.rounds if r.get("revision", 1) == revision]
         if gitutil.rev(wt, "HEAD") == t.base_sha:
             rnd["outcome"] = "no changes"
             d = decide.after_round(rev_rounds, tunables.value("round_rail"))
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
-                return _stop(t, d.reason, Status.ESCALATED, d.detail)
+                return _stop_result(t, d.reason, Status.ESCALATED, d.detail)
             prompt = _next_prompt(base_prompt, "You made no changes to the repository. Implement the spec now.", resumable())
             continue
 
@@ -643,7 +667,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             d = decide.after_round(rev_rounds, tunables.value("round_rail"))
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
-                return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; last verify failed ({v.summary})")
+                return _stop_result(t, d.reason, Status.ESCALATED, d.detail + f"; last verify failed ({v.summary})")
             prompt = _next_prompt(base_prompt,
                                   f"Deterministic verification `{v.label}` failed ({v.summary}). Fix the cause; do not "
                                   f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}", resumable())
@@ -659,7 +683,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             d = decide.after_round(rev_rounds, tunables.value("round_rail"))
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
-                return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; acceptance failed ({failed.summary})")
+                return _stop_result(t, d.reason, Status.ESCALATED, d.detail + f"; acceptance failed ({failed.summary})")
             prompt = _next_prompt(base_prompt,
                                   f"An acceptance check written by the orchestrator failed ({failed.summary}). It tests the "
                                   f"spec's behaviour; fix the implementation, not the check.\n\n--- output tail ---\n{failed.tail}",
@@ -695,12 +719,12 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             if rnd["intent"]["verdict"] == "redesign":
                 reasons = rnd["intent"]["reasons"]
                 why = "; ".join(f"{r['kind']}: {r['detail']} ({r['evidence']})" for r in reasons)
-                new, stopped = redesigned("intent", [
+                new, stop_info = redesigned("intent", [
                     {"id": f"I{i}", "kind": r["kind"], "criterion": "the intent review", "quote": "",
                      "detail": f"{r['detail']} (evidence: {r['evidence']})"} for i, r in enumerate(reasons, 1)],
                     ("intent", f"not the right change for the step: {why}"))
-                if stopped is not None:
-                    return stopped
+                if stop_info is not None:
+                    return _stop_result(t, *stop_info)
                 spec, prompt = new, continue_on(new, "intent")
                 continue
         review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief, models, cast, context, decision_ids)
@@ -715,41 +739,66 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         events.append(t.id, "decided", round=n, action=d.action, reason=d.reason, detail=d.detail)
         if d.action == decide.STOP and d.reason == "spec_conflict":
             conflicts = [f for f in decide.open_blocking(rnd) if f.get("basis") == "spec-conflict"]
-            new, stopped = redesigned("spec_conflict", [
+            new, stop_info = redesigned("spec_conflict", [
                 {"id": f"S{i}", "kind": "spec-conflict", "criterion": "the code review", "quote": "",
                  "detail": f"{f.get('summary', '')} (evidence: {f.get('evidence', '')}; reproduction: "
                            f"{f.get('reproduction', '')})"} for i, f in enumerate(conflicts, 1)],
                 ("spec_conflict", f"{d.detail}; inspect {t.worktree} or {t.dir / 'final.patch'}, then revise the "
                                   f"spec (new task) or `agent-task discard {t.id}`"))
-            if stopped is not None:
-                return stopped
+            if stop_info is not None:
+                return _stop_result(t, *stop_info)
             spec, prompt = new, continue_on(new, "spec conflict")
             continue
         if d.action == decide.MERGE:
+            t.save()
             if os.environ.get(HOLD_ENV) == "1":
-                t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, "approved candidate, held for selection", "held"
-                _save_patch(t)
-                t.save()
-                events.append(t.id, "needs_human", reasons=["held for selection"], held=True)
-                return _report(t)
-            return _finalize(t, spec, approved_by_human=False)
+                return {"outcome": "hold"}
+            return {"outcome": "merge"}
         if d.action == decide.STOP:
             _say(f"round {n}: stopping ({d.reason}): {d.detail}")
-            return _stop(t, d.reason, Status.ESCALATED,
-                         f"{d.detail}; inspect {t.worktree} or {t.dir / 'final.patch'}, then revise the spec "
-                         f"(new task) or `agent-task discard {t.id}`")
+            return _stop_result(t, d.reason, Status.ESCALATED,
+                                f"{d.detail}; inspect {t.worktree} or {t.dir / 'final.patch'}, then revise the spec "
+                                f"(new task) or `agent-task discard {t.id}`")
         _say(f"round {n}: changes requested ({decide.blocking_count(rnd)} blocking)")
         prompt = _next_prompt(base_prompt, _feedback_from_review(review), resumable())
 
 
+def _finish_phase(t: Task, spec: Spec, outcome: str, stop_reason: str | None, stop_status: str | None,
+                  stop_message: str | None) -> dict:
+    """Graph `finish` node: merge gate (_finalize), hold, or typed stop (_stop).
+    A rebase conflict that needs an automatic resume records `resume_task_id` instead of calling
+    `resume()` inside the graph node (so `run()` calls `resume()` on the main thread)."""
+    if outcome == "hold":
+        t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, "approved candidate, held for selection", "held"
+        _save_patch(t)
+        t.save()
+        events.append(t.id, "needs_human", reasons=["held for selection"], held=True)
+        return {"outcome": "done", "exit_code": _report(t)}
+    if outcome == "stop":
+        rc = _stop(t, stop_reason or "error", Status(stop_status or Status.ESCALATED.value), stop_message or "")
+        return {"outcome": "done", "exit_code": rc}
+    if outcome == "merge":
+        resume_id: str | None = None
+
+        def defer_resume(tid: str) -> int:
+            nonlocal resume_id
+            resume_id = tid
+            return 0
+
+        rc = _finalize(t, spec, approved_by_human=False, on_resume=defer_resume)
+        if resume_id is not None:
+            return {"outcome": "resume", "resume_task_id": resume_id}
+        return {"outcome": "done", "exit_code": rc}
+    raise ValueError(f"unexpected finish outcome: {outcome!r}")
+
 
 def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
-              decision_ids: tuple[str, ...]) -> tuple[Spec, int | None]:
+              decision_ids: tuple[str, ...]) -> tuple[Spec, tuple[str, Status, str] | None]:
     """The contract review, with spec repair inside the task (roadmap lifecycle/S1, D-0045): blocking issues go
     to the architect, whose amendment becomes the next revision of the spec (spec.md is always the current one;
     spec-r<n>.md keeps each). The loop continues while each follow-up pass resolves at least one open issue.
-    Returns (the accepted spec, None), or (spec, exit code) when the task stopped: escalated with its branch and
-    worktree kept, to be continued with `ageha resume ID --spec`."""
+    Returns (the accepted spec, None), or (spec, (reason, status, message)) when the task must stop: escalated
+    with its branch and worktree kept, to be continued with `ageha resume ID --spec`."""
     from . import spec as specmod
     pinned_by = pins.lookup(spec.raw)
     if pinned_by:
@@ -798,13 +847,13 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         elif n == tunables.value("contract_pass_rail"):
             why = f"the spec was still not accepted after {n} passes"
         if why:
-            return spec, _stop(t, "contract_rejected", Status.ESCALATED,
-                               f"revise the spec ({why}): " + "; ".join(t.contract["issues"]))
+            return spec, ("contract_rejected", Status.ESCALATED,
+                          f"revise the spec ({why}): " + "; ".join(t.contract["issues"]))
         new, amended, problems = _amend(t, spec, wt, scratch, cast, brief, context, open_, "contract")
         if problems:
-            return spec, _stop(t, "contract_rejected", Status.ESCALATED,
-                               "revise the spec (the architect's amendment was refused: " + "; ".join(problems)
-                               + "): " + "; ".join(t.contract["issues"]))
+            return spec, ("contract_rejected", Status.ESCALATED,
+                          "revise the spec (the architect's amendment was refused: " + "; ".join(problems)
+                          + "): " + "; ".join(t.contract["issues"]))
         follow_up = {"n": n + 1, "issues": open_, **amended}
         spec = new
     raise AssertionError("the pass rail always returns")  # pragma: no cover
@@ -868,11 +917,11 @@ ARCHITECT_CONSULTS = ("spec-conflict", "wrong-assumption", "missing-info", "deci
 
 def _redesign(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
               decision_ids: tuple[str, ...], reason: str, issues: list[dict],
-              message: str) -> tuple[Spec | None, int | None]:
+              message: str) -> tuple[Spec | None, tuple[str, Status, str] | None]:
     """A stop during implementation that the architect owns (a consult, an intent redesign, a spec conflict;
     roadmap lifecycle/S2): the architect amends the spec, the amendment passes the contract review, and the
     implementer goes on in the same worktree. Returns (new spec, None); (None, None) when nobody can amend or the
-    rail is reached (the caller stops as before); (spec, exit code) when the task stopped on the way."""
+    rail is reached (the caller stops as before); (spec, (reason, status, message)) when the task must stop."""
     done = t.context.get("redesigns", 0)
     if cast.architect is None or done >= tunables.value("redesign_rail"):
         return None, None
@@ -880,8 +929,8 @@ def _redesign(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
     events.append(t.id, "redesign", reason=reason, issues=issues)
     new, _, problems = _amend(t, spec, wt, scratch, cast, brief, context, issues, reason)
     if problems:
-        return spec, _stop(t, reason, Status.ESCALATED,
-                           f"{message} (the architect's amendment was refused: {'; '.join(problems)})")
+        return spec, (reason, Status.ESCALATED,
+                      f"{message} (the architect's amendment was refused: {'; '.join(problems)})")
     return _contract(t, new, wt, scratch, cast, brief, context, decision_ids)
 
 
@@ -988,7 +1037,7 @@ def _prepare(t: Task, spec: Spec, onto: str) -> list[str]:
     return policy.human_review_reasons(ch, gitutil.diff(wt, onto), spec.allowed_paths, extra)
 
 
-def _finalize(t: Task, spec: Spec, approved_by_human: bool, report: bool = True) -> int:
+def _finalize(t: Task, spec: Spec, approved_by_human: bool, report: bool = True, on_resume=None) -> int:
     repo = Path(t.repo)
     _step(t, "merge", f"merge gate: rebase onto {t.base}, verify, policy")
     try:
@@ -1032,6 +1081,8 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool, report: bool = True)
         events.append(t.id, "stopped", reason="rebase_conflict", status="error", message=t.message)
         rexui.finish(t)
         _say(f"{t.base} moved and the work conflicts with it; resuming so the implementer resolves it")
+        if on_resume is not None:
+            return on_resume(t.id)
         return resume(t.id, None)
     except GateFailure as e:
         t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, str(e), "gate_failure"
