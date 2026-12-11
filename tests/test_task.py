@@ -963,14 +963,71 @@ class SpecRepairTest(RepoFixture):
         self.assertEqual((second["status"], second["stop_reason"]), ("escalated", "contract_rejected"), second)
         branch = f"agent/{second['task']}"
         self.assertIn("KEEP = 1", self.git("show", f"{branch}:calc.py"))
+        # the superseded task's branch stays too: a conflict the carry cannot express keeps the other side there
+        self.assertIn("KEEP = 1", self.git("show", f"agent/{first['task']}:calc.py"))
+
+    def test_uncommitted_work_left_in_a_stopped_worktree_carries_over(self):
+        self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
+            {**FAIL_REVIEW["findings"][0], "basis": "spec-conflict", "summary": "conflict"}]}))
+        self.script("implement-1.sh", "echo 'KEEP = 1' >> calc.py\n")
+        rc, first = self.run_task()
+        (Path(first["worktree"]) / "later.py").write_text("LATER = 1\n")  # edited by hand after the stop
+        p = subprocess.run([str(AGENT_TASK), "resume", first["task"]], capture_output=True, text=True, env=self.env)
+        second = json.loads(p.stdout[p.stdout.index("{\n"):])
+        self.assertIn("LATER = 1", self.git("show", f"agent/{second['task']}:later.py") if second["status"] != "merged"
+                      else (self.repo / "later.py").read_text())
+
+    def test_an_issue_that_comes_back_after_being_resolved_stops_the_loop(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1)
+        back = {**self.ISSUE, "quote": "## Acceptance", "detail": "again"}
+        self.script("contract-2.json", json.dumps({"agree": False, "issues": [back], "previous": [
+            {"id": "C1", "status": "resolved", "evidence": "ok"}]}))
+        self.amend(2, body=self.BODY + "- more\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (4, "escalated"), r)
+        self.assertIn("C2 repeats C1", r["message"])
+        self.assertEqual(self.calls("contract"), 2)
+
+    def test_an_amendment_citing_a_personal_decision_is_refused_without_repeating_the_id(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.script("codex-architect-1.json", json.dumps({"allowed_paths": ["calc.py"], "body": self.BODY,
+                                                          "answers": [{"id": "C1", "how": "as P-0042 says"}]}))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (4, "escalated"), r)
+        self.assertIn("cites a personal decision", r["message"])
+        state = Path(r["state"]).parent
+        for f in state.rglob("*"):
+            if f.is_file() and f.name != "architect-1.txt":  # the raw model log stays on this machine only
+                self.assertNotIn("P-0042", f.read_text(errors="replace"), f)
+        self.assertEqual(self.calls("contract"), 1)  # never sent to the reviewer
+
+    def test_an_amended_spec_gets_a_fresh_intent_review_on_resume(self):
+        self.script("implement-1.sh", "echo 'KEEP = 1' >> calc.py\n")
+        self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
+            {**FAIL_REVIEW["findings"][0], "basis": "spec-conflict", "summary": "conflict"}]}))
+        rc, first = self.run_task()
+        self.assertEqual(self.calls("intent"), 1)
+        (self.state / "contract-accepted.json").unlink()  # the same spec is reviewed again
+        self.script("contract-2.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1)
+        self.script("contract-3.json", json.dumps({"agree": True, "issues": [], "previous": [
+            {"id": "C1", "status": "resolved", "evidence": "ok"}]}))
+        p = subprocess.run([str(AGENT_TASK), "resume", first["task"]], capture_output=True, text=True, env=self.env)
+        second = json.loads(p.stdout[p.stdout.index("{\n"):])
+        self.assertEqual(second["status"], "merged", second)
+        self.assertEqual(self.calls("intent"), 2)  # revision 2 was judged, not the old verdict reused
+        self.assertNotIn("carried_intent", self.task_state(second)["context"])
 
     def test_a_spec_stopped_task_cannot_be_approved(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
         rc, r = self.run_task()
-        from agentkit import task
-        t = task.store.load  # noqa: F841  (the CLI path is what people use)
-        p = subprocess.run([str(AGENT_TASK), "approve", r["task"]], capture_output=True, text=True, env=self.env)
-        self.assertNotEqual(p.returncode, 0)
+        code = ("import sys; from unittest import mock; from agentkit import human, task\n"
+                "with mock.patch.object(human, 'human_terminal', return_value=True):\n"
+                f"    task.approve({r['task']!r})\n")
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env,
+                           cwd=str(Path(__file__).resolve().parent.parent))
+        self.assertIn("stopped at the spec review", p.stderr)
 
 
 class ContractNormalizationTest(unittest.TestCase):

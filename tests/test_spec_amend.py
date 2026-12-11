@@ -22,9 +22,20 @@ class AmendTest(unittest.TestCase):
         self.assertEqual(new.allowed_paths, ("calc.py", "test_calc.py"))
         self.assertEqual(spec.amendment_problems(self.old, new), [])
 
-    def test_adding_to_kept_sections_is_fine_and_rewrapping_is_too(self):
-        body = self.old.body.replace("Callers can divide.\nIntegers only.", "Callers can divide. Integers\nonly. Fast.")
+    def test_adding_lines_to_kept_sections_is_fine(self):
+        body = self.old.body.replace("Integers only.\n", "Integers  only.\nFast too.\n")
         self.assertEqual(spec.amendment_problems(self.old, spec.amend(self.old, ["calc.py"], body)), [])
+
+    def test_changing_a_kept_line_is_a_problem_even_when_its_text_survives(self):
+        body = self.old.body.replace("Callers can divide.", "Never: Callers can divide.")
+        problems = spec.amendment_problems(self.old, spec.amend(self.old, ["calc.py"], body))
+        self.assertEqual(problems, ["'## Goal' lost: Callers can divide."])
+        body = self.old.body.replace("Callers can divide.\nIntegers only.", "Callers can divide. Integers only.")
+        self.assertEqual(len(spec.amendment_problems(self.old, spec.amend(self.old, ["calc.py"], body))), 2)
+
+    def test_personal_ids_are_recognised(self):
+        self.assertTrue(spec.cites_personal('{"how": "see P-0042"}'))
+        self.assertFalse(spec.cites_personal("D-0042 and AP-00421"))
 
     def test_removing_from_a_kept_section_or_a_guarantee_is_a_problem(self):
         body = self.old.body.replace("Integers only.\n", "").replace("- Change add.\n", "")
