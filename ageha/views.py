@@ -11,7 +11,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-from agentkit import decide, events, store
+from agentkit import decide, events, prrecord, store
 from agentkit.store import Task
 from agentkit.text import say
 
@@ -105,6 +105,7 @@ def approval_summary(t: Task) -> str:
     lines = [f"■ {t.title}", f"  ID: {t.id}", "  " + say("State: {status}", status=status_label(t))]
     if t.pr_url:
         lines.append(f"  PR: {t.pr_url}")
+    lines += [f"  {x}" for x in prrecord.head_lines(t)]  # purpose first (roadmap process/S5)
     if t.human_reasons:
         lines.append("  " + say("Why a person must approve:"))
         lines += [f"    - {x}" for x in t.human_reasons]

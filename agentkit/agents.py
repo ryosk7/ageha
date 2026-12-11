@@ -116,6 +116,54 @@ verdict: "approve" only if there are no blocking findings.
 SPEC:
 {spec}"""
 
+INTENT_PROMPT = """{brief}You review an internal pull request for its PURPOSE, before anyone reviews its code.
+Read the roadmap step and the person's decisions above (when given), the spec below, and the change
+(`git diff --stat {base}...HEAD`, then the diff as needed). Answer one question: is this the right change for
+this step and the spec's Goal?
+Answer "redesign" only for one of these reasons, each with evidence (file:line, or a quote of the spec, the step
+or the decision):
+- off_purpose: the change does not serve the step's purpose or the spec's Goal;
+- decision_conflict: it contradicts one of the person's decisions listed above ("decision" names its id);
+- scope: it does clearly more than, or something other than, the step;
+- design: its approach is wrong for the goal in a way a code review cannot fix (name the right approach).
+Code quality, tests, edge cases and style are not your concern: a code review follows. Otherwise answer
+"proceed" (reasons may then hold advice). Do not edit files.
+
+SPEC:
+{spec}"""
+
+INTENT_KINDS = ("off_purpose", "decision_conflict", "scope", "design")
+INTENT_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["verdict", "reasons"],
+                 "properties": {"verdict": {"enum": ["proceed", "redesign"]},
+                                "reasons": {"type": "array", "items": {
+                                    "type": "object", "additionalProperties": False,
+                                    "required": ["kind", "decision", "detail", "evidence"],
+                                    "properties": {"kind": {"enum": list(INTENT_KINDS)},
+                                                   "decision": {"type": "string"},
+                                                   "detail": {"type": "string"},
+                                                   "evidence": {"type": "string"}}}}}}
+
+
+def normalize_intent(result: dict, decision_ids: tuple[str, ...] = ()) -> dict:
+    """A redesign needs a reason with evidence; a decision_conflict must name a decision the reviewer was
+    given. Without such a reason the verdict is proceed (the rest is kept as advice)."""
+    reasons = [r for r in result.get("reasons") or [] if isinstance(r, dict) and r.get("kind") in INTENT_KINDS]
+    def valid(r: dict) -> bool:
+        if not str(r.get("evidence") or "").strip():
+            return False
+        return r["kind"] != "decision_conflict" or str(r.get("decision") or "").strip() in decision_ids
+    blocking = [r for r in reasons if valid(r)] if result.get("verdict") == "redesign" else []
+    return {"verdict": "redesign" if blocking else "proceed", "reasons": blocking,
+            "advice": [r for r in reasons if r not in blocking]}
+
+
+def review_intent(model: Model, worktree: Path, spec_text: str, base: str, log_path: Path, scratch: Path,
+                  brief: str | None = None, context: str = "", decision_ids: tuple[str, ...] = ()) -> dict:
+    prompt = INTENT_PROMPT.format(brief=brief_section(brief) + context, spec=spec_text, base=base)
+    return normalize_intent(judge_call(model, "review", worktree, prompt, INTENT_SCHEMA, log_path, scratch),
+                            decision_ids)
+
+
 FINDING = {"type": "object", "additionalProperties": False,
            "required": ["severity", "basis", "category", "summary", "evidence", "reproduction", "guarantee"],
            "properties": {"severity": {"enum": ["blocking", "minor"]},
