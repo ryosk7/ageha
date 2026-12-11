@@ -11,11 +11,10 @@ purpose: Contract findings go to the architect, who amends the spec as a new rev
   are grounded (verbatim quotes, checked) and narrowing (later passes block only on amended text); the loop runs
   while each pass resolves something; a predecessor is retired only after its successor holds the work.
 
-### S2: Stops routed to their owner
-status: todo
-purpose: consult, spec_conflict and intent amend the spec and the implementer continues in the same worktree;
-  a missing dependency runs the deterministic setup repair; transient failures retry or move to another model;
-  only the person's decisions pause the task.
+### S2: Design stops answered inside the task
+status: done
+purpose: consult, spec_conflict and intent go to the architect, the amendment passes the contract review, and
+  the implementer continues in the same worktree; only what the architect cannot answer stops the task.
 
 ### S3: Rounds by convergence
 status: todo
@@ -26,3 +25,8 @@ purpose: Implementation rounds continue while findings get fixed, stop on no pro
 status: todo
 purpose: Every runtime-shaping number is a registered starting value with a safety rail; learned values live on
   the machine with an audit of each change and its evidence; a test rejects new fixed constants.
+
+### S5: Environment and transient failures recover inside the task
+status: todo
+purpose: A missing dependency runs the deterministic setup repair and the phase reruns; transient model
+  failures retry or move to another eligible model; only the person's decisions pause the task.

@@ -71,6 +71,10 @@ the same way.
      its amendment would have dropped part of the Goal, Guarantees or Must not, or no model can amend). The open
      issues are in `contract.findings`; the branch and worktree are kept. Revise the spec yourself and
      `ageha resume <id> --spec <amended spec>`. (Old records may still show status `5` contract_rejected.)
+   - During implementation a consult (except `too-big`), an intent redesign and a spec conflict also go to the
+     architect first: it amends the spec, the amendment passes the contract review, and the implementer goes on
+     in the same task and worktree (`redesign` and `spec_amended` events). The stops below reach you only when
+     the architect could not amend (its refused amendment is named in the message) or after 3 such redesigns.
    - `4` escalated, `stop_reason` `spec_conflict`: a reviewer showed that the spec contradicts itself, so no
      implementation can pass. Redesign, do not retry: read the conflicting findings (both sides are in
      `evidence`), decide which requirement gives way or what replaces both, and write the amended spec. If the
