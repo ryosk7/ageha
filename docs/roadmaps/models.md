@@ -5,7 +5,8 @@ goal: ageha learns every endpoint's limits from what the CLIs and servers report
 ## Steps
 
 ### S1: Observe
-status: doing
+status: done
+pr: 15
 purpose: Turn each call's report (usage, stated limits, overflow and rate-limit errors) into observations
   kept per scope; no decisions yet.
 
