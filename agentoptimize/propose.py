@@ -31,7 +31,7 @@ PROPOSAL = {"type": "object", "additionalProperties": False,
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["proposals"],
           "properties": {"proposals": {"type": "array", "items": PROPOSAL}}}
 
-PROMPT = """You improve an agent harness (the repository in the current directory; read AGENT_BRIEF.md and
+PROMPT = """You improve an agent harness (the repository in the current directory; read AGENTS.md and
 docs/ARCHITECTURE.md first). Below is this week's metrics report. Propose at most {n} small, independent changes
 that would move a measured metric in the right direction. For each: the problem, the evidence in the report
 (quote the numbers), the change, the files it may touch (allowed_paths, as narrow as possible) and the expected

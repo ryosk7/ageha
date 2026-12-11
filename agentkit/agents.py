@@ -11,7 +11,7 @@ from . import fit, panes
 from .registry import Model
 from .runtimes import AgentError, Reply, Request, call  # noqa: F401  (AgentError and Reply are part of this API)
 
-BRIEF_FILE = "AGENT_BRIEF.md"   # short, human-written project brief given to every agent (docs/ARCHITECTURE.md)
+BRIEF_FILE = "AGENTS.md"   # the project brief given to every agent (docs/ARCHITECTURE.md)
 BRIEF_MAX_CHARS = 6000
 
 

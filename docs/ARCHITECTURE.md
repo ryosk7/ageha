@@ -2,7 +2,7 @@
 
 As of 2026-12-09. Built on v2 (a survey of best practices), fixed against the failures measured that day (v3),
 implemented up to the design goals (v4), and reworked to treat models by their traits (v5).
-The short summary for agents is `AGENT_BRIEF.md` (given to the implementer and every reviewer, every time).
+The short summary for agents is `AGENTS.md` (given to the implementer and every reviewer, every time).
 
 ## Purpose
 On one person's development machine, combine several models with different traits, each in the role it does best,
@@ -30,7 +30,7 @@ Every event goes into an append-only event log (SQLite). State and the next step
 ## Principles
 1. **The verdict rests on execution results.** LLM review is an aid. Reviewers agreeing is no reason to pass.
 2. **Share the direction.** Besides the spec, the implementer and the reviewers get the project's short summary
-   (`AGENT_BRIEF.md`) every time. A spec states "why" (Goal), the input domain (Input domain) and what is out of
+   (`AGENTS.md`) every time. A spec states "why" (Goal), the input domain (Input domain) and what is out of
    scope (Out of scope).
 3. **A blocking finding needs a real failure.** "Blocking" is only a finding that shows a failure that really occurs
    within the spec's input domain, with a way to reproduce it. Anything else (impossible inputs, taste, demands
@@ -147,7 +147,7 @@ continued with `ageha resume`, or taken over by a person with `ageha approve` (i
 ## What it does not do
 - Multi-round debates, passing on reviewer agreement alone, self-correction without outside evidence.
 - Specs that grow with every finding (split after two rejections).
-- Long context files written by an LLM (`AGENT_BRIEF.md` is written by a person and kept within 80 lines).
+- Long context files written by an LLM (`AGENTS.md` is written by a person and kept within 80 lines).
 
 ## Council and improvement
 - Council: the same question is answered independently by agents from different companies (none sees the others'
