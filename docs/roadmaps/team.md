@@ -1,0 +1,39 @@
+---
+name: team
+goal: The team keeps running by itself; every agent's state is known, whatever stops or waits reaches the agent that owns it, every role always has someone to fill it, and the person is asked only for their own decisions (D-0050, D-0015, D-0045).
+---
+Failure modes this roadmap removes (2026-12-11): three tasks stopped on spec problems and waited for chief to
+notice; one spec could not be amended inside its task because no model was free to take the architect role
+while two vendors were out at once; and nothing told chief that its own specs kept being sent back.
+
+## Steps
+
+### S1: Every agent's state in one place
+status: todo
+purpose: One reader gives the state of every agent, whatever its role, chief included: running, waiting (and on
+  what), resting, stopped (and why) or idle, read from what the tasks, the chat and the runtimes already record;
+  the dashboard and the chat show it.
+
+### S2: The manager
+status: todo
+purpose: The manager bot checks every agent's state on a schedule, finds what stopped, stalled or waits too long,
+  and sends a report to the agent that owns it (a consult to the architect, a spec too big to chief, a role no
+  one can fill to HR, a decision of the person to the person, and only those); what the rules let it resume, it
+  resumes (D-0050).
+
+### S3: HR staffs every role
+status: todo
+purpose: Before a task starts, HR makes sure every role it needs has someone, chosen from the record,
+  availability and independence, and finds a substitute when a model rests or hits a limit, so no task stops
+  for want of an architect or a reviewer. A role the person pinned changes only as a temporary substitute.
+
+### S4: HR reviews performance and proposes bots
+status: todo
+purpose: HR moves models between roles from their measured performance (findings missed, specs sent back),
+  logging each change with its evidence; a lasting change to a role the person pinned is proposed to the
+  person. New bots are proposed to chief; a model from a vendor ageha does not use yet needs the person (D-0050).
+
+### S5: chief is managed too
+status: todo
+purpose: The manager reports chief's own record back to chief (specs sent back, specs too big, multi-stage
+  specs), and chief checks a spec's size and stages before handing it to the pipeline.

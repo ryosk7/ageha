@@ -65,5 +65,5 @@ purpose: Resuming with the same spec and base carries the latest reviewed head a
 
 ### S10: Queue and recovery
 status: todo
-purpose: The next step starts when one ends, within each endpoint's learned capacity (roadmap models), and
-  stopped steps are picked up without waiting for a person.
+purpose: The next step starts when one ends, within each endpoint's learned capacity (roadmap models).
+  Picking up stopped steps without waiting for a person moved to the manager (team/S2, D-0050).
