@@ -49,7 +49,7 @@ def setup_entry(root: Path) -> tuple[str, ...] | None:
     script, or `npm ci` for a package-lock.json without node_modules."""
     for name in ("GNUmakefile", "makefile", "Makefile"):
         mk = root / name
-        if mk.is_file() and re.search(r"(?m)^setup\s*:", mk.read_text(errors="replace")):
+        if mk.is_file() and re.search(r"(?m)^setup\s*:(?!=)", mk.read_text(errors="replace")):
             return ("make", "setup")
     pkg = root / "package.json"
     if pkg.is_file():

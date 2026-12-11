@@ -339,19 +339,23 @@ def rest(name: str, message: str, now: float | None = None) -> float:
     d[name] = max(until, d.get(name, 0.0))
     f = _resting_file()
     f.parent.mkdir(parents=True, exist_ok=True)
-    tmp = f.with_suffix(".tmp")
+    tmp = f.with_name(f"{f.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(d))
     tmp.replace(f)
     return until
 
 
-def _available_cast(exclude: set[str] = frozenset()) -> fit.Team:
+def _available_cast(exclude: set[str] = frozenset(), pins: dict[str, str] | None = None) -> fit.Team:
     """The cast from the models in service: resting ones and `exclude` are left out, and so are role pins that
-    name them (the role is then derived from traits among the rest)."""
+    name them (the role is then derived from traits among the rest). `pins` add to the configured ones."""
     out = set(exclude) | set(resting())
     models = {k: m for k, m in registry.load().items() if k not in out}
-    roles = {r: n for r, n in (registry.roles() or {}).items() if n not in out}
+    roles = {r: n for r, n in {**(registry.roles() or {}), **(pins or {})}.items() if n not in out}
     return fit.team(models, roles)
+
+
+def _out_of_service(t: Task) -> set[str]:
+    return set(t.context.get("unavailable", [])) | set(resting())
 
 
 def _recast(t: Task, cast: fit.Team, role: str, err: "agents.AgentError") -> bool:
@@ -367,17 +371,23 @@ def _recast(t: Task, cast: fit.Team, role: str, err: "agents.AgentError") -> boo
         out.append(failed.name)
     until = rest(failed.name, str(err)) if err.kind == "rate_limited" else None
     try:
+        # The whole cast is taken anew, never spliced: fit.team keeps its roles independent of each other (the
+        # reviewer outside the implementer's family, the architect never the contract reviewer). A model that has
+        # amended this task's spec never becomes the contract reviewer that judges the amendment.
         new = _available_cast(set(out))
+        authors = set(t.context.get("amended_by", []))
+        if new.contract.name in authors:
+            judge = _available_cast(set(out) | authors).contract
+            new = _available_cast(set(out), {"contract": judge.name})
+        if getattr(new, role) is None:
+            raise fit.NoModel(f"no model in service can take the {role} role")
     except fit.NoModel as e:
         events.append(t.id, "model_unavailable", role=role, model=failed.name, kind=err.kind, replaced=False,
                       reason=str(e))
         return False
-    changed = {}
+    changed = {f: (getattr(new, f).name if getattr(new, f) else None) for f in ROLE_FIELDS
+               if _name(getattr(new, f)) != _name(getattr(cast, f))}
     for f in ROLE_FIELDS:
-        cur = getattr(cast, f)
-        if getattr(new, f) is not cur and (cur is None or cur.name in out or changed):
-            changed[f] = getattr(new, f).name if getattr(new, f) else None
-    for f in changed:  # a changed role changes who may judge whom: take the new cast's roles from there on
         setattr(cast, f, getattr(new, f))
     if "implementer" in changed:
         t.implementer = cast.implementer.name
@@ -388,6 +398,16 @@ def _recast(t: Task, cast: fit.Team, role: str, err: "agents.AgentError") -> boo
                   cast=changed, until=until)
     _say(f"{failed.name} is out of service ({err.kind}): {', '.join(f'{k} -> {v}' for k, v in changed.items())}")
     return True
+
+
+def _resumable(t: Task, cast: fit.Team) -> bool:
+    """Whether the implementer continues its own session (a short prompt) or needs the whole brief: read from
+    the cast as it is now, since a model re-cast mid-task (lifecycle/S5) has no session of its own yet."""
+    return cast.implementer.runtime in runtimes.RESUMES and bool(t.implementer_session)
+
+
+def _name(m) -> str | None:
+    return m.name if m else None
 
 
 def _call(t: Task, cast: fit.Team, role: str, fn):
@@ -511,7 +531,9 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
                 f"- {f.get('summary', '')}" for f in open_)
     if t.contract["advice"]:
         base_prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
-    can_resume = cast.implementer.runtime in runtimes.RESUMES
+    def resumable() -> bool:
+        return _resumable(t, cast)
+
     prompt = base_prompt
     n = 0
 
@@ -533,7 +555,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             if t.contract["advice"] else "")
         note = (f"THE SPEC WAS AMENDED (revision {t.context['revision']}) to answer the {reason} stop. The repository "
                 "holds your work so far: continue from it under the amended spec, which replaces the earlier one.")
-        return f"{base_prompt}\n\n{note}" if not can_resume else f"{note}\n\nAMENDED SPEC:\n{new.visible}"
+        return f"{base_prompt}\n\n{note}" if not resumable() else f"{note}\n\nAMENDED SPEC:\n{new.visible}"
 
     while True:
         n += 1
@@ -552,13 +574,12 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
                     # the repository
                     fresh = m is not first
                     p = (f"{base_prompt}\n\nThe work so far is in the repository; continue it.\n\n{prompt}"
-                         if fresh and can_resume and n > 1 else prompt)
+                         if fresh and not prompt.startswith(base_prompt) else prompt)
                     return agents.implement(m, wt, p, t.dir / "logs" / f"implement-{n}.txt",
-                                            resume=None if fresh else t.implementer_session if can_resume else None,
+                                            resume=t.implementer_session if resumable() else None,
                                             pane=rexui.agent_host(t))
 
                 reply = _call(t, cast, "implementer", implement)
-                can_resume = cast.implementer.runtime in runtimes.RESUMES
             finally:
                 gitutil.commit_all(wt, f"agent-task {t.id} round {n}")  # keep partial work even when the agent fails
             tracing.annotate(output=reply.text[-4000:])
@@ -597,7 +618,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail)
-            prompt = _next_prompt(base_prompt, "You made no changes to the repository. Implement the spec now.", can_resume)
+            prompt = _next_prompt(base_prompt, "You made no changes to the repository. Implement the spec now.", resumable())
             continue
 
         _step(t, "verify", f"round {n}: verifying", round=n)
@@ -625,7 +646,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
                 return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; last verify failed ({v.summary})")
             prompt = _next_prompt(base_prompt,
                                   f"Deterministic verification `{v.label}` failed ({v.summary}). Fix the cause; do not "
-                                  f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}", can_resume)
+                                  f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}", resumable())
             continue
 
         failed = verify.acceptance(wt, spec.acceptance)
@@ -642,7 +663,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             prompt = _next_prompt(base_prompt,
                                   f"An acceptance check written by the orchestrator failed ({failed.summary}). It tests the "
                                   f"spec's behaviour; fix the implementation, not the check.\n\n--- output tail ---\n{failed.tail}",
-                                  can_resume)
+                                  resumable())
             continue
         if spec.acceptance:
             events.append(t.id, "verified", round=n, ok=True, label="acceptance", summary=f"{len(spec.acceptance)} passed")
@@ -718,7 +739,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
                          f"{d.detail}; inspect {t.worktree} or {t.dir / 'final.patch'}, then revise the spec "
                          f"(new task) or `agent-task discard {t.id}`")
         _say(f"round {n}: changes requested ({decide.blocking_count(rnd)} blocking)")
-        prompt = _next_prompt(base_prompt, _feedback_from_review(review), can_resume)
+        prompt = _next_prompt(base_prompt, _feedback_from_review(review), resumable())
 
 
 # A runaway rail for the spec repair loop, not a stop rule: the loop stops when a pass resolves nothing. A starting
@@ -837,6 +858,9 @@ def _amend(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: 
     # what was carried from a resumed task was judged against the old text: the new revision is judged afresh
     for key in ("carried_intent", "carried_review"):
         t.context.pop(key, None)
+    authors = t.context.setdefault("amended_by", [])
+    if cast.architect.name not in authors:
+        authors.append(cast.architect.name)
     t.save()
     events.append(t.id, "spec_amended", revision=revision, answers=amendment["answers"], reason=reason,
                   spec_digest=pins.digest(new.raw), architect=cast.architect.name)
@@ -889,7 +913,8 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
                   brief: str | None, models: dict, cast: fit.Team, context: str = "",
                   decision_ids: tuple[str, ...] = ()) -> dict:
     when_ = reviewers.review_when()
-    extra = reviewers.chosen(models, cast.reviewer, cast.implementer)
+    gone = _out_of_service(t)  # resting or out of service in this task: never asked (lifecycle/S5)
+    extra = reviewers.chosen({k: m for k, m in models.items() if k not in gone}, cast.reviewer, cast.implementer)
     ch = gitutil.changes(wt, t.base_sha)
     extra_globs = policy.parse_extra_globs(_base_policy_text(repo, t.base_sha))
     risks = policy.risk_reasons(ch, gitutil.diff(wt, t.base_sha), spec.allowed_paths, extra_globs)
@@ -922,6 +947,9 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
         primary = _call(t, cast, "reviewer", lambda m: agents.review_code(
             m, wt, review_prompt, t.dir / "logs" / f"review-{n}.txt", scratch, spec.guarantees, decision_ids))
         tracing.annotate(output=primary)
+    extra = [m for m in extra if m.name != cast.reviewer.name]  # the reviewer may have been re-cast to one of them
+    names = [m.name for m in extra]
+    run_extra = run_extra and bool(extra)
     results = {}
     if run_extra:
         with tracing.phase(f"round {n}: review ({', '.join(names)})", "evaluator",

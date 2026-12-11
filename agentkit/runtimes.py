@@ -315,8 +315,10 @@ def claude_code(model: Model, req: Request) -> Reply:
     def _parse(p: subprocess.CompletedProcess) -> Reply:
         lines = [line for line in p.stdout.strip().splitlines() if line.startswith("{")]
         if not lines:
-            raise AgentError(f"{model.name} exited {p.returncode} without a JSON result; see {req.log}",
-                             "rate_limited" if limited(p.stderr + p.stdout) else "agent_error")
+            out = (p.stderr + p.stdout).strip()
+            raise AgentError(f"{model.name} exited {p.returncode} without a JSON result; see {req.log}"
+                             + (f": {out[-300:]}" if limited(out) else ""),  # the limit's own words say when it is back
+                             "rate_limited" if limited(out) else "agent_error")
         try:
             d = json.loads(lines[-1])
         except json.JSONDecodeError as e:
@@ -417,7 +419,7 @@ def _strict(schema):
     return schema
 
 
-LIMIT_WORDS = re.compile(r"usage limit|rate.?limit|quota|too many requests|\b429\b|overloaded|try again at",
+LIMIT_WORDS = re.compile(r"usage limit|rate.?limit|quota|too many requests|(?:HTTP|status|error|code)\W{0,3}429\b|overloaded|try again at",
                          re.IGNORECASE)
 
 
