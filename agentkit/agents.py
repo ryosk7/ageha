@@ -204,7 +204,9 @@ What the amendment changed (unified diff of the spec):
 {diff}
 1. For each issue id, report in "previous" whether the amended spec resolves it (resolved / unresolved), with
    evidence. Declaring a case out of scope resolves an issue unless the Goal needs that case.
-2. A new blocking issue must quote text that this amendment added or changed; anything else is advice. Do not
+2. A new blocking issue must quote text that this amendment added or changed; anything else is advice. If added
+   text weakens the Goal, a Guarantee or a Must-not, that is a blocking decision_conflict with criterion
+   "purpose" (quote the added text). Do not
    re-scan unchanged text for fresh edge cases: the review has to converge, not restart."""
 
 ARCHITECT_ROLE = """ROLE OVERRIDE: you are the ARCHITECT in agent-task: you amend a task spec so that it can be built and
@@ -213,8 +215,8 @@ agent-task, ageha or another agent, and do not edit files in the repository: ret
 
 ARCHITECT_PROMPT = """{brief}An independent contract reviewer found blocking issues in this task spec. Amend the spec so that each one is
 resolved, then answer each issue by id.
-- Keep the purpose: the title, `## Goal`, `## Guarantees` and `## Must not` may gain text but lose none (this is
-  checked; an amendment that removes any of it is refused). Stay within the PURPOSE OF THIS STEP and the person's
+- Keep the purpose: in `## Goal`, `## Guarantees` and `## Must not`, keep every existing line exactly as it is
+  and add new lines only (this is checked; an amendment that changes or removes a line is refused). Stay within the PURPOSE OF THIS STEP and the person's
   DECISIONS above.
 - Resolve an issue by making the behaviour precise, by adding an acceptance criterion, by fixing allowed_paths,
   or by declaring a case out of scope (`## Out of scope`) when the Goal does not need it.

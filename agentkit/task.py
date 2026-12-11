@@ -354,6 +354,9 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
               "architect": cast.architect.name if cast.architect else None}
     conflicts: list[str] = []
     if resume_from:  # the earlier task's work now lives on this branch; retire the old one
+        old_wt = Path(resume_from.worktree) if resume_from.worktree else None
+        if old_wt and old_wt.is_dir():  # work left uncommitted after it stopped is part of what carries over
+            gitutil.commit_all(old_wt, f"agent-task {resume_from.id}: work left in the worktree")
         conflicts = _carry(t, wt, resume_from)
         carried = _carried_review(t, wt, resume_from, spec, conflicts)
         if carried:
@@ -362,8 +365,12 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         if intent:
             t.context["carried_intent"] = intent
         t.save()
-        _cleanup(resume_from, delete_branch=True)
-        resume_from.finish(Status.DISCARDED, f"superseded by {t.id} (work continued there)")
+        # The old branch stays (D-0045: work is never lost): a conflict the carry could not express, such as a
+        # binary file, keeps the base's side here, and the old branch still holds the other.
+        _save_patch(resume_from)
+        _cleanup(resume_from, delete_branch=False)
+        resume_from.finish(Status.DISCARDED, f"superseded by {t.id} (work continued there; branch "
+                                             f"{resume_from.branch} kept)")
         _write_record(resume_from)
         events.append(resume_from.id, "discarded", superseded_by=t.id)
 
@@ -548,6 +555,7 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         return spec, None
     has_roadmap = bool(spec.roadmap)
     open_: list[dict] = []
+    resolved_before: dict[tuple[str, str], str] = {}  # (kind, criterion) of a resolved issue -> its id
     advice: list[str] = []
     follow_up: dict | None = None
     revision, next_id = 1, 1
@@ -563,12 +571,16 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         if follow_up:
             resolved = {p["id"] for p in result.get("previous", []) if p["status"] == "resolved"}
             progress = bool(resolved & {f["id"] for f in open_})
+            resolved_before.update({_fingerprint(f): f["id"] for f in open_ if f["id"] in resolved})
             open_ = [f for f in open_ if f["id"] not in resolved]
         else:
             progress = True
+        back = []
         for f in result["findings"]:
             open_.append({**f, "id": f"C{next_id}"})
             next_id += 1
+            if _fingerprint(f) in resolved_before:
+                back.append(f"C{next_id - 1} repeats {resolved_before[_fingerprint(f)]}")
         t.contract = {"agree": not open_, "issues": [_issue_text(f) for f in open_], "advice": advice,
                       "passes": n, "revision": revision, "findings": open_}
         events.append(t.id, "contract_reviewed", **{k: v for k, v in t.contract.items() if k != "findings"},
@@ -578,7 +590,9 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
             pins.record(spec.raw, t.id)
             return spec, None
         why = ""
-        if not progress:
+        if back:
+            why = "an issue resolved earlier came back (" + ", ".join(back) + "): the amendments oscillate"
+        elif not progress:
             why = "the amendment resolved none of the open issues"
         elif cast.architect is None:
             why = "no model can take the architect role"
@@ -591,7 +605,14 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         with tracing.phase("spec amendment", "agent", **tracing.metadata(architect=cast.architect.name)):
             amendment = agents.amend_spec(cast.architect, wt, spec.visible, open_,
                                           t.dir / "logs" / f"architect-{revision}.txt", scratch, brief, context)
-            tracing.annotate(output=amendment)
+            personal = specmod.cites_personal(json.dumps(amendment))
+            tracing.annotate(output={"refused": "cites a personal decision"} if personal else amendment)
+        if personal:  # private entries never reach a spec, a reviewer, an event or a trace; nor does the id
+            events.append(t.id, "spec_amendment_refused", revision=revision + 1,
+                          problems=["the amendment cites a personal decision"])
+            return spec, _stop(t, "contract_rejected", Status.ESCALATED,
+                               "revise the spec (the architect's amendment was refused: it cites a personal "
+                               "decision): " + "; ".join(t.contract["issues"]))
         try:
             new = specmod.amend(spec, amendment["allowed_paths"], amendment["body"])
             problems = specmod.amendment_problems(spec, new)
@@ -614,7 +635,14 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
                       spec_digest=pins.digest(new.raw), architect=cast.architect.name)
         follow_up = {"n": n + 1, "issues": open_, "answers": amendment["answers"], "diff": diff, "added": added}
         spec = new
+        # what was carried from a resumed task was judged against the old text: the new revision is judged afresh
+        for key in ("carried_intent", "carried_review"):
+            t.context.pop(key, None)
     raise AssertionError("the pass rail always returns")  # pragma: no cover
+
+
+def _fingerprint(f: dict) -> tuple[str, str]:
+    return f["kind"], " ".join(f["criterion"].lower().split())
 
 
 def _issue_text(f: dict) -> str:

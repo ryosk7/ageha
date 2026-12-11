@@ -49,14 +49,23 @@ class RolePinsFitTest(unittest.TestCase):
         self.assertEqual(cast.architect.name, "strong_b")  # the best judge outside f2
 
     def test_pinned_architect_wins(self):
-        self.assertEqual(fit.team(self.ms, {"architect": "strong_a"}).architect.name, "strong_a")
+        self.assertEqual(fit.team(self.ms, {"architect": "strong_c"}).architect.name, "strong_c")
+
+    def test_the_spec_reviewer_never_reviews_its_own_amendment(self):
+        with self.assertRaises(fit.NoModel):
+            fit.team(self.ms, {"architect": "strong_a"})  # strong_a is the derived contract reviewer
+        with self.assertRaises(fit.NoModel):
+            fit.team(self.ms, {"contract": "strong_b", "architect": "strong_b"})
 
     def test_no_model_able_to_amend_leaves_the_architect_empty(self):
         ms = {k: v for k, v in self.ms.items() if k in ("cheap", "weak")}
         ms["judge"] = registry._model("judge", {"runtime": "claude-code", "family": "f9", "reasoning": 3,
                                                 "calibration": 2, "structured": 2, "tool_use": 1})
-        self.assertEqual(fit.team(ms).architect.name, "judge")  # same family is allowed when it is the only one
-        del ms["judge"]
+        self.assertIsNone(fit.team(ms).architect)  # the only judge reviews the spec: nobody else may amend it
+        ms["judge2"] = registry._model("judge2", {"runtime": "claude-code", "family": "f9", "reasoning": 3,
+                                                  "calibration": 1, "structured": 2, "tool_use": 1})
+        self.assertEqual(fit.team(ms).architect.name, "judge2")  # same family, another model: allowed
+        del ms["judge"], ms["judge2"]
         with self.assertRaises(fit.NoModel):
             fit.team(ms)  # no contract reviewer either: the cast cannot form
 

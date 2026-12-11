@@ -149,7 +149,12 @@ def team(models: dict[str, Model], roles: dict[str, str] | None = None) -> Team:
     contract = pinned["contract"] or judge("contract", models)
     reviewer = pinned["review"] or judge("review", models, avoid_family=impl.family)
     architect = pinned["architect"]
-    if architect is None and able("architect", models):
-        # the architect answers the contract reviewer's findings: another family judges its amendments
-        architect = judge("architect", models, avoid_family=contract.family)
+    if architect is not None and architect.name == contract.name:
+        raise NoModel(f"ageha: role 'architect' is pinned to {architect.name!r}, which also reviews the spec; "
+                      "a model never reviews its own amendment")
+    others = {k: m for k, m in models.items() if k != contract.name}
+    if architect is None and able("architect", others):
+        # the architect answers the contract reviewer's findings: another model, of another family if one can,
+        # judges its amendments
+        architect = judge("architect", others, avoid_family=contract.family)
     return Team(impl, contract, reviewer, architect)

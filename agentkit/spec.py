@@ -57,8 +57,16 @@ class Spec:
         return "---\n" + "\n".join(kept) + "\n---" + body
 
 
+PERSONAL_ID = re.compile(r"\bP-[0-9]{4}\b")
+
+
+def cites_personal(text: str) -> bool:
+    """A personal (P-) ledger id appears: such text must not reach a spec, a reviewer, an event or a trace."""
+    return PERSONAL_ID.search(text) is not None
+
+
 def parse(text: str) -> Spec:
-    personal = re.search(r"\bP-[0-9]{4}\b", text)
+    personal = PERSONAL_ID.search(text)
     if personal:  # a spec reaches the implementer, every reviewer and the pull request
         raise SpecError(f"the spec cites {personal.group(0)}, a personal decision: those stay with the orchestrator "
                         "and the person; state the constraint itself without the private entry")
@@ -177,11 +185,12 @@ def amend(old: Spec, allowed_paths: list[str], body: str) -> Spec:
 
 
 def amendment_problems(old: Spec, new: Spec) -> list[str]:
-    """What an amendment took away from the task's purpose: a line of a kept section that is no longer in
-    that section (whitespace-insensitive), or a declared guarantee that disappeared."""
+    """What an amendment took away from the task's purpose: a line of a kept section that is no longer a whole
+    line of that section (only whitespace inside it may change: a prefix such as "Never" changes its meaning),
+    or a declared guarantee that disappeared."""
     problems = []
     for name in KEPT_SECTIONS:
-        now = _norm(section(new.body, name))
+        now = {_norm(x) for x in section(new.body, name).splitlines()}
         for line in section(old.body, name).splitlines():
             if line.strip() and _norm(line) not in now:
                 problems.append(f"'## {name}' lost: {line.strip()[:120]}")
