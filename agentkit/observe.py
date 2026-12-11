@@ -14,9 +14,6 @@ from pathlib import Path
 from . import registry, tunables
 from .store import Task
 
-      # findings before calibration is judged
-        # reviews before output reliability is judged
-         # tasks of one kind before a diff-size limit is moved
 NOT_CONVERGED = ("not_fixed", "no_progress", "oscillation", "max_rounds")
 
 

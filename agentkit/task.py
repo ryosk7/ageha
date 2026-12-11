@@ -22,8 +22,6 @@ from . import agents, config, decide, decisions, human, prrecord, notify as noti
 from .spec import Spec
 from .store import Status, Task
 
-# A runaway rail per spec revision, not a round budget: decide.after_round stops on no progress first
-# (roadmap lifecycle/S3). A starting value (D-0044) until the tunables registry learns it (lifecycle/S4).
 EXIT = {Status.MERGED: 0, Status.NEEDS_HUMAN: 3, Status.ESCALATED: 4, Status.CONTRACT_REJECTED: 5,
         Status.ERROR: 1, Status.DISCARDED: 0}
 
@@ -242,8 +240,8 @@ HOLD_ENV = "AGENTKIT_HOLD"  # "1": an approved task stops as a held candidate in
 
 # Redesign budgets (roadmap process/S8): a redesign is a further task on a step after one that implemented and
 # did not merge. When a step or a roadmap has used its budget, chief must decide explicitly (cut scope, or ask
-# the person) and say so with --over-budget; review and redesign cannot loop forever.
-STEP_REDESIGNS, ROADMAP_REDESIGNS = 1, 3
+# the person) and say so with --over-budget; review and redesign cannot loop forever. The budgets are the
+# step_redesigns and roadmap_redesigns tunables.
 # Stops that mean the design was wrong. Infrastructure stops (timeout, interrupted, agent_error, a rebase
 # conflict, a gate failure) are not redesigns. A task superseded by a resume keeps its stop_reason, so it counts.
 DESIGN_STOPS = frozenset({"intent", "consult", "spec_conflict", "not_fixed", "no_progress", "max_rounds"})
@@ -271,10 +269,11 @@ def redesign_budget(repo: Path, ref: str) -> str:
               and str(t.context.get("roadmap", "")).split("/", 1)[0] == name
               and _cached(keys, t.repo) == key]
     on_step = sum(1 for t in failed if t.context.get("roadmap") == ref)
-    if on_step > STEP_REDESIGNS:
-        return f"step {ref} has had {on_step} tasks that implemented and did not merge (budget: {STEP_REDESIGNS} redesign)"
-    if on_step and len(failed) > ROADMAP_REDESIGNS:
-        return f"roadmap {name} has had {len(failed)} redesigns (budget: {ROADMAP_REDESIGNS})"
+    step_budget, roadmap_budget = tunables.value("step_redesigns"), tunables.value("roadmap_redesigns")
+    if on_step > step_budget:
+        return f"step {ref} has had {on_step} tasks that implemented and did not merge (budget: {step_budget} redesign)"
+    if on_step and len(failed) > roadmap_budget:
+        return f"roadmap {name} has had {len(failed)} redesigns (budget: {roadmap_budget})"
     return ""
 
 
@@ -297,8 +296,6 @@ def check_budget(repo: Path, spec: Spec, resume_from: Task | None, over_budget: 
 # Model failures that are about the model being out of service, not about the task: the role moves to another
 # eligible model inside the task (roadmap lifecycle/S5).
 TRANSIENT = ("unavailable", "rate_limited")
-# How long a rate-limited model rests when its CLI does not say when it is back: a starting value (D-0044) until
-# the tunables registry learns it (lifecycle/S4).
 ROLE_FIELDS = ("implementer", "contract", "reviewer", "architect")
 
 
@@ -745,9 +742,6 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         prompt = _next_prompt(base_prompt, _feedback_from_review(review), resumable())
 
 
-# A runaway rail for the spec repair loop, not a stop rule: the loop stops when a pass resolves nothing. A starting
-# value (D-0044) until the tunables registry learns it (roadmap lifecycle/S4).
-
 
 def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
               decision_ids: tuple[str, ...]) -> tuple[Spec, int | None]:
@@ -871,9 +865,6 @@ def _amend(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: 
 
 # Consult kinds the architect answers by amending the spec; too-big is chief's (split the work).
 ARCHITECT_CONSULTS = ("spec-conflict", "wrong-assumption", "missing-info", "decision-conflict")
-# A runaway rail for redesigns inside one task, not a stop rule (each must be a new revision). A starting value
-# (D-0044) until the tunables registry learns it (roadmap lifecycle/S4).
-
 
 def _redesign(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
               decision_ids: tuple[str, ...], reason: str, issues: list[dict],

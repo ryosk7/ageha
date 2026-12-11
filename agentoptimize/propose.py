@@ -74,7 +74,8 @@ def propose(report: Path | None = None) -> tuple[list[Path], list[str]]:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     model = fit.judge("propose", registry.load())
     reply = runtimes.call(model, runtimes.Request(PROMPT.format(n=tunables.value("optimizer_max_proposals"), report=report.read_text()), REPO,
-                                                  out_dir / f"{stamp}-proposer.log", schema=SCHEMA, access="read"))
+                                                  out_dir / f"{stamp}-proposer.log", schema=SCHEMA, access="read",
+                                                  timeout_s=fit.agent_timeout_s()))
     proposals = (reply.structured or {}).get("proposals") or []
     written, rejected = [], []
     for p in proposals[:tunables.value("optimizer_max_proposals")]:
