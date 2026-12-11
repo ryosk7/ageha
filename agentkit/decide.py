@@ -74,12 +74,26 @@ NEXT_STEP_STATES = ("running", "stale", "needs_human", "contract_rejected", "not
                     "merged", "discarded", "error", "consult", "intent")
 
 
+# Who acts next on a task in each state (roadmap process/S7): nothing should wait for someone to notice.
+# architect: the spec or the design must change; chief: the work must be split, retried or routed; person: a
+# decision only the person makes; none: nothing to do.
+OWNERS = {
+    "running": "none", "merged": "none", "discarded": "none",
+    "needs_human": "person",
+    "contract_rejected": "architect", "spec_conflict": "architect", "consult": "architect", "intent": "architect",
+    "not_fixed": "architect", "no_progress": "architect", "max_rounds": "architect",
+    "stale": "chief", "timeout": "chief", "budget": "chief", "output_cap": "chief", "interrupted": "chief",
+    "agent_error": "chief", "gate_failure": "chief", "error": "chief",
+}
+
+
 @dataclass(frozen=True)
 class Assessment:
     state: str           # one of NEXT_STEP_STATES
     next_step: str
     rounds: int
     blocking_trend: tuple[int, ...]
+    owner: str = "chief"  # OWNERS
 
 
 def next_step(state: str) -> str:
@@ -101,8 +115,8 @@ def next_step(state: str) -> str:
                        "rounds[-1].consult). Amend the spec and continue with `ageha resume ID --spec NEW_SPEC`, "
                        "or split the task"),
         "intent": say("The intent review found this is not the right change for the step (reasons in the task "
-                      "state, rounds[0].intent). Redesign the spec or the roadmap step, then continue with "
-                      "`ageha resume ID --spec NEW_SPEC`"),
+                      "state, rounds[-1].intent). Redesign the spec or the roadmap step, then continue with "
+                      "`ageha resume ID --spec NEW_SPEC`, or discard it and start a new task"),
         "timeout": say("Timed out. Look at the saved diff, split the task into smaller ones and resubmit"),
         "budget": say("The implementer used more tokens than the task budget allows. Look at the saved diff; split the task or sharpen the spec, then resubmit"),
         "output_cap": say("The implementer's output exceeded the limit. Split the task into smaller ones and resubmit"),
@@ -124,4 +138,4 @@ def assess(status: str, stop_reason: str | None, rounds: list[dict], pid_alive: 
     else:
         state = status if status in NEXT_STEP_STATES else "error"
     trend = tuple(c for c in (blocking_count(r) for r in rounds) if c is not None)
-    return Assessment(state, next_step(state), len(rounds), trend)
+    return Assessment(state, next_step(state), len(rounds), trend, OWNERS[state])

@@ -22,6 +22,8 @@ def head_lines(t: Task) -> list[str]:
     """Where the task sits and what it was held to: the lines a reviewer and the person read first."""
     c = t.context or {}
     lines = []
+    if c.get("spec_goal"):
+        lines.append(f"Spec goal: {c['spec_goal']}")
     if c.get("roadmap"):
         lines.append(f"Step: {c['roadmap']} {c.get('step', '')}".rstrip())
         lines.append(f"Purpose: {c.get('purpose', '')}")
@@ -33,7 +35,9 @@ def head_lines(t: Task) -> list[str]:
     intent = next((r["intent"] for r in t.rounds if r.get("intent")), None)
     if intent:
         lines.append(f"Intent review: {intent['verdict']}"
-                     + "".join(f"; {r['kind']}: {r['detail']}" for r in intent.get("reasons", [])))
+                     + "".join(f"; {r['kind']}: {r['detail']} ({r.get('evidence', '')})" for r in intent.get("reasons", [])))
+    elif c.get("carried_intent"):
+        lines.append(f"Intent review: {c['carried_intent']['verdict']} (in {c['carried_intent']['from']}, same spec)")
     return lines
 
 
@@ -43,7 +47,7 @@ def render(t: Task, spec_text: str = "") -> str:
     head = head_lines(t)
     if head:
         out += ["## Purpose", ""] + [f"- {x}" for x in head] + [""]
-    goal = spec_goal(spec_text)
+    goal = spec_goal(spec_text) if not (t.context or {}).get("spec_goal") else ""
     if goal:
         out += ["## Spec goal", "", goal, ""]
     consults = [(r["round"], r["consult"]) for r in t.rounds if r.get("consult")]

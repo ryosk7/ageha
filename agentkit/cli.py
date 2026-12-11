@@ -77,11 +77,14 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--base")
     r.add_argument("--mode", choices=["local", "remote"],
                    help="local: merge into the local branch; remote: through a pull request (default: remote when the repository is on GitHub and gh is signed in)")
+    budget_help = "chief's reason to run a roadmap step whose redesign budget is spent (recorded in the event log)"
+    r.add_argument("--over-budget", default="", metavar="REASON", help=budget_help)
     for name in ("approve", "discard"):
         sub.add_parser(name).add_argument("id")
     rs = sub.add_parser("resume")
     rs.add_argument("id")
     rs.add_argument("--spec", type=Path, help="amended spec (default: the task's own spec)")
+    rs.add_argument("--over-budget", default="", metavar="REASON", help=budget_help)
     sub.add_parser("status").add_argument("id", nargs="?")
     sub.add_parser("stats")
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -104,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
             rc = rexui.run_in_tab(argv[argv.index("run") + 1:], Path.cwd())
             if rc is not None:
                 return rc
-        rc = task.run(a.dir, s, a.base, a.mode)
+        rc = task.run(a.dir, s, a.base, a.mode, over_budget=a.over_budget)
         rexui.close_if_orphaned(rc)
         return rc
     if a.cmd == "approve":
@@ -128,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, specmod.SpecError) as e:
             print(f"agent-task: invalid spec: {e}", file=sys.stderr)
             return 2
-        return task.resume(a.id, s)
+        return task.resume(a.id, s, a.over_budget)
     if a.cmd == "status":
         return _status(a.id)
     return _stats()

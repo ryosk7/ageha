@@ -118,7 +118,7 @@ def check(decisions: list[Decision]) -> list[Decision]:
 def load_dir(path: Path) -> list[Decision]:
     if not path.is_dir():
         return []
-    return check([parse(f.name, f.read_text()) for f in sorted(path.glob("*.md")) if _entry(f.name)])
+    return check([parse(f.name, f.read_text()) for f in sorted(path.iterdir()) if f.is_file() and _entry(f.name)])
 
 
 def load_at(repo: Path, sha: str) -> list[Decision]:
@@ -128,7 +128,7 @@ def load_at(repo: Path, sha: str) -> list[Decision]:
     if p.returncode != 0:
         return []
     out = []
-    for name in p.stdout.split():
+    for name in p.stdout.splitlines():
         if _entry(name):
             text = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{DIR}/{name}"],
                                   capture_output=True, text=True, check=True).stdout
@@ -139,9 +139,9 @@ def load_at(repo: Path, sha: str) -> list[Decision]:
 def _entry(name: str) -> bool:
     """A decision file. Any other Markdown file there is a mistake (a typo would silently drop a decision),
     except README.md."""
-    if not name.endswith(".md") or name == "README.md":
+    if name == "README.md":
         return False
-    if not ID.match(Path(name).stem):
+    if not re.match(r"^[DP]-[0-9]{4}\.md$", name):
         raise LedgerError(f"{name}: a file in {DIR} must be named after its id (D-0001.md)")
     return True
 

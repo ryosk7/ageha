@@ -1,5 +1,5 @@
 {
-  "_comment": "Harness self-change policy. A human decides changes to what produces the verdict: the merge policy and its inputs, the verification entry points, the gates and the fakes the regression suite runs on (Makefile, evals/**, models.json and this file are judges by agentkit/policy.py already), and the user's own instructions. Everything else merges automatically after verify, the hidden acceptance checks and an independent review.",
+  "_comment": "Harness self-change policy. A human decides changes to what produces the verdict: the merge policy and its inputs, what reviewers are told and what may block (agents.py, decide.py, decisions.py, roadmap.py, prrecord.py), the verification entry points, the gates and the fakes the regression suite runs on (Makefile, evals/**, models.json and this file are judges by agentkit/policy.py already), and the user's own instructions. Everything else merges automatically after verify, the hidden acceptance checks and an independent review.",
   "human_review": [
     "agentkit/policy.py",
     "agentkit/verify.py",
@@ -10,6 +10,11 @@
     "agentkit.json",
     "hooks/*_gate.py",
     "tests/fake_*.py",
-    "instructions/**"
+    "instructions/**",
+    "agentkit/agents.py",
+    "agentkit/decide.py",
+    "agentkit/decisions.py",
+    "agentkit/roadmap.py",
+    "agentkit/prrecord.py"
   ]
 }
