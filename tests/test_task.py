@@ -286,7 +286,106 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
         argv2 = json.loads((self.fake / "argv-implement-2.json").read_text())
         self.assertIn("--resume", argv2)
-        self.assertIn("b=0 unhandled", (self.fake / "prompt-implement-2.txt").read_text())
+        prompt2 = (self.fake / "prompt-implement-2.txt").read_text()
+        self.assertIn("b=0 unhandled", prompt2)
+        self.assertNotIn("title: Add div", prompt2)  # resuming runtime gets feedback alone, not the spec again
+
+    def test_non_resuming_pinned_implementer_gets_spec_and_feedback_in_round_2(self):
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"roles": {"implement": "agy", "review": "claude"}}))
+        self.script("contract-1.json", json.dumps({"agree": True, "issues": [
+            {"kind": "advice", "criterion": "AC1", "detail": "keep zero safe"}]}))
+        self.script("agy-review-1.sh", "echo 'def div(a, b): return a // b' >> calc.py\n")
+        self.script("review-1.json", json.dumps(FAIL_REVIEW))
+        self.script("agy-review-2.sh", "echo '# handles zero' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
+        self.assertEqual(self.task_state(r)["team"]["implementer"], "agy")
+        self.assertEqual(self.calls("implement"), 0)  # default implementer was not called
+        prompt2 = (self.fake / "agy-prompt-2.txt").read_text()
+        self.assertIn("title: Add div", prompt2)
+        self.assertIn("Add div(a, b).", prompt2)
+        self.assertIn("keep zero safe", prompt2)
+        self.assertIn("b=0 unhandled", prompt2)
+        self.assertLess(prompt2.index("Add div(a, b)."), prompt2.index("b=0 unhandled"))
+
+    def test_non_resuming_implementer_gets_spec_after_verify_failure_and_no_changes(self):
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"roles": {"implement": "agy", "review": "claude"}}))
+        # round 1: no changes -> round 2: breaks verify -> round 3: fixes verify and merges
+        self.script("agy-review-2.sh", "echo 'def div(a, b): return a // b' >> calc.py; touch BROKEN\n")
+        self.script("agy-review-3.sh", "rm BROKEN\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 3), r)
+        prompt2 = (self.fake / "agy-prompt-2.txt").read_text()
+        self.assertIn("Add div(a, b).", prompt2)
+        self.assertIn("You made no changes", prompt2)
+        prompt3 = (self.fake / "agy-prompt-3.txt").read_text()
+        self.assertIn("Add div(a, b).", prompt3)
+        self.assertIn("make verify", prompt3)
+        self.assertNotIn("You made no changes", prompt3)  # round 3 gets base prompt + round 3 instruction, not round 2's
+
+    def test_non_resuming_implementer_gets_spec_after_acceptance_failure(self):
+        self.spec.write_text(
+            "---\ntitle: Add div\nallowed_paths:\n  - calc.py\nacceptance:\n  - grep -q 'handles zero' calc.py\n---\n\nAdd div(a, b).\n")
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"roles": {"implement": "agy", "review": "claude"}}))
+        self.script("agy-review-1.sh", "echo 'def div(a, b): return a // b' >> calc.py\n")
+        self.script("agy-review-2.sh", "echo '# handles zero' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
+        prompt2 = (self.fake / "agy-prompt-2.txt").read_text()
+        self.assertIn("Add div(a, b).", prompt2)
+        self.assertIn("acceptance check", prompt2)
+
+    def test_codex_pinned_implementer_runs_and_gets_spec_and_feedback_in_round_2(self):
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"roles": {"implement": "codex", "review": "claude"}}))
+        self.script("codex-review-1.sh", "echo 'def div(a, b): return a // b' >> calc.py\n")
+        self.script("review-1.json", json.dumps(FAIL_REVIEW))
+        self.script("codex-review-2.sh", "echo '# handles zero' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
+        self.assertEqual(self.task_state(r)["team"]["implementer"], "codex")
+        self.assertEqual(self.calls("implement"), 0)
+        argv1 = json.loads((self.fake / "codex-argv-1.json").read_text())
+        self.assertNotIn("--output-schema", argv1)
+        self.assertIn("workspace-write", argv1)
+        prompt2 = (self.fake / "codex-prompt-2.txt").read_text()
+        self.assertIn("title: Add div", prompt2)
+        self.assertIn("Add div(a, b).", prompt2)
+        self.assertIn("b=0 unhandled", prompt2)
+        self.assertLess(prompt2.index("Add div(a, b)."), prompt2.index("b=0 unhandled"))
+
+    def test_derived_non_resuming_implementer_without_pins_gets_spec_in_round_2(self):
+        # No `roles` pin: disabling the claude-code models derives a non-resuming implementer from traits.
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"models": {"impl": {"disabled": True}, "claude": {"disabled": True}}}))
+        # Derived team: codex (tool_use=3 > agy's 2) implements; agy (different family) reviews; codex reviews contract.
+        self.script("codex-review-1.json", json.dumps({"agree": True, "issues": []}))  # contract review
+        self.script("codex-review-2.sh", "echo 'def div(a, b): return a // b' >> calc.py\n")  # implement round 1
+        self.script("agy-review-1.json", json.dumps({"verdict": "proceed", "reasons": []}))  # intent review
+        self.script("agy-review-2.json", json.dumps(FAIL_REVIEW))  # code review round 1
+        self.script("codex-review-3.sh", "echo '# handles zero' >> calc.py\n")  # implement round 2
+        self.script("agy-review-3.json", json.dumps({"verdict": "approve", "findings": [], "previous": []}))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 2), r)
+        self.assertEqual(self.task_state(r)["team"]["implementer"], "codex")
+        prompt2 = (self.fake / "codex-prompt-3.txt").read_text()
+        self.assertIn("title: Add div", prompt2)
+        self.assertIn("Add div(a, b).", prompt2)
+        self.assertIn("b=0 unhandled", prompt2)
+
+    def test_bad_role_pin_stops_before_calling_any_model(self):
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps({"roles": {"review": "no-such-model"}}))
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("review", p.stderr)
+        self.assertIn("no-such-model", p.stderr)
+        self.assertEqual((self.calls("contract"), self.calls("implement"), self.calls("review")), (0, 0, 0))
+        self.assertFalse((self.state / "tasks").exists())
+        self.assertEqual(self.git("branch", "--list", "agent/*"), "")
 
     def test_verify_failure_is_fed_back_and_reviewer_not_called(self):
         self.script("implement-1.sh", "echo x >> calc.py; touch BROKEN\n")

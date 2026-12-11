@@ -164,7 +164,7 @@ def cmd_models(argv: list[str]) -> int:
                   name=m.name, family=m.family, reasoning=m.reasoning, calibration=m.calibration,
                   structured=m.structured, tool_use=m.tool_use, cost=m.cost, concurrency=m.concurrency)
               + (say(", stays local") if not m.egress else ""))
-    cast = fit.team(models)
+    cast = fit.team(models, registry.roles())
     second = fit.second_opinions(models, cast.reviewer, cast.implementer)
     print("\n" + say("Current cast: implementer {implementer}, spec review {contract}, code review {reviewer}, "
                      "extra reviewers {second}, council {council}",

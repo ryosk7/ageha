@@ -60,11 +60,13 @@ def main(argv: list[str]) -> int:
     if not 2 <= a.n <= 4:
         ap.error("-n must be between 2 and 4")
     from agentkit import fit, registry
-    n = fit.parallel_attempts(fit.implementer(registry.load()), a.n)
+    models, roles = registry.load(), registry.roles()
+    n = fit.parallel_attempts(fit.implementer(models, roles), a.n)
     if n < 2:
         print(say("The implementer model handles only one request at a time, so competing gains nothing "
                   "(concurrency in models.json)."), file=sys.stderr)
         return 2
+    fit.team(models, roles)
     run_argv = ["-C", a.dir, *(["--base", a.base] if a.base else []), *(["--mode", a.mode] if a.mode else []),
                 str(a.spec)]
     with ThreadPoolExecutor(max_workers=n) as pool:

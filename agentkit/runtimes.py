@@ -263,22 +263,25 @@ def _strict(schema):
 
 
 def codex_cli(model: Model, req: Request) -> Reply:
-    if req.schema is None:
-        raise AgentError("the codex-cli runtime is used for structured answers only", "unavailable")
     with tempfile.TemporaryDirectory() as tmp:
-        schema_file, last = Path(tmp) / "schema.json", Path(tmp) / "last.json"
-        schema_file.write_text(json.dumps(_strict(req.schema)))
+        last = Path(tmp) / ("last.json" if req.schema is not None else "last.txt")
         sandbox = "read-only" if req.access == "read" else "workspace-write"
         cmd = [model.command(), "exec", "--ephemeral", "-s", sandbox, "-C", str(req.cwd)]
         for d in req.add_dirs:
             cmd += ["--add-dir", str(d)]
         if model.model_id:
             cmd += ["-m", model.model_id]
-        cmd += ["--output-schema", str(schema_file), "-o", str(last), "-"]
+        if req.schema is not None:
+            schema_file = Path(tmp) / "schema.json"
+            schema_file.write_text(json.dumps(_strict(req.schema)))
+            cmd += ["--output-schema", str(schema_file)]
+        cmd += ["-o", str(last), "-"]
         p = _exec(cmd, _with_system(req), child_env())
         if p.returncode != 0 or not last.is_file():
             raise AgentError(f"{model.name} exited {p.returncode}: {(p.stderr or p.stdout).strip()[-300:]}", "unavailable")
         text = last.read_text()
+    if req.schema is None:
+        return Reply(None, text, None, str(req.log))
     try:
         return Reply(None, text, json.loads(text), str(req.log))
     except json.JSONDecodeError as e:
@@ -324,6 +327,8 @@ def _with_system(req: Request) -> Request:
 
 
 RUNTIMES = {"claude-code": claude_code, "codex-cli": codex_cli, "agy-cli": agy_cli}
+# Runtimes whose adapter honors Request.resume (continuing an earlier session in place).
+RESUMES = frozenset({"claude-code"})
 
 
 def call(model: Model, req: Request) -> Reply:
