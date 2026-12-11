@@ -20,7 +20,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import registry
+from . import registry, tunables
 
 
 @dataclass(frozen=True)
@@ -28,9 +28,11 @@ class Key:
     name: str
     default: object
     project: bool   # may differ per project
-    kind: str       # "text" | "choice" | "argv"
+    kind: str       # "text" | "choice" | "argv" | "count"
     choices: tuple[str, ...] = ()
 
+
+TUNABLE = object()  # the default is the tunable of the same name, read when the setting is (agentkit/tunables.py)
 
 KEYS = {k.name: k for k in (
     Key("language", "en", False, "text"),
@@ -39,6 +41,7 @@ KEYS = {k.name: k for k in (
     Key("extra_trailer", "", True, "text"),   # one more line under the agent's Co-authored-by, e.g. for the model
     Key("merge_mode", "auto", True, "choice", ("auto", "local", "remote")),
     Key("notify_command", [], True, "argv"),  # argv; {title} and {body} are filled in (agentkit/notify.py)
+    Key("chief_context_messages", TUNABLE, False, "count"),
 )}
 LEGACY = {"language": "language", "extra_trailer": "squash_trailer", "notify_command": "notify_command"}
 ONBOARDED = "onboarded"
@@ -117,7 +120,7 @@ def get(name: str, repo: Path | None = None):
         legacy = registry.overlay().get(LEGACY[name])
         if legacy:
             return legacy
-    return key.default
+    return tunables.value(name) if key.default is TUNABLE else key.default
 
 
 def check(name: str, value: object) -> object:
@@ -134,6 +137,18 @@ def check(name: str, value: object) -> object:
         if not isinstance(value, list) or not all(isinstance(a, str) for a in value):
             raise SettingsError(f"{name} is a list of strings")
         return value
+    if key.kind == "count":
+        if isinstance(value, bool):
+            raise SettingsError(f"{name} is a whole number of messages, 1 or more")
+        if isinstance(value, int):
+            n = value
+        elif isinstance(value, str) and value.isascii() and value.isdigit():
+            n = int(value)
+        else:
+            raise SettingsError(f"{name} is a whole number of messages, 1 or more")
+        if n < 1:
+            raise SettingsError(f"{name} is a whole number of messages, 1 or more")
+        return n
     if not isinstance(value, str):
         raise SettingsError(f"{name} is text")
     value = value.strip()

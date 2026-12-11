@@ -55,6 +55,8 @@ _ALL = (
     Tunable("pane_start_grace_s", 30, (5, 600), "time Claude Code took to start in a pane"),
     Tunable("pane_session_grace_s", 90, (10, 1800), "time a pane's first transcript took to appear"),
     Tunable("pane_gone_checks", 3, (1, 20), "failed `rex` calls in a row on a pane that was still open"),
+    # the chat (ageha/chief.py; the person's setting chief_context_messages overrides it)
+    Tunable("chief_context_messages", 30, (1, 500), "messages chief needed in its window to answer"),
     # the harness's own upkeep
     Tunable("hygiene_review_timeout_s", 1800, (60, 7200), "wall time of hygiene reviews that finished"),
     Tunable("optimizer_fetch_limit", 20000, (1000, 500000), "trace observations a week of work produces"),

@@ -241,6 +241,14 @@ def sandbox_settings(req: Request) -> dict:
     }
 
 
+def read_settings(req: Request) -> dict:
+    """Claude Code settings for a read-only call: confine reads to working directories, deny SECRET_PATHS, no hooks."""
+    return {
+        "permissions": sandbox_settings(req)["permissions"],
+        "disableAllHooks": True,
+    }
+
+
 def _port_open(port: int) -> bool:
     with socket.socket() as s:
         s.settimeout(1.0)
@@ -298,6 +306,8 @@ def _claude_code_args(model: Model, req: Request, permission_mode: str, extra_se
         cmd += ["--add-dir", str(d)]
     if req.access in ("edit", "probe"):
         cmd += ["--settings", json.dumps({**sandbox_settings(req), **(extra_settings or {})})]
+    elif req.access == "read":
+        cmd += ["--settings", json.dumps({**read_settings(req), **(extra_settings or {})})]
     if model.model_id and not model.endpoint:
         cmd += ["--model", model.model_id]
     if req.resume:
@@ -316,6 +326,8 @@ def claude_code(model: Model, req: Request) -> Reply:
         cmd += ["--json-schema", json.dumps(req.schema)]
     cmd += _claude_code_args(model, req, "acceptEdits")
     env = claude_code_env(model, req.thinking_budget, child_env())
+    if req.access == "read":
+        env.pop("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", None)
 
     def _parse(p: subprocess.CompletedProcess) -> Reply:
         lines = [line for line in p.stdout.strip().splitlines() if line.startswith("{")]
@@ -537,6 +549,9 @@ def _with_system(req: Request) -> Request:
 RUNTIMES = {"claude-code": claude_code, "codex-cli": codex_cli, "agy-cli": agy_cli}
 # Runtimes whose adapter honors Request.resume (continuing an earlier session in place).
 RESUMES = frozenset({"claude-code"})
+# Runtimes whose adapter enforces read-only for access "read": no write or command tools,
+# reads confined to working directories with credential deny rules, and no hooks.
+READ_ONLY = frozenset({"claude-code"})
 
 
 def call(model: Model, req: Request) -> Reply:

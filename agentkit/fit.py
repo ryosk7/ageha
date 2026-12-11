@@ -8,7 +8,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from . import tunables
+from . import runtimes, tunables
 from .registry import Model
 
 # What a role needs at least. Reviewing and judging need schema-valid output and strong reasoning; an
@@ -21,6 +21,7 @@ NEEDS = {
     "judge": {"reasoning": 3, "structured": 2},
     "propose": {"reasoning": 3, "structured": 2},
     "council": {"reasoning": 2, "structured": 2},
+    "chief": {"reasoning": 3, "structured": 2},
 }
 
 
@@ -29,15 +30,16 @@ class NoModel(SystemExit):
 
 
 TEAM_ROLES = ("implement", "contract", "review", "architect")
+PINNABLE_ROLES = (*TEAM_ROLES, "chief")
 
 
 def _check_roles(roles: dict[str, str] | None) -> None:
     if not roles:
         return
-    unknown = sorted(set(roles) - set(TEAM_ROLES))
+    unknown = sorted(set(roles) - set(PINNABLE_ROLES))
     if unknown:
         raise NoModel(f"ageha: unknown role pin(s) {', '.join(repr(r) for r in unknown)}; "
-                      f"valid roles: {', '.join(TEAM_ROLES)}")
+                      f"valid roles: {', '.join(PINNABLE_ROLES)}")
 
 
 def _pinned(role: str, models: dict[str, Model], roles: dict[str, str] | None) -> Model | None:
@@ -112,6 +114,46 @@ def council(models: dict[str, Model], *, private: bool = False) -> list[Model]:
     for m in sorted(able("council", models, private=private), key=_judging):
         best.setdefault(m.family, m)
     return list(best.values())
+
+
+def _merged_needs(role: str, extra: dict[str, int] | None) -> dict[str, int]:
+    merged = dict(NEEDS[role])
+    for k, v in (extra or {}).items():
+        merged[k] = max(merged[k], v) if k in merged else v
+    return merged
+
+
+def chief(models: dict[str, Model], roles: dict[str, str] | None = None,
+          bot_needs: dict[str, int] | None = None) -> Model:
+    """The chat's chief bot: a pinned roles.chief model (may have egress; must be READ_ONLY and meet both role
+    and bot needs), or else the best local (egress=False) READ_ONLY judge meeting both needs."""
+    _check_roles(roles)
+    needs = _merged_needs("chief", bot_needs)
+    if roles and "chief" in roles:
+        name = roles["chief"]
+        if not isinstance(name, str):
+            raise NoModel(f"ageha: role 'chief' is pinned to {name!r}, which is not a model name")
+        m = models.get(name)
+        if m is None:
+            raise NoModel(f"ageha: role 'chief' is pinned to {name!r}, which is unknown or disabled "
+                          f"(available: {', '.join(sorted(models)) or 'none'})")
+        if m.runtime not in runtimes.READ_ONLY:
+            raise NoModel(f"ageha: role 'chief' is pinned to {name!r}: "
+                          f"runtime {m.runtime} cannot confine chief to reading the repository")
+        missing = {k: (getattr(m, k), v) for k, v in needs.items() if getattr(m, k) < v}
+        if missing:
+            why = ", ".join(f"{k}={got} < {need}" for k, (got, need) in missing.items())
+            raise NoModel(f"ageha: role 'chief' is pinned to {name!r}, which does not meet its needs ({why})")
+        return m
+    cands = sorted(
+        (m for m in able("chief", models, private=True)
+         if m.runtime in runtimes.READ_ONLY and all(getattr(m, k) >= v for k, v in needs.items())),
+        key=_judging,
+    )
+    if not cands:
+        raise NoModel("no model that keeps the chat on this machine can take the role chief; "
+                      "pin one with roles.chief in models.local.json to choose one")
+    return cands[0]
 
 
 @dataclass(frozen=True)

@@ -83,6 +83,33 @@ class LayersTest(Base):
         settings.unset("merge_mode", root)
         self.assertEqual(settings.get("merge_mode", self.repo), "local")
 
+    def test_chief_context_messages_check_default_and_per_person(self):
+        self.assertEqual(settings.get("chief_context_messages"), 30)
+        self.assertEqual(settings.check("chief_context_messages", "5"), 5)
+        self.assertEqual(settings.check("chief_context_messages", 5), 5)
+        for bad in ("0", "-1", "abc", True, False, 2.5, 0, -3, ""):
+            with self.subTest(bad=bad), self.assertRaises(settings.SettingsError):
+                settings.check("chief_context_messages", bad)
+        with self.assertRaises(settings.SettingsError):
+            settings.set_project(settings.project_root(self.repo), {"chief_context_messages": "5"})
+        out = []
+        self.assertEqual(onboarding.main(["set", "chief_context_messages", "5"], out=out.append), 0)
+        self.assertEqual(settings.get("chief_context_messages"), 5)
+        self.assertEqual(onboarding.main(["set", "chief_context_messages", "5", "--project", "-C", str(self.repo)],
+                                         out=out.append), 2)
+        out.clear()
+        self.assertEqual(onboarding.main(["show"], out=out.append), 0)
+        self.assertTrue(any("chief_context_messages = 5" in ln for ln in out), out)
+
+    def test_chief_context_messages_default_is_the_tunable_read_when_the_setting_is(self):
+        from agentkit import tunables
+        with mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(self.base / "facts")}):
+            self.assertEqual(settings.get("chief_context_messages"), 30)
+            tunables.learn("chief_context_messages", 12, "test evidence", samples=5)
+            self.assertEqual(settings.get("chief_context_messages"), 12)  # learned after import: still seen
+            settings.set_user({"chief_context_messages": 7})
+            self.assertEqual(settings.get("chief_context_messages"), 7)  # the person's setting wins
+
 
 class UseTest(Base):
     def test_commits_are_authored_as_the_chosen_person(self):
