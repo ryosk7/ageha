@@ -123,13 +123,13 @@ def load_dir(path: Path) -> list[Decision]:
 
 def load_at(repo: Path, sha: str) -> list[Decision]:
     """The repository's ledger as of a commit (never a worktree copy an implementer could edit)."""
-    p = subprocess.run(["git", "-C", str(repo), "ls-tree", "--name-only", f"{sha}:{DIR}"],
-                       capture_output=True, text=True)
+    p = subprocess.run(["git", "-C", str(repo), "ls-tree", "-z", f"{sha}:{DIR}"], capture_output=True, text=True)
     if p.returncode != 0:
         return []
     out = []
-    for name in p.stdout.splitlines():
-        if _entry(name):
+    for item in filter(None, p.stdout.split("\0")):
+        meta, name = item.split("\t", 1)
+        if meta.split()[1] == "blob" and _entry(name):
             text = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{DIR}/{name}"],
                                   capture_output=True, text=True, check=True).stdout
             out.append(parse(name, text))
@@ -139,7 +139,7 @@ def load_at(repo: Path, sha: str) -> list[Decision]:
 def _entry(name: str) -> bool:
     """A decision file. Any other Markdown file there is a mistake (a typo would silently drop a decision),
     except README.md."""
-    if name == "README.md":
+    if name == "README.md" or name.startswith("."):  # dotfiles: .gitkeep, editor swap files
         return False
     if not re.match(r"^[DP]-[0-9]{4}\.md$", name):
         raise LedgerError(f"{name}: a file in {DIR} must be named after its id (D-0001.md)")

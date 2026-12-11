@@ -138,4 +138,7 @@ def assess(status: str, stop_reason: str | None, rounds: list[dict], pid_alive: 
     else:
         state = status if status in NEXT_STEP_STATES else "error"
     trend = tuple(c for c in (blocking_count(r) for r in rounds) if c is not None)
-    return Assessment(state, next_step(state), len(rounds), trend, OWNERS[state])
+    owner = OWNERS[state]
+    if state == "needs_human" and stop_reason in ("gate_failure", "rebase_conflict"):
+        owner = "chief"  # approved, but the base moved: handing it back with `ageha resume` is chief's job
+    return Assessment(state, next_step(state), len(rounds), trend, owner)

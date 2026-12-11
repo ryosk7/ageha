@@ -127,7 +127,8 @@ def approval_summary(t: Task) -> str:
 
 def detail(t: Task) -> str:
     a = assessment(t)
-    lines = [approval_summary(t), "  " + say("Next step: {step}", step=a.next_step)]
+    lines = [approval_summary(t), "  " + say("Next step: {step}", step=a.next_step),
+             "  " + say("Acts next: {owner}", owner=a.owner)]
     if t.final_patch:
         lines.append("  " + say("Saved patch: {path}", path=t.final_patch))
     if a.blocking_trend:

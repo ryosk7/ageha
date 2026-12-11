@@ -123,17 +123,33 @@ def _carried_review(t: Task, wt: Path, old: Task, spec: Spec, conflicts: list[st
     findings, when the spec and the base are unchanged and the carried code is exactly what was reviewed.
     Otherwise None: an amended spec, a moved base or later unreviewed work starts a fresh review."""
     reviewed = [r for r in old.rounds if r.get("review")]
-    if not reviewed or conflicts or old.base_sha != t.base_sha:
+    if reviewed:
+        findings, head = decide.open_blocking(reviewed[-1]), reviewed[-1].get("head")
+    elif old.context.get("carried_review"):  # along a resume chain: the predecessor's own carried review
+        findings, head = old.context["carried_review"]["findings"], old.context["carried_review"]["head"]
+    else:
         return None
-    old_spec = old.dir / "spec.md"
-    if not old_spec.is_file() or old_spec.read_text() != spec.raw:
+    if conflicts or old.base_sha != t.base_sha or not _same_spec(old, spec):
         return None
-    findings = decide.open_blocking(reviewed[-1])
     tip = subprocess.run(["git", "-C", old.repo, "rev-parse", "-q", "--verify", f"{old.branch}^{{commit}}"],
                          capture_output=True, text=True).stdout.strip()
-    if not findings or tip != reviewed[-1].get("head"):
+    if not findings or tip != head:
         return None
     return {"from": old.id, "head": gitutil.rev(wt, "HEAD"), "findings": findings}
+
+
+def _same_spec(old: Task, spec: Spec) -> bool:
+    f = old.dir / "spec.md"
+    return f.is_file() and f.read_text() == spec.raw
+
+
+def _carried_intent(t: Task, old: Task, spec: Spec) -> dict | None:
+    """A `proceed` intent verdict a resumed task keeps: same spec, judged against the same decisions."""
+    intent = next((r["intent"] for r in old.rounds if r.get("intent")), None) or old.context.get("carried_intent")
+    if (not intent or intent["verdict"] != "proceed" or not _same_spec(old, spec)
+            or old.context.get("decisions") != t.context.get("decisions")):
+        return None
+    return {**intent, "from": intent.get("from", old.id)}
 
 
 def _context(repo: Path, sha: str, spec: Spec) -> tuple[str, dict]:
@@ -211,14 +227,26 @@ HOLD_ENV = "AGENTKIT_HOLD"  # "1": an approved task stops as a held candidate in
 # did not merge. When a step or a roadmap has used its budget, chief must decide explicitly (cut scope, or ask
 # the person) and say so with --over-budget; review and redesign cannot loop forever.
 STEP_REDESIGNS, ROADMAP_REDESIGNS = 1, 3
-_FAILED = (Status.ESCALATED, Status.ERROR, Status.DISCARDED)
+# Stops that mean the design was wrong. Infrastructure stops (timeout, interrupted, agent_error, a rebase
+# conflict, a gate failure) are not redesigns. A task superseded by a resume keeps its stop_reason, so it counts.
+DESIGN_STOPS = frozenset({"intent", "consult", "spec_conflict", "not_fixed", "no_progress", "max_rounds"})
+
+
+def _repo_key(path: str) -> str:
+    """One repository, whichever of its worktrees a task was started from."""
+    p = subprocess.run(["git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                       capture_output=True, text=True)
+    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else path
 
 
 def redesign_budget(repo: Path, ref: str) -> str:
     """Why a new task on roadmap step `ref` is over budget ("" when it is within)."""
     name, _ = ref.split("/", 1)
-    failed = [t for t in store.all_tasks() if t.repo == str(repo) and t.rounds and t.status in _FAILED
-              and str(t.context.get("roadmap", "")).split("/", 1)[0] == name]
+    key, keys = _repo_key(str(repo)), {}
+    failed = [t for t in store.all_tasks() if t.rounds and t.stop_reason in DESIGN_STOPS
+              and t.status is not Status.MERGED
+              and str(t.context.get("roadmap", "")).split("/", 1)[0] == name
+              and keys.setdefault(t.repo, _repo_key(t.repo)) == key]
     on_step = sum(1 for t in failed if t.context.get("roadmap") == ref)
     if on_step > STEP_REDESIGNS:
         return f"step {ref} has had {on_step} tasks that implemented and did not merge (budget: {STEP_REDESIGNS} redesign)"
@@ -227,15 +255,27 @@ def redesign_budget(repo: Path, ref: str) -> str:
     return ""
 
 
+def check_budget(repo: Path, spec: Spec, resume_from: Task | None, over_budget: str) -> str:
+    """Refuse (SystemExit, before any side effect) a task whose step has spent its redesign budget, unless chief
+    gives a reason; returns what was spent, for the record. Continuing work that stopped for a reason other than
+    its design (a rebase conflict, a timeout) is not a redesign. A resume is held to the predecessor's step too,
+    so dropping `roadmap:` from an amended spec does not escape the budget."""
+    if resume_from is not None and resume_from.stop_reason not in DESIGN_STOPS:
+        return ""
+    refs = {spec.roadmap, str((resume_from.context if resume_from else {}).get("roadmap", ""))} - {""}
+    spent = "; ".join(filter(None, (redesign_budget(repo, r) for r in sorted(refs))))
+    if spent and not over_budget.strip():
+        raise SystemExit(f"agent-task: redesign budget spent: {spent}. Cut the scope explicitly or ask the person; "
+                         "to go on anyway, run again with --over-budget \"REASON\" (recorded)")
+    return spent
+
+
 def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_from: Task | None = None,
         over_budget: str = "") -> int:
     """resume_from: a stopped task whose work continues here, carried onto the base as it is now.
     over_budget: chief's stated reason to run a step whose redesign budget is spent."""
     repo = gitutil.toplevel(repo_dir)
-    spent = redesign_budget(repo, spec.roadmap) if spec.roadmap else ""
-    if spent and not over_budget.strip():
-        raise SystemExit(f"agent-task: redesign budget spent: {spent}. Cut the scope explicitly or ask the person; "
-                         "to go on anyway, run again with --over-budget \"REASON\" (recorded)")
+    spent = check_budget(repo, spec, resume_from, over_budget)
     base = base or (resume_from.base if resume_from else None) or gitutil.current_branch(repo)
     if not base:
         raise SystemExit("agent-task: repository is on a detached HEAD; pass --base")
@@ -299,14 +339,13 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         carried = _carried_review(t, wt, resume_from, spec, conflicts)
         if carried:
             t.context["carried_review"] = carried
-        old_intent = next((r["intent"] for r in resume_from.rounds if r.get("intent")), None)
-        old_spec = resume_from.dir / "spec.md"
-        if (old_intent and old_intent["verdict"] == "proceed" and old_spec.is_file()
-                and old_spec.read_text() == spec.raw):  # same spec: the purpose was already judged
-            t.context["carried_intent"] = {"from": resume_from.id, **old_intent}
+        intent = _carried_intent(t, resume_from, spec)
+        if intent:
+            t.context["carried_intent"] = intent
         t.save()
         _cleanup(resume_from, delete_branch=True)
         resume_from.finish(Status.DISCARDED, f"superseded by {t.id} (work continued there)")
+        _write_record(resume_from)
         events.append(resume_from.id, "discarded", superseded_by=t.id)
 
     pinned_by = pins.lookup(spec.raw)
@@ -441,10 +480,11 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
                                                      t.dir / "logs" / f"intent-{n}.txt", scratch, brief, context,
                                                      decision_ids)
                 tracing.annotate(output=rnd["intent"])
-            if gitutil.rev(wt, "HEAD") != rnd["head"] or not gitutil.is_clean(wt):
-                gitutil.git(wt, "reset", "-q", "--hard", rnd["head"])
+            if (gitutil.rev(wt, "HEAD") != rnd["head"] or not gitutil.is_clean(wt)
+                    or gitutil.current_branch(wt) != t.branch):
+                gitutil.git(wt, "checkout", "-q", "-f", "-B", t.branch, rnd["head"])
                 gitutil.discard_changes(wt)
-                rnd["note"] = "the intent reviewer changed the worktree; its changes were undone"
+                rnd["intent_note"] = "the intent reviewer changed the worktree; its changes were undone"
             t.save()
             events.append(t.id, "intent_reviewed", round=n, verdict=rnd["intent"]["verdict"],
                           reasons=rnd["intent"]["reasons"], advice=rnd["intent"]["advice"])
@@ -710,11 +750,12 @@ def resume(task_id: str, spec: Spec | None, over_budget: str = "") -> int:
     if old.status not in RESUMABLE or not old.branch or gitutil.git(Path(old.repo), "rev-parse", "--verify", "-q",
                                                                   f"refs/heads/{old.branch}", check=False) == "":
         raise SystemExit(f"agent-task: {task_id} ({old.status.value}) has no kept work to resume")
+    from .spec import parse
+    spec = spec or parse((old.dir / "spec.md").read_text())
+    check_budget(gitutil.toplevel(Path(old.repo)), spec, old, over_budget)  # before the old PR is closed
     if old.mode == "remote" and old.pr_url:
         _gh("pr", "close", old.pr_url, cwd=Path(old.repo), check=False)
-    from .spec import parse
-    return run(Path(old.repo), spec or parse((old.dir / "spec.md").read_text()), None, None, resume_from=old,
-               over_budget=over_budget)
+    return run(Path(old.repo), spec, None, None, resume_from=old, over_budget=over_budget)
 
 
 def recheck(task_id: str) -> int:
@@ -746,10 +787,17 @@ def reconcile_stale() -> list[str]:
     return fixed
 
 
+def _write_record(t: Task) -> None:
+    """The internal PR record, for local merges, stops and superseded tasks too (roadmap process/S5)."""
+    spec_file = t.dir / "spec.md"
+    tmp = t.dir / "record.md.tmp"
+    tmp.write_text(prrecord.render(t, spec_file.read_text() if spec_file.is_file() else "") + "\n")
+    tmp.replace(t.dir / "record.md")
+
+
 def _report(t: Task, notify: bool = True) -> int:
     rexui.finish(t)
-    spec_file = t.dir / "spec.md"  # the internal PR record, for local merges and stops too (roadmap process/S5)
-    (t.dir / "record.md").write_text(prrecord.render(t, spec_file.read_text() if spec_file.is_file() else "") + "\n")
+    _write_record(t)
     if notify and t.status in (Status.NEEDS_HUMAN, Status.ESCALATED, Status.ERROR, Status.CONTRACT_REJECTED):
         a = decide.assess(t.status.value, t.stop_reason, t.rounds, store.pid_alive(t.pid))
         notify_mod.send(f"ageha: {t.title}", a.next_step, Path(t.repo))
