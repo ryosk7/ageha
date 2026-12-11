@@ -26,6 +26,40 @@ class NoModel(SystemExit):
     pass
 
 
+TEAM_ROLES = ("implement", "contract", "review")
+
+
+def _check_roles(roles: dict[str, str] | None) -> None:
+    if not roles:
+        return
+    unknown = sorted(set(roles) - set(TEAM_ROLES))
+    if unknown:
+        raise NoModel(f"ageha: unknown role pin(s) {', '.join(repr(r) for r in unknown)}; "
+                      f"valid roles: {', '.join(TEAM_ROLES)}")
+
+
+def _pinned(role: str, models: dict[str, Model], roles: dict[str, str] | None) -> Model | None:
+    if not roles or role not in roles:
+        return None
+    name = roles[role]
+    if not isinstance(name, str):
+        raise NoModel(f"ageha: role {role!r} is pinned to {name!r}, which is not a model name")
+    m = models.get(name)
+    if m is None:
+        raise NoModel(f"ageha: role {role!r} is pinned to {name!r}, which is unknown or disabled "
+                      f"(available: {', '.join(sorted(models)) or 'none'})")
+    missing = {k: (getattr(m, k), v) for k, v in NEEDS[role].items() if getattr(m, k) < v}
+    if missing:
+        why = ", ".join(f"{k}={got} < {need}" for k, (got, need) in missing.items())
+        raise NoModel(f"ageha: role {role!r} is pinned to {name!r}, which does not meet its needs ({why})")
+    return m
+
+
+def _resolve_pins(models: dict[str, Model], roles: dict[str, str] | None) -> dict[str, Model | None]:
+    _check_roles(roles)
+    return {role: _pinned(role, models, roles) for role in TEAM_ROLES}
+
+
 def able(role: str, models: dict[str, Model], *, private: bool = False) -> list[Model]:
     """Models that meet the role's needs; private=True keeps only models whose data stays on this machine."""
     needs = NEEDS[role]
@@ -38,9 +72,13 @@ def _judging(m: Model) -> tuple:
     return (-m.reasoning, -m.calibration, -m.structured, m.cost, m.name)
 
 
-def implementer(models: dict[str, Model]) -> Model:
-    """The cheapest model that drives tools well enough; among equals the better tool user.
-    Cheap matters most here: the implementer runs every round, while review gates the result."""
+def implementer(models: dict[str, Model], roles: dict[str, str] | None = None) -> Model:
+    """The pinned implementer if given, else the cheapest model that drives tools well enough; among equals the better
+    tool user. Cheap matters most here: the implementer runs every round, while review gates the result.
+    Any explicit role pin in `roles` is validated even when only the implementer is needed."""
+    pinned = _resolve_pins(models, roles)
+    if pinned["implement"] is not None:
+        return pinned["implement"]
     cands = sorted(able("implement", models), key=lambda m: (m.cost, -m.tool_use, -m.reasoning, m.name))
     if not cands:
         raise NoModel("ageha: no model can implement (needs tool_use >= 2)")
@@ -101,7 +139,11 @@ class Team:
     reviewer: Model
 
 
-def team(models: dict[str, Model]) -> Team:
-    """The pipeline's cast for one task. The reviewer avoids the implementer's family (shared blind spots)."""
-    impl = implementer(models)
-    return Team(impl, judge("contract", models), judge("review", models, avoid_family=impl.family))
+def team(models: dict[str, Model], roles: dict[str, str] | None = None) -> Team:
+    """The pipeline's cast for one task. Explicit role pins win; unpinned roles are derived from traits
+    (the reviewer avoids the implementer's family: shared blind spots)."""
+    pinned = _resolve_pins(models, roles)
+    impl = pinned["implement"] or implementer(models)
+    contract = pinned["contract"] or judge("contract", models)
+    reviewer = pinned["review"] or judge("review", models, avoid_family=impl.family)
+    return Team(impl, contract, reviewer)

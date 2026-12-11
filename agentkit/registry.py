@@ -111,3 +111,16 @@ def aliases() -> dict[str, str]:
     """Interactive command name -> model name."""
     return {alias: m.name for m in load().values() for alias in m.aliases}
 
+
+def roles() -> dict[str, str]:
+    """Machine-local role pins from the overlay: role -> model name."""
+    raw = overlay().get("roles")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise SystemExit("ageha: overlay 'roles' must be an object mapping role names to model names")
+    bad = [k for k, v in raw.items() if not isinstance(k, str) or not isinstance(v, str)]
+    if bad:
+        raise SystemExit(f"ageha: overlay 'roles' must map role names to model names (bad: {', '.join(map(str, bad))})")
+    return dict(raw)
+

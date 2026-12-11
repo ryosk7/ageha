@@ -15,7 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, settings, store, tracing, verify, worktrees
+from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -64,6 +64,11 @@ def detect_mode(repo: Path) -> str:
         if subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0:
             return "remote"
     return "local"
+
+
+def _next_prompt(base_prompt: str, instruction: str, can_resume: bool) -> str:
+    """Runtimes that cannot resume a session get the round-1 prompt ahead of each follow-up instruction."""
+    return instruction if can_resume else f"{base_prompt}\n\n{instruction}"
 
 
 def _feedback_from_review(review: dict) -> str:
@@ -286,6 +291,8 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     over_budget: chief's stated reason to run a step whose redesign budget is spent."""
     repo = gitutil.toplevel(repo_dir)
     spent = check_budget(repo, spec, resume_from, over_budget)
+    models = registry.load()
+    cast = fit.team(models, registry.roles())
     base = base or (resume_from.base if resume_from else None) or gitutil.current_branch(repo)
     if not base:
         raise SystemExit("agent-task: repository is on a detached HEAD; pass --base")
@@ -315,7 +322,7 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
                                                    **tracing.metadata(repo=str(repo), base=base))
     previous = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        return _loop(t, spec, repo, start, scratch, resume_from)
+        return _loop(t, spec, repo, start, scratch, models, cast, resume_from)
     except Interrupted as e:
         return _stop(t, "interrupted", Status.ERROR, f"interrupted by {e}; work saved, worktree kept")
     except agents.AgentError as e:
@@ -328,7 +335,8 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
             signal.signal(s, h)
 
 
-def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_from: Task | None = None) -> int:
+def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: dict[str, registry.Model],
+          cast: fit.Team, resume_from: Task | None = None) -> int:
     made = worktrees.create(repo, t.branch, t.id, start, store.ROOT / "worktrees" / t.id)
     t.worktree, t.workmux = made.path, made.handle
     t.save()
@@ -339,8 +347,6 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     context, t.context = _context(repo, t.base_sha, spec)
     decision_ids = tuple(t.context["decisions"])
     events.append(t.id, "context_loaded", **t.context)
-    models = registry.load()
-    cast = fit.team(models)
     t.implementer = cast.implementer.name
     t.team = {"implementer": cast.implementer.name, "contract": cast.contract.name, "reviewer": cast.reviewer.name}
     conflicts: list[str] = []
@@ -380,26 +386,28 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         events.append(t.id, "stopped", reason="contract_rejected", status=t.status.value, message=t.message)
         return _report(t)
 
-    prompt = agents.brief_section(brief) + context + spec.visible
+    base_prompt = agents.brief_section(brief) + context + spec.visible
     if resume_from:
-        prompt += ("\n\nRESUMED TASK: the repository already contains your earlier work on this spec (an earlier "
-                   "run stopped: " + (resume_from.stop_reason or "stopped") + "). The spec above may have been "
-                   "amended. Continue from the current state; do not start over.")
+        base_prompt += ("\n\nRESUMED TASK: the repository already contains your earlier work on this spec (an earlier "
+                        "run stopped: " + (resume_from.stop_reason or "stopped") + "). The spec above may have been "
+                        "amended. Continue from the current state; do not start over.")
         if conflicts:
-            prompt += ("\nThe base branch moved since then. Your earlier work was carried onto it, and these files "
-                       "have conflict markers (<<<<<<< ======= >>>>>>>) to resolve first, keeping both the base's "
-                       "changes and the spec's: " + ", ".join(conflicts))
+            base_prompt += ("\nThe base branch moved since then. Your earlier work was carried onto it, and these files "
+                            "have conflict markers (<<<<<<< ======= >>>>>>>) to resolve first, keeping both the base's "
+                            "changes and the spec's: " + ", ".join(conflicts))
         stopped_intent = (resume_from.rounds[-1].get("intent") or {}) if resume_from.rounds else {}
         if resume_from.stop_reason == "intent" and stopped_intent.get("reasons"):
-            prompt += ("\nThe earlier work was stopped as not the right change for the step; redo it for the spec "
-                       "above where these reasons apply:\n" + "\n".join(
-                           f"- {r['kind']}: {r['detail']} ({r['evidence']})" for r in stopped_intent["reasons"]))
+            base_prompt += ("\nThe earlier work was stopped as not the right change for the step; redo it for the spec "
+                            "above where these reasons apply:\n" + "\n".join(
+                                f"- {r['kind']}: {r['detail']} ({r['evidence']})" for r in stopped_intent["reasons"]))
         open_ = decide.open_blocking(resume_from.rounds[-1]) if resume_from.rounds else []
         if open_:
-            prompt += "\nOpen blocking findings from the earlier run:\n" + "\n".join(
+            base_prompt += "\nOpen blocking findings from the earlier run:\n" + "\n".join(
                 f"- {f.get('summary', '')}" for f in open_)
     if t.contract["advice"]:
-        prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
+        base_prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
+    can_resume = cast.implementer.runtime in runtimes.RESUMES
+    prompt = base_prompt
     for n in range(1, MAX_ROUNDS + 1):
         rnd: dict = {"round": n}
         t.rounds.append(rnd)
@@ -409,7 +417,8 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
                            **tracing.metadata(agent=cast.implementer.name, round=n)):
             try:
                 reply = agents.implement(cast.implementer, wt, prompt, t.dir / "logs" / f"implement-{n}.txt",
-                                         resume=t.implementer_session, pane=rexui.agent_host(t))
+                                         resume=t.implementer_session if can_resume else None,
+                                         pane=rexui.agent_host(t))
             finally:
                 gitutil.commit_all(wt, f"agent-task {t.id} round {n}")  # keep partial work even when the agent fails
             tracing.annotate(output=reply.text[-4000:])
@@ -436,7 +445,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail)
-            prompt = "You made no changes to the repository. Implement the spec now."
+            prompt = _next_prompt(base_prompt, "You made no changes to the repository. Implement the spec now.", can_resume)
             continue
 
         _step(t, "verify", f"round {n}: verifying", round=n)
@@ -454,8 +463,9 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; last verify failed ({v.summary})")
-            prompt = (f"Deterministic verification `{v.label}` failed ({v.summary}). Fix the cause; do not "
-                      f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}")
+            prompt = _next_prompt(base_prompt,
+                                  f"Deterministic verification `{v.label}` failed ({v.summary}). Fix the cause; do not "
+                                  f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}", can_resume)
             continue
 
         failed = verify.acceptance(wt, spec.acceptance)
@@ -468,8 +478,10 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; acceptance failed ({failed.summary})")
-            prompt = (f"An acceptance check written by the orchestrator failed ({failed.summary}). It tests the "
-                      f"spec's behaviour; fix the implementation, not the check.\n\n--- output tail ---\n{failed.tail}")
+            prompt = _next_prompt(base_prompt,
+                                  f"An acceptance check written by the orchestrator failed ({failed.summary}). It tests the "
+                                  f"spec's behaviour; fix the implementation, not the check.\n\n--- output tail ---\n{failed.tail}",
+                                  can_resume)
             continue
         if spec.acceptance:
             events.append(t.id, "verified", round=n, ok=True, label="acceptance", summary=f"{len(spec.acceptance)} passed")
@@ -525,7 +537,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
                          f"{d.detail}; inspect {t.worktree} or {t.dir / 'final.patch'}, then revise the spec "
                          f"(new task) or `agent-task discard {t.id}`")
         _say(f"round {n}: changes requested ({decide.blocking_count(rnd)} blocking)")
-        prompt = _feedback_from_review(review)
+        prompt = _next_prompt(base_prompt, _feedback_from_review(review), can_resume)
     raise AssertionError("decide.after_round always stops at MAX_ROUNDS")  # pragma: no cover
 
 
@@ -769,6 +781,7 @@ def resume(task_id: str, spec: Spec | None, over_budget: str = "") -> int:
     from .spec import parse
     spec = spec or parse((old.dir / "spec.md").read_text())
     check_budget(gitutil.toplevel(Path(old.repo)), spec, old, over_budget)  # before the old PR is closed
+    fit.team(registry.load(), registry.roles())
     if old.mode == "remote" and old.pr_url:
         _gh("pr", "close", old.pr_url, cwd=Path(old.repo), check=False)
     return run(Path(old.repo), spec, None, None, resume_from=old, over_budget=over_budget)

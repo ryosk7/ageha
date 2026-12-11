@@ -120,7 +120,7 @@ def _probe_repo(path: Path) -> Path:
 
 def record(spec: Path, k: int, statuses: list[str]) -> None:
     from . import fit, registry
-    cast = fit.team(registry.load())
+    cast = fit.team(registry.load(), registry.roles())
     HISTORY.parent.mkdir(parents=True, exist_ok=True)
     with HISTORY.open("a") as f:
         f.write(json.dumps({"ts": time.time(), "spec": str(spec), "k": k, "statuses": statuses,
