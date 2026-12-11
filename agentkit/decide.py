@@ -71,7 +71,7 @@ def open_blocking(rnd: dict) -> list[dict]:
 # States with a next step for people (text: next_step()).
 NEXT_STEP_STATES = ("running", "stale", "needs_human", "contract_rejected", "not_fixed", "no_progress", "max_rounds",
                     "spec_conflict", "timeout", "output_cap", "budget", "interrupted", "agent_error", "gate_failure",
-                    "merged", "discarded", "error", "consult", "intent")
+                    "merged", "discarded", "error", "consult", "intent", "rebase_conflict")
 
 
 # Who acts next on a task in each state (roadmap process/S7): nothing should wait for someone to notice.
@@ -83,7 +83,7 @@ OWNERS = {
     "contract_rejected": "architect", "spec_conflict": "architect", "consult": "architect", "intent": "architect",
     "not_fixed": "architect", "no_progress": "architect", "max_rounds": "architect",
     "stale": "chief", "timeout": "chief", "budget": "chief", "output_cap": "chief", "interrupted": "chief",
-    "agent_error": "chief", "gate_failure": "chief", "error": "chief",
+    "agent_error": "chief", "gate_failure": "chief", "error": "chief", "rebase_conflict": "chief",
 }
 
 
@@ -124,6 +124,8 @@ def next_step(state: str) -> str:
         "agent_error": say("Agent error. Read the log, fix the cause and resubmit"),
         "gate_failure": say("A merge precondition broke (such as a rebase conflict). Check the change and approve "
                             "again, or resubmit"),
+        "rebase_conflict": say("Approved, but the base moved and conflicts with the change. Hand it back to the "
+                               "implementer with `ageha resume ID`"),
         "merged": say("Done"),
         "discarded": say("Discarded"),
         "error": say("Read the log to find the cause"),
@@ -138,7 +140,6 @@ def assess(status: str, stop_reason: str | None, rounds: list[dict], pid_alive: 
     else:
         state = status if status in NEXT_STEP_STATES else "error"
     trend = tuple(c for c in (blocking_count(r) for r in rounds) if c is not None)
-    owner = OWNERS[state]
-    if state == "needs_human" and stop_reason in ("gate_failure", "rebase_conflict"):
-        owner = "chief"  # approved, but the base moved: handing it back with `ageha resume` is chief's job
-    return Assessment(state, next_step(state), len(rounds), trend, owner)
+    if status == "needs_human" and stop_reason == "rebase_conflict":
+        state = "rebase_conflict"  # approved, but the base moved: handing it back is chief's job, not the person's
+    return Assessment(state, next_step(state), len(rounds), trend, OWNERS[state])

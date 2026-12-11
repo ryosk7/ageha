@@ -27,7 +27,8 @@ class SetupTest(unittest.TestCase):
         self.patches = [mock.patch.object(setup, "BIN", base / "bin"), mock.patch.dict(os.environ, env, clear=True),
                         mock.patch.object(setup, "VENV", base / "venv"),
                         mock.patch.object(setup, "SYSTEMD", base / "systemd"),
-                        mock.patch.object(setup, "SYSTEMCTL", "true")]
+                        mock.patch.object(setup, "SYSTEMCTL", "true"),
+                        mock.patch.object(setup, "ORCHESTRATOR_SETTINGS", base / "orchestrator-settings.json")]
         for p in self.patches:
             p.start()
         self.base = base
@@ -62,6 +63,21 @@ class SetupTest(unittest.TestCase):
         self.assertEqual(len(hooks["PostToolUse"]), 1)
         self.assertIn("edit_check.py", hooks["PostToolUse"][0]["hooks"][0]["command"])
         self.assertEqual(hooks["Stop"], [])  # other settings untouched
+
+    def test_the_decision_ledger_hook_goes_to_the_orchestrator_only(self):
+        orch = self.base / "orchestrator-settings.json"
+        orch.write_text(json.dumps({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": "python3 /x/hooks/hygiene_notice.py"}]},
+            {"hooks": [{"type": "command", "command": "python3 /elsewhere/hooks/decisions_notice.py"}]}]}}))
+        self.assertFalse(self.setup._decisions_hook(apply=False).ok)
+        with mock.patch.object(self.setup, "_venv", return_value=self.setup.Step("venv", True, "skipped")):
+            self.setup.run(apply=True)
+            self.setup.run(apply=True)
+        start = json.loads(orch.read_text())["hooks"]["SessionStart"]
+        self.assertEqual([h["command"] for e in start for h in e["hooks"]],
+                         ["python3 /x/hooks/hygiene_notice.py", self.setup.DECISIONS_HOOK])
+        self.assertNotIn("matcher", start[-1])  # startup, resume, clear and compact
+        self.assertNotIn("decisions_notice", json.dumps(self.settings()))  # never in an implementer's config
 
     def test_hook_from_another_checkout_is_replaced(self):
         other = {"matcher": "Edit", "hooks": [{"type": "command", "command": "python3 /elsewhere/hooks/edit_check.py"}]}

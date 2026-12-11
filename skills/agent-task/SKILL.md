@@ -21,8 +21,10 @@ the same way.
    hooks/decisions_notice.py) for the areas the change touches, and the roadmap it belongs to (`docs/roadmaps`).
    Never contradict a decision; an open question is the person's to answer. If the design needs a change of
    scope or of a decision, ask the person first and record the answer as a new decision file the same turn.
-   Give every design reviewer you consult (another vendor's CLI, a subagent) the relevant ledger entries and the
-   step's purpose as fixed constraints: a reviewer that does not know them proposes what the person ruled out.
+   Give every design reviewer you consult (another vendor's CLI, a subagent) the relevant repository ledger
+   entries and the step's purpose as fixed constraints: a reviewer that does not know them proposes what the
+   person ruled out. Personal entries (P-, in ~/.config/ageha/decisions) never go into specs, briefs, reviewer
+   prompts or repository files; state the constraint itself if a task needs it (a spec citing P-NNNN is refused).
 2. **Shared direction**: `AGENTS.md` at the repository root (written by a person, at most 80 lines) is given
    to the implementer and every reviewer, every time. In a repository without one, propose writing it first.
 3. **The spec**: Markdown outside the repository (the scratchpad, for example). The front matter is required.
@@ -74,8 +76,12 @@ the same way.
    - `4` escalated, `intent`: the intent review found it is not the right change for the step (reasons with
      evidence in `rounds[-1].intent`); no code review ran and it cannot be approved. Redesign and resume, or
      discard. Every report names an `owner` (architect, chief, person): act on yours at once.
-   - A roadmap step allows one redesign and a roadmap three. Over budget, `run` and `resume` refuse; then cut
-     the scope explicitly or ask the person, and only then go on with `--over-budget "REASON"` (recorded).
+   - A roadmap step allows one redesign and a roadmap three. A redesign is a task on the step that implemented
+     and stopped for its design (`intent`, `consult`, `spec_conflict`, `not_fixed`, `no_progress`,
+     `max_rounds`); timeouts, interruptions, agent errors and rebase conflicts do not count, and resuming such a
+     stop on the same step is never refused. Over budget, `run` and `resume` refuse before anything changes;
+     then cut the scope explicitly or ask the person, and only then go on with `--over-budget "REASON"`
+     (recorded).
    - `4` escalated, other reasons: read `stop_reason`. `not_fixed` (none of the earlier findings got fixed): split the spec or
      state the input domain. `max_rounds`: analyse the findings left. The work stays in the worktree and in
      `final.patch`. To go on, `ageha resume <id> [--spec amended spec]` (carries the work and the open findings

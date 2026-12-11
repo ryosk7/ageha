@@ -58,6 +58,10 @@ class Spec:
 
 
 def parse(text: str) -> Spec:
+    personal = re.search(r"\bP-[0-9]{4}\b", text)
+    if personal:  # a spec reaches the implementer, every reviewer and the pull request
+        raise SpecError(f"the spec cites {personal.group(0)}, a personal decision: those stay with the orchestrator "
+                        "and the person; state the constraint itself without the private entry")
     if not text.startswith("---\n"):
         raise SpecError("spec must start with a '---' YAML front matter block (title, allowed_paths)")
     end = text.find("\n---", 4)

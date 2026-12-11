@@ -115,10 +115,17 @@ def check(decisions: list[Decision]) -> list[Decision]:
     return sorted(decisions, key=lambda d: d.id)
 
 
-def load_dir(path: Path) -> list[Decision]:
+def load_dir(path: Path, personal: bool = False) -> list[Decision]:
+    """A ledger directory: a repository's (D- entries only) or, with personal, the private one (P- entries)."""
     if not path.is_dir():
         return []
-    return check([parse(f.name, f.read_text()) for f in sorted(path.iterdir()) if f.is_file() and _entry(f.name)])
+    out = []
+    for f in sorted(path.iterdir()):
+        if f.is_symlink() and _entry(f.name, personal):
+            raise LedgerError(f"{f.name}: a decision must be a file, not a link")
+        if f.is_file() and _entry(f.name, personal):
+            out.append(parse(f.name, f.read_text()))
+    return check(out)
 
 
 def load_at(repo: Path, sha: str) -> list[Decision]:
@@ -129,20 +136,28 @@ def load_at(repo: Path, sha: str) -> list[Decision]:
     out = []
     for item in filter(None, p.stdout.split("\0")):
         meta, name = item.split("\t", 1)
-        if meta.split()[1] == "blob" and _entry(name):
+        mode, kind = meta.split()[:2]
+        if kind == "blob" and _entry(name):
+            if mode == "120000":
+                raise LedgerError(f"{name}: a decision must be a file, not a link")
             text = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{DIR}/{name}"],
                                   capture_output=True, text=True, check=True).stdout
             out.append(parse(name, text))
     return check(out)
 
 
-def _entry(name: str) -> bool:
-    """A decision file. Any other Markdown file there is a mistake (a typo would silently drop a decision),
-    except README.md."""
+def _entry(name: str, personal: bool = False) -> bool:
+    """A decision file. Any other file there is a mistake (a typo would silently drop a decision), except
+    README.md and dotfiles. A repository holds only D- entries: a personal P- entry copied into one would be
+    committed and sent to every task role."""
     if name == "README.md" or name.startswith("."):  # dotfiles: .gitkeep, editor swap files
         return False
-    if not re.match(r"^[DP]-[0-9]{4}\.md$", name):
-        raise LedgerError(f"{name}: a file in {DIR} must be named after its id (D-0001.md)")
+    prefix = "P" if personal else "D"
+    if not re.match(rf"^{prefix}-[0-9]{{4}}\.md$", name):
+        where = "the personal ledger" if personal else DIR
+        raise LedgerError(f"{name}: a file in {where} must be named after its id ({prefix}-0001.md)"
+                          + ("" if personal or not name.startswith("P-") else
+                             "; personal entries belong in ~/.config/ageha/decisions, never in a repository"))
     return True
 
 
