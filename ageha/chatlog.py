@@ -57,8 +57,8 @@ def _check_conversation(conversation) -> None:
 
 
 def _check_bot(bot) -> None:
-    if not isinstance(bot, str) or not BOT_RE.fullmatch(bot):
-        raise ChatLogError(f"bot name must match [a-z][a-z0-9-]{{0,23}}, got {bot!r}")
+    if not isinstance(bot, str) or bot == "you" or not BOT_RE.fullmatch(bot):
+        raise ChatLogError(f"bot name must match [a-z][a-z0-9-]{{0,23}} and not be 'you', got {bot!r}")
 
 
 def _check_author(author) -> None:

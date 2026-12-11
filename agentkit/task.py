@@ -618,12 +618,12 @@ def _prepare(t: Task, spec: Spec, onto: str) -> list[str]:
     return policy.human_review_reasons(ch, gitutil.diff(wt, onto), spec.allowed_paths, extra)
 
 
-def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
+def _finalize(t: Task, spec: Spec, approved_by_human: bool, report: bool = True) -> int:
     repo = Path(t.repo)
     _step(t, "merge", f"merge gate: rebase onto {t.base}, verify, policy")
     try:
         if t.mode == "remote":
-            return _finalize_remote(t, spec, approved_by_human)
+            return _finalize_remote(t, spec, approved_by_human, report=report)
         onto = gitutil.rev(repo, t.base)
         reasons = _prepare(t, spec, onto) + _unavailable_reasons(t)
         t.human_reasons = reasons
@@ -631,7 +631,7 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
             t.status, t.message = Status.NEEDS_HUMAN, "verified and approved by the reviewer; policy requires a human"
             t.save()
             events.append(t.id, "needs_human", reasons=reasons)
-            return _report(t)
+            return _report(t, report=report)
         head = gitutil.rev(Path(t.worktree), "HEAD")
         checkout = gitutil.worktree_for_branch(repo, t.base)
         if checkout is not None:
@@ -652,12 +652,12 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
                 f"approved, but {t.base} moved and conflicts with this change: hand it back to the implementer with `ageha resume {t.id}`"
             t.save()
             events.append(t.id, "needs_human", reasons=[str(e)], gate_failure=True)
-            return _report(t, notify=False)  # the person is at the terminal: no notification, nothing waits on it
+            return _report(t, notify=False, report=report)  # the person is at the terminal: no notification, nothing waits on it
         if _resumed_after_conflict(t):  # the base keeps moving under the resumed work: stop instead of chasing it
             t.status, t.message = Status.NEEDS_HUMAN, str(e)
             t.save()
             events.append(t.id, "needs_human", reasons=[str(e)], gate_failure=True)
-            return _report(t)
+            return _report(t, report=report)
         t.finish(Status.ERROR, f"{e}; the implementer resolves it in a resumed task")
         events.append(t.id, "stopped", reason="rebase_conflict", status="error", message=t.message)
         rexui.finish(t)
@@ -667,14 +667,14 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool) -> int:
         t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, str(e), "gate_failure"
         t.save()
         events.append(t.id, "needs_human", reasons=[str(e)], gate_failure=True)
-    return _report(t)
+    return _report(t, report=report)
 
 
 def _resumed_after_conflict(t: Task) -> bool:
     return bool(t.resumed_from) and store.load(t.resumed_from).stop_reason == "rebase_conflict"
 
 
-def _finalize_remote(t: Task, spec: Spec, approved_by_human: bool) -> int:
+def _finalize_remote(t: Task, spec: Spec, approved_by_human: bool, report: bool = True) -> int:
     """Merge through a pull request on the remote (GitHub, via gh): push, open the PR, wait for CI, squash-merge."""
     wt, repo = Path(t.worktree), Path(t.repo)
     gitutil.git(wt, "fetch", "-q", "origin", t.base)
@@ -691,7 +691,7 @@ def _finalize_remote(t: Task, spec: Spec, approved_by_human: bool) -> int:
         t.status, t.message = Status.NEEDS_HUMAN, f"PR open, policy requires a human: {t.pr_url}"
         t.save()
         events.append(t.id, "needs_human", reasons=t.human_reasons, pr=t.pr_url)
-        return _report(t)
+        return _report(t, report=report)
     _step(t, "ci", f"waiting for CI on {t.pr_url} ...", pr=t.pr_url)
     checks = _gh("pr", "checks", t.pr_url, "--watch", "--interval", "20", cwd=wt, check=False)
     if checks.returncode != 0 and "no checks reported" not in (checks.stderr + checks.stdout):
@@ -704,7 +704,7 @@ def _finalize_remote(t: Task, spec: Spec, approved_by_human: bool) -> int:
     t.finish(Status.MERGED, f"merged {t.pr_url}" + (" (human-approved)" if approved_by_human else ""))
     events.append(t.id, "merged", commit=t.merge_commit, pr=t.pr_url, human=approved_by_human)
     _sync_local(t)
-    return _report(t)
+    return _report(t, report=report)
 
 
 def _sync_local(t: Task) -> None:
@@ -733,7 +733,7 @@ def _pr_body(t: Task) -> str:
 
 # ---------------------------------------------------------------- human actions
 
-def approve(task_id: str, via: str = "terminal") -> int:
+def approve(task_id: str, via: str = "terminal", report: bool = True) -> int:
     # The human check is here, at the merge entry point, so every approval path goes through it.
     # A refusal opens no tracing root and records nothing: it comes before store.load.
     if via not in human.CHANNELS:
@@ -749,7 +749,7 @@ def approve(task_id: str, via: str = "terminal") -> int:
     from .spec import parse
     tracing.begin(t.id, t.title, t.mode).open_root("agent-task approve", "chain")
     events.append(t.id, "approved", via=via)
-    return _finalize(t, parse((t.dir / "spec.md").read_text()), approved_by_human=True)
+    return _finalize(t, parse((t.dir / "spec.md").read_text()), approved_by_human=True, report=report)
 
 
 def discard(task_id: str) -> int:
@@ -824,7 +824,7 @@ def _write_record(t: Task) -> None:
     tmp.replace(t.dir / "record.md")
 
 
-def _report(t: Task, notify: bool = True) -> int:
+def _report(t: Task, notify: bool = True, report: bool = True) -> int:
     rexui.finish(t)
     _write_record(t)
     if notify and t.status in (Status.NEEDS_HUMAN, Status.ESCALATED, Status.ERROR, Status.CONTRACT_REJECTED):
@@ -846,6 +846,7 @@ def _report(t: Task, notify: bool = True) -> int:
                        "stop_reason": t.stop_reason, "final_patch": t.final_patch,
                        "state": str(t.dir / "task.json"), "record": str(t.dir / "record.md")},
                       indent=2, ensure_ascii=False)
-    print(text)
+    if report:
+        print(text)
     rexui.write_report(t.status.value, EXIT[t.status], text)
     return EXIT[t.status]
