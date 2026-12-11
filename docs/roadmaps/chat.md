@@ -32,3 +32,9 @@ purpose: A rotating 3D swallowtail emblem and per-bot animated avatars that show
 ### S6: The rest of the roster and user-made bots
 status: todo
 purpose: scout, architect, critic, builder and judge take part; the person can make their own bots.
+
+### S7: Every model's work is seen as it happens
+status: todo
+purpose: Every runtime streams its actions (edits, commands, thoughts, replies) into the task's logs as it works,
+  and the dashboard and the chat show who is doing what, live, for every model; the final result is unchanged.
+  Comes before S4 (D-0048).
