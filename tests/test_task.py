@@ -1055,7 +1055,7 @@ class SpecRepairTest(RepoFixture):
         self.assertEqual(self.calls("intent"), 1)
         (self.state / "contract-accepted.json").unlink()  # the same spec is reviewed again
         self.script("contract-2.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
-        self.amend(1)
+        self.amend(2)  # architect call 1 was the first run's (refused) answer to its spec conflict
         self.script("contract-3.json", json.dumps({"agree": True, "issues": [], "previous": [
             {"id": "C1", "status": "resolved", "evidence": "ok"}]}))
         p = subprocess.run([str(AGENT_TASK), "resume", first["task"]], capture_output=True, text=True, env=self.env)
@@ -1073,6 +1073,76 @@ class SpecRepairTest(RepoFixture):
         p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env,
                            cwd=str(Path(__file__).resolve().parent.parent))
         self.assertIn("stopped at the spec review", p.stderr)
+
+
+class InTaskRedesignTest(RepoFixture):
+    """Roadmap lifecycle/S2: a consult, an intent redesign or a spec conflict goes to the architect; after the
+    amendment passes the contract review, the implementer continues in the same task and worktree."""
+
+    BODY = "Add div(a, b).\n\n## Out of scope\nNegative divisors.\n"
+    RESOLVED = {"agree": True, "issues": []}
+
+    def amend(self, n, body=None):
+        self.script(f"codex-architect-{n}.json", json.dumps(
+            {"allowed_paths": ["calc.py", "test_calc.py"], "body": body or self.BODY,
+             "answers": [{"id": "D1", "how": "negative divisors are out of scope"}]}))
+
+    def result_json(self, text):
+        return json.dumps({"type": "result", "is_error": False, "session_id": "s", "result": text})
+
+    def test_a_consult_is_answered_by_the_architect_and_the_work_goes_on(self):
+        self.script("implement-1.sh", "echo 'PART = 1' >> calc.py\n")
+        self.script("implement-1.result.json", self.result_json("stopping\nCONSULT " + json.dumps(
+            {"kind": "missing-info", "evidence": "the Goal says nothing about negative divisors",
+             "proposal": "state whether negative divisors are in scope"})))
+        self.amend(1)
+        self.script("implement-2.sh", "echo 'REST = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertIn("PART = 1", (self.repo / "calc.py").read_text())  # round 1's work was kept
+        self.assertIn("REST = 1", (self.repo / "calc.py").read_text())
+        prompt2 = (self.fake / "prompt-implement-2.txt").read_text()
+        self.assertIn("THE SPEC WAS AMENDED (revision 2) to answer the consult stop", prompt2)
+        self.assertIn("Negative divisors.", prompt2)
+        architect = (self.fake / "codex-prompt-1.txt").read_text()
+        self.assertIn("missing-info", architect)
+        self.assertEqual(self.calls("contract"), 2)  # the amended spec passed the contract review again
+        self.assertEqual(self.task_state(r)["rounds"][1]["revision"], 2)
+
+    def test_a_too_big_consult_still_stops_for_a_split(self):
+        self.script("implement-1.result.json", self.result_json("CONSULT " + json.dumps(
+            {"kind": "too-big", "evidence": "two modules", "proposal": "split"})))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["stop_reason"]), (4, "escalated", "consult"), r)
+        self.assertFalse((self.fake / "codex-prompt-1.txt").exists())  # the architect was not asked
+
+    def test_an_intent_redesign_is_answered_and_the_new_revision_gets_its_own_intent_review(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("intent-1.json", json.dumps({"verdict": "redesign", "reasons": [
+            {"kind": "off_purpose", "detail": "handles negative divisors nobody asked for", "evidence": "calc.py:3"}]}))
+        self.amend(1)
+        self.script("implement-2.sh", "echo 'y = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertEqual(self.calls("intent"), 2)
+
+    def test_a_spec_conflict_is_answered_and_the_next_review_starts_fresh(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
+            {**FAIL_REVIEW["findings"][0], "basis": "spec-conflict", "summary": "A versus not A"}]}))
+        self.amend(1)
+        self.script("implement-2.sh", "echo 'y = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertNotIn("FOLLOW-UP REVIEW", (self.fake / "prompt-review-2.txt").read_text())
+
+    def test_without_a_usable_amendment_the_stop_keeps_its_reason_and_message(self):
+        self.script("implement-1.result.json", self.result_json("CONSULT " + json.dumps(
+            {"kind": "spec-conflict", "evidence": "A and not A", "proposal": "drop A"})))
+        rc, r = self.run_task()  # the fake architect's default amendment is invalid
+        self.assertEqual((r["status"], r["stop_reason"]), ("escalated", "consult"), r)
+        self.assertIn("spec-conflict: drop A", r["message"])
+        self.assertIn("amendment was refused", r["message"])
 
 
 class ContractNormalizationTest(unittest.TestCase):

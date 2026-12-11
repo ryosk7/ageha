@@ -111,13 +111,13 @@ def next_step(state: str) -> str:
         "no_progress": say("The findings did not decrease. Split the spec, or describe the input domain more fully, "
                            "and resubmit as a new task"),
         "max_rounds": say("Read the open findings, then fix the spec and resubmit as a new task, or discard"),
-        "spec_conflict": say("The spec contradicts itself (see the findings). Redesign the spec, then continue the "
-                             "saved work with `ageha resume ID --spec NEW_SPEC`"),
+        "spec_conflict": say("The spec contradicts itself (see the findings) and the architect could not amend it. "
+                             "Redesign the spec, then continue the saved work with `ageha resume ID --spec NEW_SPEC`"),
         "consult": say("The implementer stopped to consult (its evidence and proposal are in the task state, "
-                       "rounds[-1].consult). Amend the spec and continue with `ageha resume ID --spec NEW_SPEC`, "
-                       "or split the task"),
+                       "rounds[-1].consult), and the architect could not answer it (or it asks for a split). Amend "
+                       "the spec and continue with `ageha resume ID --spec NEW_SPEC`, or split the task"),
         "intent": say("The intent review found this is not the right change for the step (reasons in the task "
-                      "state, rounds[-1].intent). Redesign the spec or the roadmap step, then continue with "
+                      "state, rounds[-1].intent) and the architect could not amend the spec. Redesign the spec or the roadmap step, then continue with "
                       "`ageha resume ID --spec NEW_SPEC`, or discard it and start a new task"),
         "timeout": say("Timed out. Look at the saved diff, split the task into smaller ones and resubmit"),
         "budget": say("The implementer used more tokens than the task budget allows. Look at the saved diff; split the task or sharpen the spec, then resubmit"),

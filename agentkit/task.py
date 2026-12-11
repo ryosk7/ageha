@@ -1,8 +1,8 @@
 """The agent-task loop: contract review -> implement -> verify -> adversarial review -> merge gate -> merge.
 
 Exit codes of `run` / `approve`: 0 merged, 3 needs a human (verified, policy says ask),
-4 escalated (no clean review within MAX_ROUNDS, or a spec the architect could not get accepted: stop_reason
-contract_rejected), 1 error. Status 5 (contract rejected) is no longer produced; old records may carry it.
+4 escalated (no clean review within MAX_ROUNDS rounds of one spec revision, a design stop the architect could
+not answer, or a spec it could not get accepted: stop_reason contract_rejected), 1 error. Status 5 (contract rejected) is no longer produced; old records may carry it.
 """
 
 from __future__ import annotations
@@ -400,10 +400,34 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         base_prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
     can_resume = cast.implementer.runtime in runtimes.RESUMES
     prompt = base_prompt
-    for n in range(1, MAX_ROUNDS + 1):
-        rnd: dict = {"round": n}
+    n = 0
+
+    def redesigned(reason: str, issues: list[dict], stop: tuple[str, str]) -> tuple[Spec | None, int | None]:
+        """Hand a design stop to the architect (lifecycle/S2); on success the implementer continues on the new
+        revision in this worktree. Without an architect (or at the rail) the task stops as `stop` says."""
+        new, stopped = _redesign(t, spec, wt, scratch, cast, brief, context, decision_ids, reason, issues, stop[1])
+        if stopped is not None:
+            return None, stopped
+        if new is None:
+            return None, _stop(t, stop[0], Status.ESCALATED, stop[1])
+        _say(f"round {n}: {reason} answered by the architect: the spec is now revision {t.context['revision']}")
+        return new, None
+
+    def continue_on(new: Spec, reason: str) -> str:
+        nonlocal base_prompt
+        base_prompt = agents.brief_section(brief) + context + new.visible + (
+            "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
+            if t.contract["advice"] else "")
+        note = (f"THE SPEC WAS AMENDED (revision {t.context['revision']}) to answer the {reason} stop. The repository "
+                "holds your work so far: continue from it under the amended spec, which replaces the earlier one.")
+        return f"{base_prompt}\n\n{note}" if not can_resume else f"{note}\n\nAMENDED SPEC:\n{new.visible}"
+
+    while True:
+        n += 1
+        revision = t.context.get("revision", 1)
+        rnd: dict = {"round": n, "revision": revision}
         t.rounds.append(rnd)
-        _step(t, "implement", f"round {n}/{MAX_ROUNDS}: implementing ({cast.implementer.name})...", round=n,
+        _step(t, "implement", f"round {n}: implementing ({cast.implementer.name})...", round=n,
               who=[cast.implementer.name])
         with tracing.phase(f"round {n}: implement", "agent", input=prompt,
                            **tracing.metadata(agent=cast.implementer.name, round=n)):
@@ -426,14 +450,24 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         if consult is not None:
             rnd["consult"] = consult
             events.append(t.id, "consulted", round=n, kind=consult["kind"])
-            return _stop(t, "consult", Status.ESCALATED, f"{consult['kind']}: {consult['proposal']}")
+            message = f"{consult['kind']}: {consult['proposal']}"
+            if consult["kind"] not in ARCHITECT_CONSULTS:
+                return _stop(t, "consult", Status.ESCALATED, message)
+            new, stopped = redesigned("consult", [{
+                "id": "D1", "kind": consult["kind"], "criterion": "the implementer's consult", "quote": "",
+                "detail": f"{consult['evidence']} Proposal: {consult['proposal']}"}], ("consult", message))
+            if stopped is not None:
+                return stopped
+            spec, prompt = new, continue_on(new, "consult")
+            continue
         if budget and t.tokens_used > budget:
             return _stop(t, "budget", Status.ESCALATED,
                          f"the implementer used {t.tokens_used} tokens, over the task budget of {budget} "
                          f"(task_token_budget in agentkit.json); the work so far is saved")
+        rev_rounds = [r for r in t.rounds if r.get("revision", 1) == revision]
         if gitutil.rev(wt, "HEAD") == t.base_sha:
             rnd["outcome"] = "no changes"
-            d = decide.after_round(t.rounds, MAX_ROUNDS)
+            d = decide.after_round(rev_rounds, MAX_ROUNDS)
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail)
@@ -451,7 +485,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             rnd["outcome"] = "verify failed"
             t.save()
             _say(f"round {n}: {v.label} failed ({v.summary})")
-            d = decide.after_round(t.rounds, MAX_ROUNDS)
+            d = decide.after_round(rev_rounds, MAX_ROUNDS)
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; last verify failed ({v.summary})")
@@ -466,7 +500,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             t.save()
             events.append(t.id, "verified", round=n, ok=False, label="acceptance", summary=failed.summary)
             _say(f"round {n}: hidden acceptance check failed ({failed.summary})")
-            d = decide.after_round(t.rounds, MAX_ROUNDS)
+            d = decide.after_round(rev_rounds, MAX_ROUNDS)
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; acceptance failed ({failed.summary})")
@@ -484,8 +518,8 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             events.append(t.id, "verified", round=n, ok=strength.catches, label="tests on the original code",
                           summary=strength.detail)
 
-        if not any(r.get("intent") for r in t.rounds) and not t.context.get("carried_intent"):
-            # once per task, before the first code review (a resumed task with a carried review keeps its verdict)
+        if not any(r.get("intent") for r in rev_rounds) and not t.context.get("carried_intent"):
+            # once per spec revision, before its first code review (a resumed task keeps a carried verdict)
             _step(t, "intent", f"round {n}: intent review: is this the right change for the step? "
                   f"(independent {cast.reviewer.name})", round=n, who=[cast.reviewer.name])
             with tracing.phase(f"round {n}: intent review ({cast.reviewer.name})", "evaluator",
@@ -503,8 +537,16 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             events.append(t.id, "intent_reviewed", round=n, verdict=rnd["intent"]["verdict"],
                           reasons=rnd["intent"]["reasons"], advice=rnd["intent"]["advice"])
             if rnd["intent"]["verdict"] == "redesign":
-                why = "; ".join(f"{r['kind']}: {r['detail']} ({r['evidence']})" for r in rnd["intent"]["reasons"])
-                return _stop(t, "intent", Status.ESCALATED, f"not the right change for the step: {why}")
+                reasons = rnd["intent"]["reasons"]
+                why = "; ".join(f"{r['kind']}: {r['detail']} ({r['evidence']})" for r in reasons)
+                new, stopped = redesigned("intent", [
+                    {"id": f"I{i}", "kind": r["kind"], "criterion": "the intent review", "quote": "",
+                     "detail": f"{r['detail']} (evidence: {r['evidence']})"} for i, r in enumerate(reasons, 1)],
+                    ("intent", f"not the right change for the step: {why}"))
+                if stopped is not None:
+                    return stopped
+                spec, prompt = new, continue_on(new, "intent")
+                continue
         review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief, models, cast, context, decision_ids)
         rnd["review"] = review
         rnd["outcome"] = review["verdict"]
@@ -513,8 +555,20 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         events.append(t.id, "reviewed", round=n, verdict=review["verdict"], reviewers=review.get("reviewers"),
                       blocking=decide.blocking_count(rnd), findings=review["findings"],
                       unavailable=review.get("unavailable"))
-        d = decide.after_round(t.rounds, MAX_ROUNDS)
+        d = decide.after_round(rev_rounds, MAX_ROUNDS)
         events.append(t.id, "decided", round=n, action=d.action, reason=d.reason, detail=d.detail)
+        if d.action == decide.STOP and d.reason == "spec_conflict":
+            conflicts = [f for f in decide.open_blocking(rnd) if f.get("basis") == "spec-conflict"]
+            new, stopped = redesigned("spec_conflict", [
+                {"id": f"S{i}", "kind": "spec-conflict", "criterion": "the code review", "quote": "",
+                 "detail": f"{f.get('summary', '')} (evidence: {f.get('evidence', '')}; reproduction: "
+                           f"{f.get('reproduction', '')})"} for i, f in enumerate(conflicts, 1)],
+                ("spec_conflict", f"{d.detail}; inspect {t.worktree} or {t.dir / 'final.patch'}, then revise the "
+                                  f"spec (new task) or `agent-task discard {t.id}`"))
+            if stopped is not None:
+                return stopped
+            spec, prompt = new, continue_on(new, "spec conflict")
+            continue
         if d.action == decide.MERGE:
             if os.environ.get(HOLD_ENV) == "1":
                 t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, "approved candidate, held for selection", "held"
@@ -530,7 +584,6 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
                          f"(new task) or `agent-task discard {t.id}`")
         _say(f"round {n}: changes requested ({decide.blocking_count(rnd)} blocking)")
         prompt = _next_prompt(base_prompt, _feedback_from_review(review), can_resume)
-    raise AssertionError("decide.after_round always stops at MAX_ROUNDS")  # pragma: no cover
 
 
 # A runaway rail for the spec repair loop, not a stop rule: the loop stops when a pass resolves nothing. A starting
@@ -555,10 +608,9 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         return spec, None
     has_roadmap = bool(spec.roadmap)
     open_: list[dict] = []
-    seen = {pins.digest(spec.visible): 1}  # every revision's text -> its number: a repeat is an oscillation
     advice: list[str] = []
     follow_up: dict | None = None
-    revision, next_id = 1, 1
+    next_id = 1
     for n in range(1, CONTRACT_PASS_RAIL + 1):
         _step(t, "contract", f"contract review, pass {n} (independent {cast.contract.name})...",
               who=[cast.contract.name])
@@ -578,7 +630,7 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
             open_.append({**f, "id": f"C{next_id}"})
             next_id += 1
         t.contract = {"agree": not open_, "issues": [_issue_text(f) for f in open_], "advice": advice,
-                      "passes": n, "revision": revision, "findings": open_}
+                      "passes": n, "revision": t.context.get("revision", 1), "findings": open_}
         events.append(t.id, "contract_reviewed", **{k: v for k, v in t.contract.items() if k != "findings"},
                       previous=result.get("previous", []))
         t.save()
@@ -595,50 +647,90 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         if why:
             return spec, _stop(t, "contract_rejected", Status.ESCALATED,
                                f"revise the spec ({why}): " + "; ".join(t.contract["issues"]))
-        _step(t, "architect", f"architect amends the spec ({cast.architect.name})...", who=[cast.architect.name])
-        with tracing.phase("spec amendment", "agent", **tracing.metadata(architect=cast.architect.name)):
-            amendment = agents.amend_spec(cast.architect, wt, spec.visible, open_,
-                                          t.dir / "logs" / f"architect-{revision}.txt", scratch, brief, context)
-            texts = [amendment["body"], *amendment["allowed_paths"],
-                     *(str(a.get(k, "")) for a in amendment["answers"] for k in ("id", "how"))]
-            personal = specmod.cites_personal("\n".join(texts))
-            tracing.annotate(output={"refused": "cites a personal decision"} if personal else amendment)
-        if personal:  # private entries never reach a spec, a reviewer, an event or a trace; nor does the id
-            events.append(t.id, "spec_amendment_refused", revision=revision + 1,
-                          problems=["the amendment cites a personal decision"])
+        new, amended, problems = _amend(t, spec, wt, scratch, cast, brief, context, open_, "contract")
+        if problems:
             return spec, _stop(t, "contract_rejected", Status.ESCALATED,
-                               "revise the spec (the architect's amendment was refused: it cites a personal "
-                               "decision): " + "; ".join(t.contract["issues"]))
+                               "revise the spec (the architect's amendment was refused: " + "; ".join(problems)
+                               + "): " + "; ".join(t.contract["issues"]))
+        follow_up = {"n": n + 1, "issues": open_, **amended}
+        spec = new
+    raise AssertionError("the pass rail always returns")  # pragma: no cover
+
+
+def _amend(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
+           issues: list[dict], reason: str) -> tuple[Spec, dict, list[str]]:
+    """One amendment by the architect, answering `issues` (dicts with id, kind, criterion, quote, detail).
+    Returns (the new spec, {"answers", "diff", "added"}, []) once it is saved as the next revision, or
+    (spec, {}, problems) when it was refused: it cites a personal id, it is not a valid spec, it takes from the
+    task's purpose (spec.amendment_problems), or it repeats an earlier revision (the amendments oscillate).
+    Revision numbers and their digests live in t.context, so contract repair and later redesigns share them."""
+    from . import spec as specmod
+    revision = t.context.get("revision", 1)
+    seen = t.context.setdefault("revisions", {pins.digest(spec.visible): 1})
+    _step(t, "architect", f"architect amends the spec ({cast.architect.name})...", who=[cast.architect.name])
+    with tracing.phase("spec amendment", "agent", **tracing.metadata(architect=cast.architect.name, reason=reason)):
+        amendment = agents.amend_spec(cast.architect, wt, spec.visible, issues,
+                                      t.dir / "logs" / f"architect-{revision}.txt", scratch, brief, context)
+        texts = [amendment["body"], *amendment["allowed_paths"],
+                 *(str(a.get(k, "")) for a in amendment["answers"] for k in ("id", "how"))]
+        personal = specmod.cites_personal("\n".join(texts))
+        tracing.annotate(output={"refused": "cites a personal decision"} if personal else amendment)
+    if personal:  # private entries never reach a spec, a reviewer, an event or a trace; nor does the id
+        problems = ["it cites a personal decision"]
+    else:
         try:
             new = specmod.amend(spec, amendment["allowed_paths"], amendment["body"])
             problems = specmod.amendment_problems(spec, new)
         except specmod.SpecError as e:
-            new, problems = spec, [f"not a valid spec: {e}"]
-        repeated = seen.get(pins.digest(new.visible))
-        if repeated and not problems:
-            problems = [f"it repeats revision {repeated}: the amendments oscillate"]
-        if problems:
-            events.append(t.id, "spec_amendment_refused", revision=revision + 1, problems=problems)
-            return spec, _stop(t, "contract_rejected", Status.ESCALATED,
-                               "revise the spec (the architect's amendment was refused: " + "; ".join(problems)
-                               + "): " + "; ".join(t.contract["issues"]))
-        if revision == 1:
-            (t.dir / "spec-r1.md").write_text(spec.raw)
-        revision += 1
-        seen[pins.digest(new.visible)] = revision
-        (t.dir / f"spec-r{revision}.md").write_text(new.raw)
-        (t.dir / "spec.md").write_text(new.raw)
-        diff = "".join(difflib.unified_diff(spec.visible.splitlines(True), new.visible.splitlines(True),
-                                            f"spec-r{revision - 1}", f"spec-r{revision}"))
-        added = "\n".join(line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
-        events.append(t.id, "spec_amended", revision=revision, answers=amendment["answers"],
-                      spec_digest=pins.digest(new.raw), architect=cast.architect.name)
-        follow_up = {"n": n + 1, "issues": open_, "answers": amendment["answers"], "diff": diff, "added": added}
-        spec = new
-        # what was carried from a resumed task was judged against the old text: the new revision is judged afresh
-        for key in ("carried_intent", "carried_review"):
-            t.context.pop(key, None)
-    raise AssertionError("the pass rail always returns")  # pragma: no cover
+            problems = [f"not a valid spec: {e}"]
+        if not problems and pins.digest(new.visible) in seen:
+            problems = [f"it repeats revision {seen[pins.digest(new.visible)]}: the amendments oscillate"]
+    if problems:
+        events.append(t.id, "spec_amendment_refused", revision=revision + 1, problems=problems, reason=reason)
+        return spec, {}, problems
+    if not (t.dir / "spec-r1.md").exists():
+        (t.dir / "spec-r1.md").write_text(spec.raw)
+    revision += 1
+    seen[pins.digest(new.visible)] = revision
+    t.context["revision"] = revision
+    (t.dir / f"spec-r{revision}.md").write_text(new.raw)
+    (t.dir / "spec.md").write_text(new.raw)
+    diff = "".join(difflib.unified_diff(spec.visible.splitlines(True), new.visible.splitlines(True),
+                                        f"spec-r{revision - 1}", f"spec-r{revision}"))
+    added = "\n".join(line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
+    # what was carried from a resumed task was judged against the old text: the new revision is judged afresh
+    for key in ("carried_intent", "carried_review"):
+        t.context.pop(key, None)
+    t.save()
+    events.append(t.id, "spec_amended", revision=revision, answers=amendment["answers"], reason=reason,
+                  spec_digest=pins.digest(new.raw), architect=cast.architect.name)
+    return new, {"answers": amendment["answers"], "diff": diff, "added": added}, []
+
+
+# Consult kinds the architect answers by amending the spec; too-big is chief's (split the work).
+ARCHITECT_CONSULTS = ("spec-conflict", "wrong-assumption", "missing-info", "decision-conflict")
+# A runaway rail for redesigns inside one task, not a stop rule (each must be a new revision). A starting value
+# (D-0044) until the tunables registry learns it (roadmap lifecycle/S4).
+REDESIGN_RAIL = 3
+
+
+def _redesign(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
+              decision_ids: tuple[str, ...], reason: str, issues: list[dict],
+              message: str) -> tuple[Spec | None, int | None]:
+    """A stop during implementation that the architect owns (a consult, an intent redesign, a spec conflict;
+    roadmap lifecycle/S2): the architect amends the spec, the amendment passes the contract review, and the
+    implementer goes on in the same worktree. Returns (new spec, None); (None, None) when nobody can amend or the
+    rail is reached (the caller stops as before); (spec, exit code) when the task stopped on the way."""
+    done = t.context.get("redesigns", 0)
+    if cast.architect is None or done >= REDESIGN_RAIL:
+        return None, None
+    t.context["redesigns"] = done + 1
+    events.append(t.id, "redesign", reason=reason, issues=issues)
+    new, _, problems = _amend(t, spec, wt, scratch, cast, brief, context, issues, reason)
+    if problems:
+        return spec, _stop(t, reason, Status.ESCALATED,
+                           f"{message} (the architect's amendment was refused: {'; '.join(problems)})")
+    return _contract(t, new, wt, scratch, cast, brief, context, decision_ids)
 
 
 def _issue_text(f: dict) -> str:
@@ -660,7 +752,8 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
     else:
         run_reasons = []
     rnd["extra_review"] = {"ran": run_extra, "reasons": run_reasons}
-    reviewed = [r for r in t.rounds if r is not rnd and r.get("review")]
+    reviewed = [r for r in t.rounds if r is not rnd and r.get("review")
+                and r.get("revision", 1) == rnd.get("revision", 1)]  # an amended spec starts a fresh review
     follow_up = ""
     carried = t.context.get("carried_review")
     if reviewed and decide.open_blocking(reviewed[-1]):

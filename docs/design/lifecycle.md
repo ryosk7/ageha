@@ -68,8 +68,8 @@ stop rule), agent and verify timeouts, extra-review trigger, chat context window
 
 1. **S1 Spec repair inside the task**: contract findings go to the architect in the same task; grounded,
    narrowing findings with stable ids; the lost-work bug is fixed. (Largest measured waste.)
-2. **S2 Stops routed to their owner**: consult/spec_conflict/intent amend the spec and the implementer
-   continues; environment repair; retries for transient failures.
+2. **S2 Design stops answered inside the task**: consult/spec_conflict/intent amend the spec and the
+   implementer continues (environment repair and retries moved to S5).
 3. **S3 Rounds by convergence**: no fixed round limit; oscillation detection; a cost rail.
 4. **S4 Tunables**: the registry, local learned values with audit and rails, the constant lint.
 

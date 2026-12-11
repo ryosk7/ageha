@@ -44,6 +44,9 @@ Every event goes into an append-only event log (SQLite). State and the next step
    title, Goal, Guarantees and Must not (it may add to them, never remove; checked), and the review answers each
    issue as resolved or not; a later pass may block only on text the amendment changed. The loop goes on while a
    pass resolves something (2026-12-10..11: 32 of 72 tasks had ended at the spec review, one spec took 17 tasks).
+   The same holds during implementation: a consult (except `too-big`), an intent redesign and a spec conflict go
+   to the architect, the amendment passes the contract review, and the implementer continues in the same
+   worktree on the new revision (which gets its own intent review and a fresh code review).
 5. **Small tasks.** About 1-3 files, 150-300 lines, under 20 minutes; never beyond the size the implementer
    handles well (`good_diff_lines`). (A ~700-line task stopped with its findings never going down.)
 6. **Never discard work.** However a task stops, the diff is saved and the reason recorded with its type. Nothing
@@ -135,7 +138,7 @@ A model is treated the same wherever it runs. Only its traits differ, and the ha
 
 ## Event log
 `~/.local/state/agent-task/events.db`, table `events(task_id, seq, ts, type, payload)`, append-only.
-Types: `task_started`, `contract_reviewed`, `contract_pinned`, `spec_amended`, `spec_amendment_refused`,
+Types: `task_started`, `contract_reviewed`, `contract_pinned`, `spec_amended`, `spec_amendment_refused`, `redesign`,
 `implemented`, `verified`, `reviewed`, `decided`, `stopped`, `merged`, `needs_human`, `approved`, `discarded`, `synced`, `imported`. `task.json` is a copy for
 display; the log is the source of truth.
 
