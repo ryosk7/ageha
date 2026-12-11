@@ -5,7 +5,8 @@ goal: A stop that someone other than the person can resolve is resolved inside t
 ## Steps
 
 ### S1: Spec repair inside the task
-status: doing
+status: done
+pr: 23
 purpose: Contract findings go to the architect, who amends the spec as a new revision in the same task; findings
   are grounded (verbatim quotes, checked) and narrowing (later passes block only on amended text); the loop runs
   while each pass resolves something; a predecessor is retired only after its successor holds the work.
