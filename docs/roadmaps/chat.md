@@ -17,7 +17,8 @@ purpose: Bare `ageha` opens a chat over the chat log; `/approve` is handled by t
   bot), with the same summary and y/N as `ageha approve`.
 
 ### S3: chief joins the chat
-status: doing
+status: done
+pr: 35
 purpose: The chief bot answers in the chat from its folder (AGENTS.md) and hands code changes to the
   pipeline.
 
