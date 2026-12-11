@@ -35,7 +35,7 @@ def stop_label(reason: str | None, default: str | None) -> str | None:
 
 
 def step_label(kind: str) -> str:
-    return {"contract": say("spec review"), "implement": say("implement"), "verify": say("verify"),
+    return {"contract": say("spec review"), "architect": say("spec amendment"), "implement": say("implement"), "verify": say("verify"),
             "review": say("review"), "merge": say("merge"), "ci": say("CI"), "carry": say("rebase"),
             "end": say("done")}.get(kind, kind)
 

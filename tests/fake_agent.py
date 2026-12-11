@@ -6,6 +6,7 @@ Role comes from FAKE_ROLE (implement|claude). Script dir FAKE_DIR holds, per cal
   contract-<n>.json      structured output for a contract review
   review-<n>.json        structured output for a code review
   intent-<n>.json        structured output for an intent review (default: proceed)
+  architect-<n>.json     structured output for a spec amendment (default: an invalid one, which is refused)
   review-<n>.sh          optional shell run by the reviewer (e.g. to dirty the worktree)
 Missing files: implement does nothing; contract agrees; review approves.
 """
@@ -25,6 +26,8 @@ def _kind() -> str:
     schema = args[args.index("--json-schema") + 1]
     if '"agree"' in schema:
         return "contract"
+    if '"answers"' in schema:
+        return "architect"
     if '"proceed"' in schema:
         return "intent"
     if '"decision": {' in schema:  # the judge's property, not the review's basis value
@@ -59,6 +62,9 @@ if script.exists():
 if kind == "contract":
     f = d / f"contract-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {"agree": True, "issues": []}
+elif kind == "architect":
+    f = d / f"architect-{n}.json"
+    structured = json.loads(f.read_text()) if f.exists() else {"allowed_paths": [], "body": "", "answers": []}
 elif kind == "propose":
     f = d / f"propose-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {"proposals": []}

@@ -103,7 +103,9 @@ def next_step(state: str) -> str:
         "stale": say("The process that ran it is gone. Fix the record with `ageha status`, then look at the diff and "
                      "resubmit or discard"),
         "needs_human": say("Review and approve with `ageha approve`, or discard with `ageha discard`"),
-        "contract_rejected": say("Fix the spec and resubmit"),
+        "contract_rejected": say("The spec review and the architect could not agree (the open issues are in the "
+                                 "task state, contract.findings). Revise the spec and continue with `ageha resume ID "
+                                 "--spec NEW_SPEC`, or discard it"),
         "not_fixed": say("Not one blocking finding from the previous round was fixed. Review the findings and the spec, "
                          "then resubmit as a new task or decide with `ageha approve`"),
         "no_progress": say("The findings did not decrease. Split the spec, or describe the input domain more fully, "

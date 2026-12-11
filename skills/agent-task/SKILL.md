@@ -63,8 +63,14 @@ the same way.
    also gives the next step.
    - `0` merged: done. Check what was merged with `git show` before reporting (on GitHub the local branch is
      fast-forwarded too).
-   - `5` contract_rejected: only defects that name an acceptance criterion send a spec back. Fix the spec as the
-     findings say and run it again. A spec that passed once is recorded; the same text is not reviewed again.
+   - The spec review no longer ends the task: its blocking issues (each must quote the spec) go to the architect
+     model, which amends the spec inside the task (`spec-r<n>.md` keeps each revision, `spec.md` is the current
+     one), and the review checks the amendment; later passes may block only on amended text. It goes on while
+     each pass resolves an issue. A spec that passed once is recorded; the same text is not reviewed again.
+   - `4` escalated, `contract_rejected`: the architect could not get the spec accepted (a pass resolved nothing,
+     its amendment would have dropped part of the Goal, Guarantees or Must not, or no model can amend). The open
+     issues are in `contract.findings`; the branch and worktree are kept. Revise the spec yourself and
+     `ageha resume <id> --spec <amended spec>`. (Old records may still show status `5` contract_rejected.)
    - `4` escalated, `stop_reason` `spec_conflict`: a reviewer showed that the spec contradicts itself, so no
      implementation can pass. Redesign, do not retry: read the conflicting findings (both sides are in
      `evidence`), decide which requirement gives way or what replaces both, and write the amended spec. If the

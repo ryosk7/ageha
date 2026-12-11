@@ -234,12 +234,15 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual(r["status"], "merged")
         self.assertFalse(sent.exists())
 
-    def test_contract_rejection_stops_before_implementation(self):
+    def test_a_contract_the_architect_cannot_repair_stops_before_implementation_keeping_the_branch(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": ["no acceptance criteria"]}))
-        rc, r = self.run_task()
-        self.assertEqual((rc, r["status"]), (5, "contract_rejected"))
+        rc, r = self.run_task()  # the fake architect's default amendment is invalid, so it is refused
+        self.assertEqual((rc, r["status"], r["stop_reason"]), (4, "escalated", "contract_rejected"), r)
         self.assertIn("no acceptance criteria", r["message"])
+        self.assertIn("amendment was refused", r["message"])
         self.assertEqual(self.calls("implement"), 0)
+        self.assertEqual(r["owner"], "architect")
+        self.assertNotEqual(self.git("branch", "--list", f"agent/{r['task']}"), "")  # kept for `ageha resume`
 
     def test_contract_advice_does_not_block_and_reaches_implementer(self):
         self.script("contract-1.json", json.dumps({"agree": True, "issues": [
@@ -255,10 +258,10 @@ class TaskLoopTest(RepoFixture):
 
     def test_contract_blocking_issue_still_rejects_and_advice_stays_out_of_message(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": [
-            {"kind": "untestable", "criterion": "AC1", "detail": "no command verifies it"},
-            {"kind": "advice", "criterion": "AC2", "detail": "ADVICE-ONLY"}]}))
+            {"kind": "untestable", "criterion": "AC1", "quote": "Add div(a, b).", "detail": "no command verifies it"},
+            {"kind": "advice", "criterion": "AC2", "quote": "", "detail": "ADVICE-ONLY"}]}))
         rc, r = self.run_task()
-        self.assertEqual((rc, r["status"]), (5, "contract_rejected"))
+        self.assertEqual((rc, r["status"]), (4, "escalated"))
         self.assertIn("AC1", r["message"])
         self.assertNotIn("ADVICE-ONLY", r["message"])
         self.assertEqual(self.calls("implement"), 0)
@@ -271,7 +274,7 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual(schema["required"], ["agree", "issues"])
         self.assertFalse(schema["additionalProperties"])
         item = schema["properties"]["issues"]["items"]
-        self.assertEqual(item["required"], ["kind", "criterion", "detail"])
+        self.assertEqual(item["required"], ["kind", "criterion", "quote", "detail"])
         self.assertFalse(item["additionalProperties"])
         self.assertEqual(item["properties"]["kind"]["enum"],
                          ["untestable", "contradictory", "missing_for_goal", "unsafe", "decision_conflict", "advice"])
@@ -872,13 +875,112 @@ class DecideConsultTest(unittest.TestCase):
         self.assertEqual((a.state, a.next_step), ("consult", text))
 
 
+class SpecRepairTest(RepoFixture):
+    """Roadmap lifecycle/S1: the architect amends the spec inside the task; the review converges."""
+
+    ISSUE = {"kind": "untestable", "criterion": "AC1", "quote": "Add div(a, b).", "detail": "no command verifies it"}
+    BODY = "Add div(a, b).\n\n## Acceptance\n- `python3 -c 'import calc; assert calc.div(4, 2) == 2'`\n"
+
+    def amend(self, n, body=None, paths=("calc.py", "test_calc.py")):
+        self.script(f"codex-architect-{n}.json", json.dumps(
+            {"allowed_paths": list(paths), "body": body or self.BODY, "answers": [{"id": "C1", "how": "added AC"}]}))
+
+    def test_the_architect_amends_and_the_task_goes_on_to_merge(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1)
+        self.script("contract-2.json", json.dumps({"agree": True, "issues": [], "previous": [
+            {"id": "C1", "status": "resolved", "evidence": "AC added"}]}))
+        self.script("implement-1.sh", "printf 'def div(a, b):\\n    return a // b\\n' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        d = Path(r["state"]).parent
+        self.assertEqual((d / "spec-r1.md").read_text(), SPEC)
+        self.assertIn("## Acceptance", (d / "spec.md").read_text())
+        self.assertEqual((d / "spec-r2.md").read_text(), (d / "spec.md").read_text())
+        follow_up = (self.fake / "prompt-contract-2.txt").read_text()
+        self.assertIn("FOLLOW-UP CONTRACT REVIEW (pass 2)", follow_up)
+        self.assertIn("C1. untestable: AC1", follow_up)
+        self.assertIn("+## Acceptance", follow_up)
+        self.assertIn("C1: added AC", follow_up)
+        self.assertIn("## Acceptance", (self.fake / "prompt-implement-1.txt").read_text())  # builds revision 2
+        self.assertEqual(self.task_state(r)["contract"]["revision"], 2)
+
+    def test_a_pass_that_resolves_nothing_stops_with_the_branch_kept(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1)
+        self.script("contract-2.json", json.dumps({"agree": False, "issues": [], "previous": [
+            {"id": "C1", "status": "unresolved", "evidence": "still no command"}]}))
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["stop_reason"]), (4, "escalated", "contract_rejected"), r)
+        self.assertIn("resolved none of the open issues", r["message"])
+        self.assertEqual(self.calls("contract"), 2)
+        self.assertEqual(self.calls("implement"), 0)
+        self.assertTrue(Path(self.task_state(r)["worktree"]).is_dir())
+
+    def test_new_issues_on_unchanged_text_are_advice_on_a_follow_up(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1)
+        self.script("contract-2.json", json.dumps({"agree": False, "issues": [
+            {"kind": "missing_for_goal", "criterion": "Goal", "quote": "Add div(a, b).", "detail": "FRESH"}],
+            "previous": [{"id": "C1", "status": "resolved", "evidence": "ok"}]}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        self.assertIn("missing_for_goal: Goal: FRESH", self.task_state(r)["contract"]["advice"])
+
+    def test_an_amendment_that_drops_part_of_the_goal_is_refused(self):
+        self.spec.write_text(SPEC + "\n## Goal\nCallers can divide two numbers.\n")
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1, body="Add div(a, b).\n\n## Goal\nSomething else.\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (4, "escalated"), r)
+        self.assertIn("'## Goal' lost: Callers can divide two numbers.", r["message"])
+        self.assertIn("Callers can divide", (Path(r["state"]).parent / "spec.md").read_text())
+
+    def test_hidden_acceptance_commands_survive_an_amendment(self):
+        self.spec.write_text(SPEC.replace("---\n\n", "acceptance:\n  - 'true'\n---\n\n", 1))
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        self.amend(1)
+        self.script("contract-2.json", json.dumps({"agree": True, "issues": [], "previous": [
+            {"id": "C1", "status": "resolved", "evidence": "ok"}]}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        self.assertIn("acceptance:", (Path(r["state"]).parent / "spec.md").read_text())
+        self.assertNotIn("acceptance:", (self.fake / "codex-prompt-1.txt").read_text())
+
+    def test_resuming_into_a_spec_the_review_rejects_keeps_the_work(self):
+        self.script("review-1.json", json.dumps({"verdict": "request_changes", "findings": [
+            {**FAIL_REVIEW["findings"][0], "basis": "spec-conflict", "summary": "conflict"}]}))
+        self.script("implement-1.sh", "echo 'KEEP = 1' >> calc.py\n")
+        rc, first = self.run_task()
+        self.assertEqual(first["stop_reason"], "spec_conflict", first)
+        self.spec.write_text(SPEC + "Amended after the conflict.\n")  # a new spec: reviewed again
+        self.script("contract-2.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        p = subprocess.run([str(AGENT_TASK), "resume", first["task"], "--spec", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        second = json.loads(p.stdout[p.stdout.index("{\n"):])
+        self.assertEqual((second["status"], second["stop_reason"]), ("escalated", "contract_rejected"), second)
+        branch = f"agent/{second['task']}"
+        self.assertIn("KEEP = 1", self.git("show", f"{branch}:calc.py"))
+
+    def test_a_spec_stopped_task_cannot_be_approved(self):
+        self.script("contract-1.json", json.dumps({"agree": False, "issues": [self.ISSUE]}))
+        rc, r = self.run_task()
+        from agentkit import task
+        t = task.store.load  # noqa: F841  (the CLI path is what people use)
+        p = subprocess.run([str(AGENT_TASK), "approve", r["task"]], capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(p.returncode, 0)
+
+
 class ContractNormalizationTest(unittest.TestCase):
     """normalize_contract (pure function): only a named defect in an acceptance criterion blocks."""
 
     def test_advice_only_agrees_with_advice_listed(self):
         r = normalize_contract({"agree": True, "issues": [
             {"kind": "advice", "criterion": "AC1", "detail": "consider negative inputs"}]})
-        self.assertEqual(r, {"agree": True, "issues": [], "advice": ["advice: AC1: consider negative inputs"]})
+        self.assertEqual(r, {"agree": True, "issues": [], "advice": ["advice: AC1: consider negative inputs"],
+                             "findings": []})
 
     def test_untestable_with_criterion_blocks(self):
         r = normalize_contract({"agree": True, "issues": [
@@ -902,7 +1004,8 @@ class ContractNormalizationTest(unittest.TestCase):
 
     def test_legacy_string_issue_blocks(self):
         r = normalize_contract({"agree": True, "issues": ["no acceptance criteria"]})
-        self.assertEqual(r, {"agree": False, "issues": ["no acceptance criteria"], "advice": []})
+        self.assertEqual(r, {"agree": False, "issues": ["no acceptance criteria"], "advice": [], "findings": [
+            {"kind": "legacy", "criterion": "", "quote": "", "detail": "no acceptance criteria"}]})
 
     def test_null_field_renders_as_none_and_blocks(self):
         # a present key with a null value is read with str(x).strip() -> "None" (spec-literal)
@@ -914,10 +1017,11 @@ class ContractNormalizationTest(unittest.TestCase):
 
     def test_absent_fields_render_as_empty_strings(self):
         r = normalize_contract({"agree": True, "issues": [{"kind": "advice"}]})
-        self.assertEqual(r, {"agree": True, "issues": [], "advice": ["advice: : "]})
+        self.assertEqual(r, {"agree": True, "issues": [], "advice": ["advice: : "], "findings": []})
 
     def test_absent_issues_agrees(self):
-        self.assertEqual(normalize_contract({"agree": False}), {"agree": True, "issues": [], "advice": []})
+        self.assertEqual(normalize_contract({"agree": False}),
+                         {"agree": True, "issues": [], "advice": [], "findings": []})
 
     def test_model_agree_false_with_only_advice_agrees(self):
         r = normalize_contract({"agree": False, "issues": [
@@ -928,7 +1032,26 @@ class ContractNormalizationTest(unittest.TestCase):
 
     def test_non_list_issues_and_other_item_types_are_ignored(self):
         for result in ({"agree": True, "issues": "nope"}, {"agree": True, "issues": [42, None, ["x"]]}):
-            self.assertEqual(normalize_contract(result), {"agree": True, "issues": [], "advice": []})
+            self.assertEqual(normalize_contract(result), {"agree": True, "issues": [], "advice": [], "findings": []})
+
+    def test_a_blocking_issue_must_quote_the_spec_when_the_spec_is_given(self):
+        spec = "Add div(a, b) for integers."
+        quoted = {"kind": "untestable", "criterion": "AC1", "quote": "Add  div(a, b)", "detail": "d"}
+        invented = {"kind": "untestable", "criterion": "AC1", "quote": "div handles floats", "detail": "e"}
+        r = normalize_contract({"issues": [quoted, invented]}, spec_text=spec)
+        self.assertEqual(r["issues"], ["untestable: AC1: d"])
+        self.assertEqual(r["advice"], ["untestable: AC1: e"])
+        self.assertEqual(r["findings"][0]["quote"], "Add  div(a, b)")
+
+    def test_a_follow_up_blocks_only_on_text_the_amendment_added(self):
+        spec = "Add div(a, b) for integers.\nDivision by zero raises ValueError."
+        old = {"kind": "untestable", "criterion": "AC1", "quote": "Add div(a, b) for integers", "detail": "old"}
+        new = {"kind": "contradictory", "criterion": "AC2", "quote": "Division by zero raises ValueError",
+               "detail": "new"}
+        r = normalize_contract({"issues": [old, new]}, spec_text=spec,
+                               added="Division by zero raises ValueError.")
+        self.assertEqual(r["issues"], ["contradictory: AC2: new"])
+        self.assertEqual(r["advice"], ["untestable: AC1: old"])
 
     def test_contract_prompt_formats_spec_with_braces(self):
         CONTRACT_PROMPT.format(brief="", spec="x {y}")  # must not raise: the template has no stray braces

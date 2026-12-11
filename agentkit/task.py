@@ -1,11 +1,13 @@
 """The agent-task loop: contract review -> implement -> verify -> adversarial review -> merge gate -> merge.
 
 Exit codes of `run` / `approve`: 0 merged, 3 needs a human (verified, policy says ask),
-4 escalated (no clean review within MAX_ROUNDS), 5 contract rejected (revise the spec), 1 error.
+4 escalated (no clean review within MAX_ROUNDS, or a spec the architect could not get accepted: stop_reason
+contract_rejected), 1 error. Status 5 (contract rejected) is no longer produced; old records may carry it.
 """
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -348,7 +350,8 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
     decision_ids = tuple(t.context["decisions"])
     events.append(t.id, "context_loaded", **t.context)
     t.implementer = cast.implementer.name
-    t.team = {"implementer": cast.implementer.name, "contract": cast.contract.name, "reviewer": cast.reviewer.name}
+    t.team = {"implementer": cast.implementer.name, "contract": cast.contract.name, "reviewer": cast.reviewer.name,
+              "architect": cast.architect.name if cast.architect else None}
     conflicts: list[str] = []
     if resume_from:  # the earlier task's work now lives on this branch; retire the old one
         conflicts = _carry(t, wt, resume_from)
@@ -364,27 +367,9 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         _write_record(resume_from)
         events.append(resume_from.id, "discarded", superseded_by=t.id)
 
-    pinned_by = pins.lookup(spec.raw)
-    if pinned_by:
-        _say(f"contract review skipped (accepted earlier in {pinned_by})")
-        t.contract = {"agree": True, "issues": [], "advice": [], "pinned_by": pinned_by}
-        events.append(t.id, "contract_pinned", pinned_by=pinned_by)
-    else:
-        _step(t, "contract", f"contract review (independent {cast.contract.name})...", who=[cast.contract.name])
-        with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer=cast.contract.name)):
-            t.contract = agents.review_contract(cast.contract, wt, spec.visible, t.dir / "logs" / "contract.txt",
-                                                scratch, brief, context, decision_ids, bool(spec.roadmap))
-            tracing.annotate(output=t.contract)
-        events.append(t.id, "contract_reviewed", **t.contract)
-        if t.contract["agree"]:
-            pins.record(spec.raw, t.id)
-    t.save()
-    if not t.contract["agree"]:
-        _cleanup(t, delete_branch=True)
-        t.stop_reason = "contract_rejected"
-        t.finish(Status.CONTRACT_REJECTED, "revise the spec: " + "; ".join(t.contract["issues"]))
-        events.append(t.id, "stopped", reason="contract_rejected", status=t.status.value, message=t.message)
-        return _report(t)
+    spec, stopped = _contract(t, spec, wt, scratch, cast, brief, context, decision_ids)
+    if stopped is not None:
+        return stopped
 
     base_prompt = agents.brief_section(brief) + context + spec.visible
     if resume_from:
@@ -539,6 +524,101 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         _say(f"round {n}: changes requested ({decide.blocking_count(rnd)} blocking)")
         prompt = _next_prompt(base_prompt, _feedback_from_review(review), can_resume)
     raise AssertionError("decide.after_round always stops at MAX_ROUNDS")  # pragma: no cover
+
+
+# A runaway rail for the spec repair loop, not a stop rule: the loop stops when a pass resolves nothing. A starting
+# value (D-0044) until the tunables registry learns it (roadmap lifecycle/S4).
+CONTRACT_PASS_RAIL = 8
+
+
+def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
+              decision_ids: tuple[str, ...]) -> tuple[Spec, int | None]:
+    """The contract review, with spec repair inside the task (roadmap lifecycle/S1, D-0045): blocking issues go
+    to the architect, whose amendment becomes the next revision of the spec (spec.md is always the current one;
+    spec-r<n>.md keeps each). The loop continues while each follow-up pass resolves at least one open issue.
+    Returns (the accepted spec, None), or (spec, exit code) when the task stopped: escalated with its branch and
+    worktree kept, to be continued with `ageha resume ID --spec`."""
+    from . import spec as specmod
+    pinned_by = pins.lookup(spec.raw)
+    if pinned_by:
+        _say(f"contract review skipped (accepted earlier in {pinned_by})")
+        t.contract = {"agree": True, "issues": [], "advice": [], "pinned_by": pinned_by}
+        events.append(t.id, "contract_pinned", pinned_by=pinned_by)
+        t.save()
+        return spec, None
+    has_roadmap = bool(spec.roadmap)
+    open_: list[dict] = []
+    advice: list[str] = []
+    follow_up: dict | None = None
+    revision, next_id = 1, 1
+    for n in range(1, CONTRACT_PASS_RAIL + 1):
+        _step(t, "contract", f"contract review, pass {n} (independent {cast.contract.name})...",
+              who=[cast.contract.name])
+        log = t.dir / "logs" / ("contract.txt" if n == 1 else f"contract-{n}.txt")
+        with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer=cast.contract.name)):
+            result = agents.review_contract(cast.contract, wt, spec.visible, log, scratch, brief, context,
+                                            decision_ids, has_roadmap, follow_up)
+            tracing.annotate(output=result)
+        advice += result["advice"]
+        if follow_up:
+            resolved = {p["id"] for p in result.get("previous", []) if p["status"] == "resolved"}
+            progress = bool(resolved & {f["id"] for f in open_})
+            open_ = [f for f in open_ if f["id"] not in resolved]
+        else:
+            progress = True
+        for f in result["findings"]:
+            open_.append({**f, "id": f"C{next_id}"})
+            next_id += 1
+        t.contract = {"agree": not open_, "issues": [_issue_text(f) for f in open_], "advice": advice,
+                      "passes": n, "revision": revision, "findings": open_}
+        events.append(t.id, "contract_reviewed", **{k: v for k, v in t.contract.items() if k != "findings"},
+                      previous=result.get("previous", []))
+        t.save()
+        if not open_:
+            pins.record(spec.raw, t.id)
+            return spec, None
+        why = ""
+        if not progress:
+            why = "the amendment resolved none of the open issues"
+        elif cast.architect is None:
+            why = "no model can take the architect role"
+        elif n == CONTRACT_PASS_RAIL:
+            why = f"the spec was still not accepted after {n} passes"
+        if why:
+            return spec, _stop(t, "contract_rejected", Status.ESCALATED,
+                               f"revise the spec ({why}): " + "; ".join(t.contract["issues"]))
+        _step(t, "architect", f"architect amends the spec ({cast.architect.name})...", who=[cast.architect.name])
+        with tracing.phase("spec amendment", "agent", **tracing.metadata(architect=cast.architect.name)):
+            amendment = agents.amend_spec(cast.architect, wt, spec.visible, open_,
+                                          t.dir / "logs" / f"architect-{revision}.txt", scratch, brief, context)
+            tracing.annotate(output=amendment)
+        try:
+            new = specmod.amend(spec, amendment["allowed_paths"], amendment["body"])
+            problems = specmod.amendment_problems(spec, new)
+        except specmod.SpecError as e:
+            new, problems = spec, [f"not a valid spec: {e}"]
+        if problems:
+            events.append(t.id, "spec_amendment_refused", revision=revision + 1, problems=problems)
+            return spec, _stop(t, "contract_rejected", Status.ESCALATED,
+                               "revise the spec (the architect's amendment was refused: " + "; ".join(problems)
+                               + "): " + "; ".join(t.contract["issues"]))
+        if revision == 1:
+            (t.dir / "spec-r1.md").write_text(spec.raw)
+        revision += 1
+        (t.dir / f"spec-r{revision}.md").write_text(new.raw)
+        (t.dir / "spec.md").write_text(new.raw)
+        diff = "".join(difflib.unified_diff(spec.visible.splitlines(True), new.visible.splitlines(True),
+                                            f"spec-r{revision - 1}", f"spec-r{revision}"))
+        added = "\n".join(line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++"))
+        events.append(t.id, "spec_amended", revision=revision, answers=amendment["answers"],
+                      spec_digest=pins.digest(new.raw), architect=cast.architect.name)
+        follow_up = {"n": n + 1, "issues": open_, "answers": amendment["answers"], "diff": diff, "added": added}
+        spec = new
+    raise AssertionError("the pass rail always returns")  # pragma: no cover
+
+
+def _issue_text(f: dict) -> str:
+    return f["detail"] if f["kind"] == "legacy" else f"{f['kind']}: {f['criterion']}: {f['detail']}"
 
 
 def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, v, scratch: Path,
@@ -746,6 +826,9 @@ def approve(task_id: str, via: str = "terminal", report: bool = True) -> int:
     if t.stop_reason == "intent":
         raise SystemExit(f"agent-task: {task_id} was stopped before any code review (not the right change for the "
                          "step); resume it with a redesigned spec or discard it")
+    if t.stop_reason == "contract_rejected":
+        raise SystemExit(f"agent-task: {task_id} stopped at the spec review, before any implementation; resume it "
+                         "with a revised spec (`ageha resume ID --spec NEW_SPEC`) or discard it")
     from .spec import parse
     tracing.begin(t.id, t.title, t.mode).open_root("agent-task approve", "chain")
     events.append(t.id, "approved", via=via)

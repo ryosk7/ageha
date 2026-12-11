@@ -143,3 +143,55 @@ def _guarantees(body: str) -> tuple[str, ...]:
     if sections == 1 and not ids:
         raise SpecError("the '## Guarantees' section declares no guarantee ids")
     return tuple(ids)
+
+
+# ---------------------------------------------------------------- amendments (roadmap lifecycle/S1)
+
+# Sections the architect may add to but never take from: they hold what the task is for (D-0045).
+KEPT_SECTIONS = ("Goal", "Guarantees", "Must not")
+
+
+def section(body: str, heading: str) -> str:
+    """The text of the body's `## <heading>` section (up to the next `## ` line), "" when absent."""
+    out, inside = [], False
+    for line in body.splitlines():
+        if line.startswith("## "):
+            inside = line[3:].strip() == heading
+            continue
+        if inside:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.split())
+
+
+def amend(old: Spec, allowed_paths: list[str], body: str) -> Spec:
+    """The spec with the architect's allowed_paths and body; every other front matter key (title, the hidden
+    acceptance commands, roadmap, areas) is kept from `old`. SpecError when the result is not a valid spec."""
+    meta = yaml.safe_load(old.raw[4:old.raw.find("\n---", 4)]) or {}
+    meta["allowed_paths"] = list(allowed_paths)
+    head = yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)
+    return parse("---\n" + head + "---\n\n" + body.strip() + "\n")
+
+
+def amendment_problems(old: Spec, new: Spec) -> list[str]:
+    """What an amendment took away from the task's purpose: a line of a kept section that is no longer in
+    that section (whitespace-insensitive), or a declared guarantee that disappeared."""
+    problems = []
+    for name in KEPT_SECTIONS:
+        now = _norm(section(new.body, name))
+        for line in section(old.body, name).splitlines():
+            if line.strip() and _norm(line) not in now:
+                problems.append(f"'## {name}' lost: {line.strip()[:120]}")
+    lost = [g for g in old.guarantees if g not in new.guarantees]
+    if lost:
+        problems.append(f"guarantees removed: {', '.join(lost)}")
+    return problems
+
+
+def grounded(quote: str, text: str) -> bool:
+    """A finding's quote really occurs in `text` (whitespace-insensitive, at least a few words long)."""
+    q = _norm(quote)
+    return len(q) >= 8 and q in _norm(text)

@@ -43,6 +43,23 @@ class RolePinsFitTest(unittest.TestCase):
         self.assertEqual(cast.reviewer.name, "strong_c")
         self.assertEqual(cast.contract.name, "strong_a")  # unpinned contract stays the best judge
 
+    def test_the_derived_architect_avoids_the_contract_reviewers_family(self):
+        cast = fit.team(self.ms)
+        self.assertEqual(cast.contract.name, "strong_a")
+        self.assertEqual(cast.architect.name, "strong_b")  # the best judge outside f2
+
+    def test_pinned_architect_wins(self):
+        self.assertEqual(fit.team(self.ms, {"architect": "strong_a"}).architect.name, "strong_a")
+
+    def test_no_model_able_to_amend_leaves_the_architect_empty(self):
+        ms = {k: v for k, v in self.ms.items() if k in ("cheap", "weak")}
+        ms["judge"] = registry._model("judge", {"runtime": "claude-code", "family": "f9", "reasoning": 3,
+                                                "calibration": 2, "structured": 2, "tool_use": 1})
+        self.assertEqual(fit.team(ms).architect.name, "judge")  # same family is allowed when it is the only one
+        del ms["judge"]
+        with self.assertRaises(fit.NoModel):
+            fit.team(ms)  # no contract reviewer either: the cast cannot form
+
     def test_pinned_contract_wins(self):
         cast = fit.team(self.ms, {"contract": "strong_b"})
         self.assertEqual(cast.implementer.name, "cheap")
