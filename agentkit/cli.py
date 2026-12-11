@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         from . import rexui
         if rexui.available() and not os.environ.get(rexui.DETACHED):
-            return rexui.run_in_background(argv[argv.index("run") + 1:], Path.cwd())
+            return rexui.run_in_background(argv[argv.index("run"):], Path.cwd())
         return task.run(a.dir, s, a.base, a.mode, over_budget=a.over_budget)
     if a.cmd == "approve":
         # Human-in-the-loop: agents run commands without a terminal, so they cannot approve.
@@ -136,6 +136,9 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, specmod.SpecError) as e:
             print(f"agent-task: invalid spec: {e}", file=sys.stderr)
             return 2
+        from . import rexui
+        if rexui.available() and not os.environ.get(rexui.DETACHED):  # like run: in the background, followed here
+            return rexui.run_in_background(argv[argv.index("resume"):], Path.cwd())
         return task.resume(a.id, s, a.over_budget)
     if a.cmd == "status":
         return _status(a.id)

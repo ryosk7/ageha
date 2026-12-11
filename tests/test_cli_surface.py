@@ -9,6 +9,7 @@ import json
 import re
 import sys
 import tempfile
+import os
 import unittest
 import warnings
 from contextlib import redirect_stderr
@@ -85,3 +86,26 @@ class RunWithoutSpecTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackgroundInRexTest(unittest.TestCase):
+    """Inside Rex both `run` and `resume` start the pipeline in the background (D-0046), with the same argv."""
+
+    def test_resume_goes_to_the_background_with_its_arguments(self):
+        from agentkit import cli, rexui, task
+        with mock.patch.object(rexui, "available", return_value=True), \
+                mock.patch.dict(os.environ, {"AGEHA_DETACHED": ""}), \
+                mock.patch.object(rexui, "run_in_background", return_value=4) as bg, \
+                mock.patch.object(task, "resume", side_effect=AssertionError("ran in the foreground")):
+            rc = cli.main(["resume", "T1", "--over-budget", "a reason"])
+        self.assertEqual(rc, 4)
+        self.assertEqual(bg.call_args.args[0], ["resume", "T1", "--over-budget", "a reason"])
+
+    def test_in_the_background_process_resume_runs_itself(self):
+        from agentkit import cli, rexui, task
+        with mock.patch.object(rexui, "available", return_value=True), \
+                mock.patch.dict(os.environ, {"AGEHA_DETACHED": "1"}), \
+                mock.patch.object(rexui, "run_in_background", side_effect=AssertionError("recursed")), \
+                mock.patch.object(task, "resume", return_value=0) as fg:
+            self.assertEqual(cli.main(["resume", "T1"]), 0)
+        fg.assert_called_once()

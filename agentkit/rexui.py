@@ -25,6 +25,9 @@ on a terminal (in the foreground); in the background there is no terminal to rep
 from __future__ import annotations
 
 import base64
+import codecs
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -111,7 +114,7 @@ def ensure_dashboard() -> str | None:
 
 
 def run_in_background(argv: list[str], cwd: Path) -> int:
-    """Run `agent-task run ARGV` as a background process and follow it: its output is shown here as it comes, and
+    """Run `agent-task ARGV` (run or resume) as a background process and follow it: its output is shown here as it comes, and
     the run goes on if this caller ends (or is interrupted). Returns the run's exit code."""
     report = store.ROOT / "reports" / f"{uuid.uuid4().hex}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
@@ -121,16 +124,17 @@ def run_in_background(argv: list[str], cwd: Path) -> int:
     if dash:
         env[DASH_BLOCK] = dash
     with log.open("wb") as out:
-        proc = subprocess.Popen([AGENT_TASK, "run", *argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
+        proc = subprocess.Popen([AGENT_TASK, *argv], cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out,
                                 stderr=subprocess.STDOUT, start_new_session=True)
     print(f"[agent-task] running in the background (`ageha watch` shows it; its output: {log})", flush=True)
+    text = codecs.getincrementaldecoder("utf-8")(errors="replace")  # a read may end inside a character
     try:
         with log.open("rb") as f:
             while True:
                 done = proc.poll() is not None
-                chunk = f.read()
+                chunk = text.decode(f.read(), final=done)
                 if chunk:
-                    sys.stdout.write(chunk.decode(errors="replace"))
+                    sys.stdout.write(chunk)
                     sys.stdout.flush()
                 if done:
                     break
@@ -140,7 +144,7 @@ def run_in_background(argv: list[str], cwd: Path) -> int:
         return 130
     if not report.is_file():
         print(f"[agent-task] the run ended without a result; its output is in {log}", flush=True)
-        return 1
+        return proc.returncode or 1
     result = json.loads(report.read_text())
     report.unlink()
     log.unlink(missing_ok=True)  # the task keeps its own logs; this was only the stream shown above
@@ -161,45 +165,43 @@ def open_task(t: Task) -> None:
 PANE_LOCK = "implementer-pane"  # under store.ROOT: the id of the task holding the pane under the dashboard
 
 
+@contextlib.contextmanager
+def _pane_lock():
+    """Who holds the pane is read and changed only under this lock (tasks run in parallel)."""
+    store.ROOT.mkdir(parents=True, exist_ok=True)
+    with open(store.ROOT / (PANE_LOCK + ".lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield store.ROOT / PANE_LOCK
+
+
 def _claim(t: Task) -> bool:
     """Take the one implementer pane for `t`, unless a running task holds it. A holder that is no longer running
-    (it ended without releasing, it crashed) loses it."""
-    lock = store.ROOT / PANE_LOCK
-    for _ in range(2):
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            try:
-                holder = lock.read_text().strip()
-            except FileNotFoundError:
-                continue
-            if holder == t.id:
-                return True
+    (it ended without giving it back: a crash, a kill) loses it, and its pane is closed."""
+    with _pane_lock() as holder_file:
+        holder = holder_file.read_text().strip() if holder_file.exists() else ""
+        if holder and holder != t.id:
             try:
                 h = store.load(holder)
-                busy = h.status == Status.RUNNING and store.pid_alive(h.pid)
             except (OSError, ValueError, KeyError):
-                busy = False
-            if busy:
+                h = None
+            if h is not None and h.status == Status.RUNNING and store.pid_alive(h.pid):
                 return False
-            lock.unlink(missing_ok=True)
-            continue
-        os.write(fd, t.id.encode())
-        os.close(fd)
+            if h is not None and h.agent_block:
+                _rex("block", "close", h.agent_block)
+        if holder != t.id:
+            tmp = holder_file.with_suffix(".tmp")
+            tmp.write_text(t.id)
+            tmp.replace(holder_file)
         return True
-    return False
 
 
 def _release(t: Task) -> None:
-    lock = store.ROOT / PANE_LOCK
-    try:
-        mine = lock.read_text().strip() == t.id
-    except FileNotFoundError:
-        mine = False
-    if t.agent_block:
-        _rex("block", "close", t.agent_block)
-    if mine:
-        lock.unlink(missing_ok=True)
+    with _pane_lock() as holder_file:
+        mine = holder_file.exists() and holder_file.read_text().strip() == t.id
+        if t.agent_block:
+            _rex("block", "close", t.agent_block)
+        if mine:
+            holder_file.unlink()
 
 
 def agent_host(t: Task) -> panes.Host | None:
