@@ -180,6 +180,19 @@ class ImplementerPaneTest(unittest.TestCase):
         self.assertEqual(self.calls()[-1], ["block", "close", "block:impl"])
         self.assertFalse((self.base / "state" / rexui.PANE_LOCK).exists())
 
+    def test_a_pane_left_by_a_task_reconciled_outside_rex_is_reaped_later(self):
+        t = task(id="killed", status=Status.RUNNING, pid=os.getpid())
+        with mock.patch.object(Task, "save"):
+            rexui.agent_host(t).open(["impl"], Path("/w"))
+        t.pid, t.status = 999999999, Status.ERROR
+        with mock.patch.dict(os.environ, {"REX_BLOCK": ""}):
+            rexui.finish(t)  # reconciled where Rex cannot be reached: nothing closed
+        self.assertNotEqual(self.calls()[-1], ["block", "close", "block:impl"])
+        with mock.patch.object(rexui.store, "load", return_value=t):
+            rexui.reap()  # later, in Rex (ageha status, or the next run)
+        self.assertEqual(self.calls()[-1], ["block", "close", "block:impl"])
+        self.assertFalse((self.base / "state" / rexui.PANE_LOCK).exists())
+
     def test_a_task_that_never_had_the_pane_touches_nothing(self):
         rexui.finish(task(status=Status.MERGED, pid=os.getpid()))
         self.assertEqual(list((self.base / "state").iterdir()), [])

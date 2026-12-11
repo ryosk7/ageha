@@ -1021,6 +1021,7 @@ def reconcile_stale() -> list[str]:
                           final_patch=t.final_patch, reconciled=True)
             rexui.finish(t)
             fixed.append(t.id)
+    rexui.reap()  # a pane whose task was reconciled earlier where Rex could not be reached
     return fixed
 
 
