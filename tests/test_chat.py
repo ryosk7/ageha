@@ -1,11 +1,13 @@
 """Minimal chat screen over the chat log (ageha/chat.py) and in-chat /approve."""
 
 import fcntl
+import hashlib
 import io
 import json
 import os
 import pty
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -21,9 +23,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from test_ageha import AGEHA, AgehaFixture  # noqa: E402
+from test_chief import ChiefFixture, VALID_SPEC, _init_repo  # noqa: E402
 from test_task import fail_review  # noqa: E402
-from ageha import approval, chat, chatlog, views  # noqa: E402
-from agentkit import events, human  # noqa: E402
+from ageha import approval, chat, chatlog, chief, views  # noqa: E402
+from agentkit import events, human, runtimes, settings  # noqa: E402
 
 
 def _script(*items, prompts: list[str] | None = None):
@@ -107,7 +110,11 @@ class ChatLogScreenTest(unittest.TestCase):
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self._env = mock.patch.dict(os.environ, {"AGEHA_STATE_DIR": self.tmp.name})
+        self._env = mock.patch.dict(os.environ, {
+            "AGEHA_STATE_DIR": self.tmp.name,
+            "AGEHA_SETTINGS_DIR": str(Path(self.tmp.name) / "no-settings"),
+            "AGEHA_MODELS_OVERLAY": str(Path(self.tmp.name) / "no-overlay.json"),
+        })
         self._env.start()
         self.log = chatlog.ChatLog()
 
@@ -124,7 +131,8 @@ class ChatLogScreenTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         lines = out.getvalue().splitlines()
         expected = [f"{'you' if i % 2 else 'alpha'}: msg-{i}" for i in range(6, 26)]
-        self.assertEqual(lines, expected)
+        self.assertTrue(lines[0].startswith("chief is not available: "), lines[0])
+        self.assertEqual(lines[1:], expected)
 
     def test_typed_lines_are_stored_as_you_and_slash_commands_are_never_stored(self):
         out = io.StringIO()
@@ -220,6 +228,7 @@ class ChatLogScreenTest(unittest.TestCase):
                if k not in ("CLAUDECODE", "AGEHA_REPORT", "AGEHA_IN_TAB", "AGEHA_CALLER_PID")
                and not k.startswith("LANGFUSE_")}
         env.update({"AGEHA_STATE_DIR": self.tmp.name, "AGEHA_SETTINGS_DIR": str(Path(self.tmp.name) / "no-settings"),
+                    "AGEHA_MODELS_OVERLAY": str(Path(self.tmp.name) / "no-overlay.json"),
                     "AGEHA_LANG": "en"})
         buf = bytearray()
         with _spawn_in_pty(env) as (proc, master_fd):
@@ -287,6 +296,21 @@ class ChatLogScreenTest(unittest.TestCase):
         text = writer.buf.getvalue()
         for i in (1, 2, 3):
             self.assertEqual(text.count(f"alpha: late-{i}"), 1)
+
+    def test_sigint_during_refresh_works_when_sigint_was_ignored_and_restores_handler(self):
+        for i in (1, 2, 3):
+            self.log.add_message("alpha", f"ign-{i}")
+        writer = _SigintWriter("alpha: ign-1")
+        prev = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            rc = chat.run(input_fn=_script("/quit"), out=writer)
+            self.assertEqual(rc, 130)
+            self.assertEqual(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGINT, prev)
+        self.assertTrue(writer.fired)
+        for i in (1, 2, 3):
+            self.assertIn(f"alpha: ign-{i}", writer.buf.getvalue())
 
 
 class ChatApproveTest(AgehaFixture):
@@ -576,6 +600,235 @@ class ChatApproveTest(AgehaFixture):
         self.assertEqual(self.store.load(tid).status.value, "merged")
         approved = [e for e in events.for_task(tid) if e.type == "approved"]
         self.assertEqual([e.payload.get("via") for e in approved], ["chat"])
+
+
+class ChatChiefAndRunTest(ChiefFixture):
+    """In-chat chief replies, errors, cancellation, start banner, context setting, and /run hand-off."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo_a = self.repo
+        self.repo_b = _init_repo(self.base / "repo-b")
+
+    def _draft_turn(self, start_dir: Path, spec_text: str = VALID_SPEC) -> str:
+        n = self._calls() + 1
+        self._script_chief(n, {"reply": "Spec ready.", "spec": spec_text})
+        mid = self.log.add_message("you", "draft it")
+        tid = chief.answer(self.log, mid, start_dir)
+        self.assertIsNotNone(tid)
+        return tid
+
+    def _run_cmd(self, line: str, start_dir: Path | None = None, popen_side_effect=None):
+        out = io.StringIO()
+        kwargs = {"side_effect": popen_side_effect} if popen_side_effect is not None else {}
+        with mock.patch.object(chat, "_spawn_run", **kwargs) as spawn:
+            rc = chat.run(input_fn=_script(line, "/quit"), out=out, start_dir=start_dir or self.repo_a)
+        return rc, out.getvalue(), spawn
+
+    def test_message_shows_thinking_and_reply_once_and_start_line_egress_wording(self):
+        self._script_chief(1, {"reply": "Chief here.", "spec": None})
+        out = io.StringIO()
+        rc = chat.run(input_fn=_script("hello", "/help", "/quit"), out=out, start_dir=self.repo_a)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("chief: local_chief (on this machine)", text)
+        self.assertIn("chief is thinking...", text)
+        self.assertEqual(text.count("chief: Chief here."), 1)
+        self.assertIn("/run", text)
+
+        self._write_overlay({"roles": {"chief": "cloud_chief"}})
+        out2 = io.StringIO()
+        chat.run(input_fn=_script("/quit"), out=out2, start_dir=self.repo_a)
+        self.assertIn("chief: cloud_chief (off this machine", out2.getvalue())
+
+    def test_failed_interrupted_and_cancelled_turns(self):
+        # Pre-create a running turn owned by a dead process -> shown as interrupted once
+        dead_mid = self.log.add_message("you", "old")
+        dead_tid = self.log.claim_turn("chief", dead_mid)
+        with mock.patch.object(chatlog, "_process_is_gone", return_value=True):
+            out = io.StringIO()
+            chat.run(input_fn=_script("", "/quit"), out=out, start_dir=self.repo_a)
+        self.assertEqual(out.getvalue().count("chief's answer was interrupted."), 1)
+        self.log.end_turn(dead_tid, "cancelled")
+
+        # Failed turn shown once
+        out_fail = io.StringIO()
+        with mock.patch.object(runtimes, "call", side_effect=runtimes.AgentError("oops", "unavailable")):
+            chat.run(input_fn=_script("hi", "", "/quit"), out=out_fail, start_dir=self.repo_a)
+        self.assertEqual(out_fail.getvalue().count("chief could not answer: unavailable: oops"), 1)
+
+        # Ctrl-C during answer cancels turn and returns to prompt
+        out_cancel = io.StringIO()
+        with mock.patch.object(runtimes, "call", side_effect=KeyboardInterrupt):
+            rc = chat.run(input_fn=_script("wait", "/quit"), out=out_cancel, start_dir=self.repo_a)
+        self.assertEqual(rc, 0)
+        self.assertIn("chief's answer was cancelled.", out_cancel.getvalue())
+        self.assertTrue(any(t["state"] == "cancelled" for t in self.log.view().turns.values()))
+
+    def test_context_messages_setting_and_invalid_settings_fallback(self):
+        for i in range(1, 36):
+            self.log.add_message("you", f"old-{i}")
+        settings.set_user({"chief_context_messages": 5})
+        with mock.patch.object(runtimes, "RESUMES", frozenset()):
+            out = io.StringIO()
+            chat.run(input_fn=_script("now", "/quit"), out=out, start_dir=self.repo_a)
+        p1 = (self.fake / "prompt-chief-1.txt").read_text()
+        self.assertNotIn("old-31", p1)
+        self.assertIn("old-32", p1)
+        self.assertIn("you: now", p1)
+
+        settings.user_file().write_text(json.dumps({"chief_context_messages": "abc"}))
+        with mock.patch.object(runtimes, "RESUMES", frozenset()):
+            out2 = io.StringIO()
+            chat.run(input_fn=_script("again", "/quit"), out=out2, start_dir=self.repo_a)
+        self.assertEqual(out2.getvalue().count("chief_context_messages is not valid"), 1)
+        self.assertIn("using 30", out2.getvalue())
+        p2 = (self.fake / "prompt-chief-2.txt").read_text()
+        self.assertNotIn("old-8\n", p2)
+        self.assertIn("old-9", p2)  # 30 messages ending at "again"
+
+    def test_two_windows_do_not_resume_other_messages_session(self):
+        msg_a = self.log.add_message("you", "message A")
+        msg_b = self.log.add_message("you", "message B")
+        chief.answer(self.log, msg_b, self.repo_a)
+        chief.answer(self.log, msg_a, self.repo_a)
+        argv_a = json.loads((self.fake / "argv-chief-2.json").read_text())
+        self.assertNotIn("--resume", argv_a)
+        self.assertIn("you: message A", (self.fake / "prompt-chief-2.txt").read_text())
+
+    def test_run_valid_usage_unknown_and_repository_binding(self):
+        # File alone without matching done turn is refused
+        (self.state / "chief-specs").mkdir(parents=True, exist_ok=True)
+        (self.state / "chief-specs" / "unknown.md").write_text(VALID_SPEC, encoding="utf-8")
+        _, txt, popen = self._run_cmd("/run unknown")
+        self.assertFalse(popen.called)
+        self.assertIn("Unknown turn unknown", txt)
+
+        _, txt_u, popen_u = self._run_cmd("/run")
+        self.assertFalse(popen_u.called)
+        self.assertIn("Usage: /run ID", txt_u)
+
+        _, txt_n, popen_n = self._run_cmd("/run NOSUCH")
+        self.assertFalse(popen_n.called)
+        self.assertIn("NOSUCH", txt_n)
+        self.assertEqual(self.log.view().messages, ())
+
+        # Valid /run from same repo, then from different repo B
+        tid = self._draft_turn(self.repo_a)
+        _, txt_ok, popen_ok = self._run_cmd(f"/run {tid}", start_dir=self.repo_a)
+        self.assertTrue(popen_ok.called)
+        cmd = popen_ok.call_args.args[0]
+        self.assertEqual(Path(cmd[0]).name, "ageha")
+        self.assertEqual(cmd[1], "run")
+        run_file = Path(cmd[2])
+        self.assertEqual(run_file.parent, self.state / "chief-runs")
+        self.assertNotEqual(run_file, self.state / "chief-specs" / f"{tid}.md")
+        self.assertEqual(run_file.stat().st_mode & 0o777, 0o400)
+        self.assertEqual(run_file.read_bytes(), (self.state / "chief-specs" / f"{tid}.md").read_bytes())
+        self.assertEqual(cmd[3:], ["-C", str(self.repo_a)])
+        self.assertEqual(popen_ok.call_args.args[1], self.state / "chief-specs" / f"{tid}.log")
+        self.assertIn(f"Started: ageha run {run_file} -C {self.repo_a}", txt_ok)
+        self.assertNotIn("Note: chief drafted this spec", txt_ok)
+
+        _, txt_b, popen_b = self._run_cmd(f"/run {tid}", start_dir=self.repo_b)
+        self.assertTrue(popen_b.called)
+        self.assertEqual(popen_b.call_args.args[0][3:], ["-C", str(self.repo_a)])
+        self.assertIn(f"Note: chief drafted this spec in {self.repo_a}, not in this window's repository.", txt_b)
+
+        # Drafted outside any git repository
+        outside = self.base / "outside"
+        outside.mkdir()
+        tid_out = self._draft_turn(outside)
+        _, txt_out, popen_out = self._run_cmd(f"/run {tid_out}", start_dir=self.repo_a)
+        self.assertFalse(popen_out.called)
+        self.assertIn("this spec was drafted outside a git repository", txt_out)
+
+    def test_run_rejects_tampered_spec_provenance_repo_and_handles_swap_after_check(self):
+        alt_spec = "---\ntitle: Different\nallowed_paths:\n  - other.py\n---\n\n## Goal\nOther.\n"
+        tid = self._draft_turn(self.repo_a)
+        spec_path = self.state / "chief-specs" / f"{tid}.md"
+        prov_path = self.state / "chief-turns" / f"{tid}.json"
+        orig_bytes = spec_path.read_bytes()
+        orig_prov = prov_path.read_text(encoding="utf-8")
+
+        # 1. Swapped repository in provenance alone (to repo_b, then to null)
+        for bad_repo in (str(self.repo_b), None):
+            d = json.loads(orig_prov)
+            d["repo"] = bad_repo
+            chief.atomic_write_bytes(prov_path, json.dumps(d).encode("utf-8"))
+            _, txt, popen = self._run_cmd(f"/run {tid}")
+            self.assertFalse(popen.called)
+            self.assertIn(f"the provenance of turn {tid} changed after chief saved it", txt)
+        chief.atomic_write_bytes(prov_path, orig_prov.encode("utf-8"))
+
+        # 2. Spec overwritten with no front matter, then with another valid spec
+        for bad_content in ("plain text no front matter", alt_spec):
+            spec_path.write_text(bad_content, encoding="utf-8")
+            _, txt, popen = self._run_cmd(f"/run {tid}")
+            self.assertFalse(popen.called)
+            self.assertIn("the spec file changed after chief saved it", txt)
+
+        # 3. Both spec AND provenance spec_sha256 rewritten to match new valid spec
+        d = json.loads(orig_prov)
+        d["spec_sha256"] = hashlib.sha256(alt_spec.encode("utf-8")).hexdigest()
+        chief.atomic_write_bytes(prov_path, json.dumps(d).encode("utf-8"))
+        _, txt, popen = self._run_cmd(f"/run {tid}")
+        self.assertFalse(popen.called)
+        self.assertIn("the spec file changed after chief saved it", txt)
+
+        # 4. Provenance spec_sha256 alone changed (spec file restored)
+        spec_path.write_bytes(orig_bytes)
+        _, txt, popen = self._run_cmd(f"/run {tid}")
+        self.assertFalse(popen.called)
+        self.assertIn("the spec file changed after chief saved it", txt)
+        chief.atomic_write_bytes(prov_path, orig_prov.encode("utf-8"))
+
+        # 5. Swap after check: Popen overwrites chief-specs/ID.md first; RUNFILE still holds original bytes
+        recorded: list[list[str]] = []
+
+        def swap_and_record(cmd, log_path):
+            spec_path.write_text(alt_spec, encoding="utf-8")
+            recorded.append(list(cmd))
+            return mock.MagicMock()
+
+        _, _, popen = self._run_cmd(f"/run {tid}", popen_side_effect=swap_and_record)
+        self.assertEqual(len(recorded), 1)
+        run_file = Path(recorded[0][2])
+        self.assertEqual(run_file.read_bytes(), orig_bytes)
+        self.assertEqual(hashlib.sha256(run_file.read_bytes()).hexdigest(),
+                         hashlib.sha256(orig_bytes).hexdigest())
+
+    def test_run_rejects_turn_with_no_saved_spec_and_moved_repo_root(self):
+        # Done turn whose spec was invalid, then forged spec file & matching provenance written
+        tid_bad = self._draft_turn(self.repo_a, spec_text="no front matter")
+        (self.state / "chief-specs").mkdir(parents=True, exist_ok=True)
+        (self.state / "chief-specs" / f"{tid_bad}.md").write_text(VALID_SPEC, encoding="utf-8")
+        prov_path = self.state / "chief-turns" / f"{tid_bad}.json"
+        d = json.loads(prov_path.read_text(encoding="utf-8"))
+        d["spec_sha256"] = hashlib.sha256(VALID_SPEC.encode("utf-8")).hexdigest()
+        d["repo"] = str(self.repo_a)
+        chief.atomic_write_bytes(prov_path, json.dumps(d).encode("utf-8"))
+        _, txt, popen = self._run_cmd(f"/run {tid_bad}")
+        self.assertFalse(popen.called)
+        self.assertIn(f"turn {tid_bad} saved no spec", txt)
+
+        # Moved repository root: nested repo A inside enclosing repo B, then A/.git moved away
+        enclosing = _init_repo(self.base / "enclosing")
+        nested = _init_repo(enclosing / "nested")
+        tid_n = self._draft_turn(nested)
+        (nested / ".git").rename(self.base / "moved-git")
+        _, txt_m, popen_m = self._run_cmd(f"/run {tid_n}", start_dir=nested)
+        self.assertFalse(popen_m.called)
+        self.assertIn("is gone or is no longer the top level of a git repository", txt_m)
+
+    def test_missing_chief_folder_leaves_messages_unanswered(self):
+        shutil.rmtree(self.settings_dir / "bots")
+        out = io.StringIO()
+        rc = chat.run(input_fn=_script("hello", "/quit"), out=out, start_dir=self.repo_a)
+        self.assertEqual(rc, 0)
+        self.assertIn("chief is not available:", out.getvalue())
+        self.assertEqual([(m["author"], m["text"]) for m in self.log.view().messages], [("you", "hello")])
+        self.assertEqual(self.log.view().turns, {})
 
 
 if __name__ == "__main__":

@@ -36,6 +36,8 @@ def _kind() -> str:
         return "propose"
     if '"claims"' in schema:
         return "council"
+    if '"reply"' in schema and '"spec"' in schema:
+        return "chief"
     return "review"
 
 
@@ -52,6 +54,7 @@ if os.environ.get("AGENT_TO_AGENT") != "1":
     sys.exit("fake agent: AGENT_TO_AGENT not set (japanese_gate would judge pipeline output)")
 prompt = sys.stdin.read()
 (d / f"argv-{kind}-{n}.json").write_text(json.dumps(args))
+(d / f"cwd-{kind}-{n}.txt").write_text(os.getcwd())
 (d / f"traceparent-{kind}-{n}").write_text(os.environ.get("TRACEPARENT", ""))
 (d / f"prompt-{kind}-{n}.txt").write_text(prompt)
 
@@ -79,6 +82,9 @@ elif kind == "judge":
 elif kind == "intent":
     f = d / f"intent-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {"verdict": "proceed", "reasons": []}
+elif kind == "chief":
+    f = d / f"chief-{n}.json"
+    structured = json.loads(f.read_text()) if f.exists() else {"reply": f"chief reply {n}", "spec": None}
 elif kind == "review":
     f = d / f"review-{n}.json"
     structured = json.loads(f.read_text()) if f.exists() else {"verdict": "approve", "findings": []}
