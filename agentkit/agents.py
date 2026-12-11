@@ -7,12 +7,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import fit, panes
+from . import fit, panes, tunables
 from .registry import Model
 from .runtimes import AgentError, Reply, Request, call  # noqa: F401  (AgentError and Reply are part of this API)
 
 BRIEF_FILE = "AGENTS.md"   # the project brief given to every agent (docs/ARCHITECTURE.md)
-BRIEF_MAX_CHARS = 6000
 
 
 IMPLEMENTER_PROMPT = """You are the implementer in an automated pipeline. The orchestrator wrote the spec; an independent
@@ -271,7 +270,7 @@ def brief_section(brief: str | None) -> str:
     """The project brief as a prompt preamble ("" when the repository has none)."""
     if not brief or not brief.strip():
         return ""
-    text = brief.strip()[:BRIEF_MAX_CHARS]
+    text = brief.strip()[:tunables.value("brief_max_chars")]
     return f"PROJECT BRIEF (what this project values; from {BRIEF_FILE}):\n{text}\n\n"
 
 

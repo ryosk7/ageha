@@ -12,9 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "hooks"))
 from verify_gate import find_entrypoint  # noqa: E402  single source of truth for the entrypoint contract
+from . import tunables
 
-TIMEOUT_S = 900
-TAIL = 120
 
 
 @dataclass(frozen=True)
@@ -31,12 +30,12 @@ def run(root: Path) -> Result:
         return Result(False, "(none)", "no verification entrypoint (Makefile `verify` target or package.json "
                       "`verify` script); auto-merge requires one", "")
     try:
-        p = subprocess.run(entry.argv, cwd=root, capture_output=True, text=True, timeout=TIMEOUT_S,
+        p = subprocess.run(entry.argv, cwd=root, capture_output=True, text=True, timeout=tunables.value("verify_timeout_s"),
                            stdin=subprocess.DEVNULL)
         out, ok, summary = p.stdout + p.stderr, p.returncode == 0, f"exit {p.returncode}"
     except subprocess.TimeoutExpired:
-        out, ok, summary = "", False, f"timed out after {TIMEOUT_S}s"
-    return Result(ok, entry.label, summary, "\n".join(out.rstrip().splitlines()[-TAIL:]))
+        out, ok, summary = "", False, f"timed out after {tunables.value('verify_timeout_s')}s"
+    return Result(ok, entry.label, summary, "\n".join(out.rstrip().splitlines()[-tunables.value("verify_tail_lines"):]))
 
 
 # A failure that says a dependency is missing from the environment, not that the code is wrong.
@@ -73,25 +72,25 @@ def repair(root: Path, failed: Result) -> Result | None:
         return None
     label = " ".join(argv)
     try:
-        p = subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=TIMEOUT_S, stdin=subprocess.DEVNULL)
+        p = subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=tunables.value("verify_timeout_s"), stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
         return Result(False, label, f"{label} failed: {e}", "")
     return Result(p.returncode == 0, label, f"exit {p.returncode}",
-                  "\n".join((p.stdout + p.stderr).rstrip().splitlines()[-TAIL:]))
+                  "\n".join((p.stdout + p.stderr).rstrip().splitlines()[-tunables.value("verify_tail_lines"):]))
 
 
 def acceptance(root: Path, commands: tuple[str, ...]) -> Result | None:
     """Run the orchestrator's hidden acceptance commands in the worktree; the first failure, or None."""
     for i, cmd in enumerate(commands, 1):  # summaries name the check by number: the command stays hidden
         try:
-            p = subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True, timeout=TIMEOUT_S,
+            p = subprocess.run(cmd, shell=True, cwd=root, capture_output=True, text=True, timeout=tunables.value("verify_timeout_s"),
                                stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
-            return Result(False, f"acceptance #{i}", f"acceptance check #{i} timed out after {TIMEOUT_S}s", "")
+            return Result(False, f"acceptance #{i}", f"acceptance check #{i} timed out after {tunables.value('verify_timeout_s')}s", "")
         if p.returncode != 0:
             out = p.stdout + p.stderr
             return Result(False, f"acceptance #{i}", f"acceptance check #{i} exit {p.returncode}",
-                          "\n".join(out.rstrip().splitlines()[-TAIL:]))
+                          "\n".join(out.rstrip().splitlines()[-tunables.value("verify_tail_lines"):]))
     return None
 
 

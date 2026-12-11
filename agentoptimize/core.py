@@ -20,12 +20,11 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agentkit import tunables
 from agentkit.text import say
 
 from . import metrics as M
 
-FETCH_LIMIT = 20000
-TOP = 5
 
 
 def state_dir() -> Path:
@@ -61,7 +60,7 @@ def load_analysis(days: float) -> tuple[dict | None, list[str]]:
     if cfg is None:
         return None, [say("Langfuse is not configured")]
     try:
-        obs = report.fetch(cfg, days, FETCH_LIMIT)
+        obs = report.fetch(cfg, days, limit := tunables.value("optimizer_fetch_limit"))
     except Exception as e:
         return None, [say("Could not fetch traces ({error}: {detail})", error=type(e).__name__, detail=e)]
     if not obs:
@@ -70,7 +69,7 @@ def load_analysis(days: float) -> tuple[dict | None, list[str]]:
     analysis["repeated_tool_calls"] = report.repeated_tool_calls(obs)  # analyze() caps these at 20
     analysis["failing_tools"] = report.failing_tools(obs)
     notes = []
-    if len(obs) >= FETCH_LIMIT:
+    if len(obs) >= limit:
         notes.append(say("Caution: the fetch hit its limit, so some data may be missing."))
     return analysis, notes
 
@@ -112,7 +111,7 @@ def _fmt(v) -> str:
 
 def _table(rows: list[dict], cols: list[tuple[str, str]]) -> list[str]:
     out = ["| " + " | ".join(h for _, h in cols) + " |", "|" + "---|" * len(cols)]
-    for r in rows[:TOP]:
+    for r in rows[:tunables.value("optimizer_top")]:
         out.append("| " + " | ".join(str(r.get(k, "")).replace("|", "\\|").replace("\n", " ") for k, _ in cols) + " |")
     return out
 

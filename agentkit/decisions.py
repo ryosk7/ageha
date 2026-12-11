@@ -34,13 +34,13 @@ from pathlib import Path
 
 import yaml
 
+from . import tunables
 DIR = "docs/decisions"
 AREAS = ("global", "process", "cli", "chat", "bots", "pipeline", "review", "models", "repo", "ui", "privacy")
 STATUSES = ("active", "open", "superseded")
 BUILT = ("done", "partial", "none")
 ID = re.compile(r"^[DP]-[0-9]{4}$")
 KEYS = {"id", "date", "area", "status", "built", "superseded_by", "enforced_by"}
-PROMPT_MAX_CHARS = 16000
 
 
 class LedgerError(ValueError):
@@ -189,8 +189,8 @@ def prompt_section(decisions: list[Decision]) -> str:
                      "work would, say so and cite its id: that is a reason to stop, not to work around it):")
         lines += [f"- {d.id} [{d.area}] {d.statement}" for d in active]
     text = "\n".join(lines)
-    if len(text) > PROMPT_MAX_CHARS:
-        raise LedgerError(f"the decisions for this task take {len(text)} characters (limit {PROMPT_MAX_CHARS}); "
+    if len(text) > (limit := tunables.value("decisions_prompt_max_chars")):
+        raise LedgerError(f"the decisions for this task take {len(text)} characters (limit {limit}); "
                           "name fewer `areas` in the spec")
     return text + "\n\n"
 

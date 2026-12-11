@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from . import tunables
 from .registry import Model
 
 # What a role needs at least. Reviewing and judging need schema-valid output and strong reasoning; an
@@ -125,7 +126,7 @@ def settings(model: Model, role: str) -> CallSettings:
     good_diff_lines: the implementer is told its reliable size, and to stop and ask for a split beyond it."""
     budget = model.max_output_tokens // 4 if model.thinking_runaway else 0
     return CallSettings(thinking_budget=budget, diff_limit=model.good_diff_lines if role == "implement" else 0,
-                        timeout_s=int(os.environ.get("AGENTKIT_AGENT_TIMEOUT") or 3600))
+                        timeout_s=int(os.environ.get("AGENTKIT_AGENT_TIMEOUT") or tunables.value("agent_timeout_s")))
 
 
 def parallel_attempts(model: Model, wanted: int) -> int:

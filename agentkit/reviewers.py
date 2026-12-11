@@ -6,7 +6,7 @@ and the implementer's families are); a fixed list can be configured instead (fir
   ~/.config/agents/agentkit.json      {"extra_reviewers": [...]}
 When they run: AGENTKIT_EXTRA_REVIEW_WHEN=risky|always (env, even when invalid it wins over the file), else the
 "extra_review_when" key of the same file, else "risky": a human_review_reason applies, the diff exceeds
-policy.RISK_DIFF_LINES lines, or a changed path matches policy.SENSITIVE_GLOBS; once they reviewed a round of a
+the risk_diff_lines tunable's lines, or a changed path matches policy.SENSITIVE_GLOBS; once they reviewed a round of a
 task they keep reviewing it. An unknown value is an error, never silently defaulted.
 Each reviews the same diff with the same prompt in its own detached worktree, in parallel. One that fails (not
 installed, not logged in, quota, bad output) does not crash the task: it is recorded as unavailable, and an

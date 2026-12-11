@@ -1,7 +1,7 @@
 """The agent-task loop: contract review -> implement -> verify -> adversarial review -> merge gate -> merge.
 
 Exit codes of `run` / `approve`: 0 merged, 3 needs a human (verified, policy says ask),
-4 escalated (the work stopped progressing, or ROUND_RAIL rounds of one spec revision without a clean review, a design stop the architect could
+4 escalated (the work stopped progressing, or the round_rail tunable's rounds of one spec revision without a clean review, a design stop the architect could
 not answer, or a spec it could not get accepted: stop_reason contract_rejected), 1 error. Status 5 (contract rejected) is no longer produced; old records may carry it.
 """
 
@@ -18,14 +18,12 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, verify, worktrees
+from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
 # A runaway rail per spec revision, not a round budget: decide.after_round stops on no progress first
 # (roadmap lifecycle/S3). A starting value (D-0044) until the tunables registry learns it (lifecycle/S4).
-ROUND_RAIL = 8
-LEGACY_STALE_S = 3 * 3600  # a pre-`pid` running task untouched this long is treated as dead
 EXIT = {Status.MERGED: 0, Status.NEEDS_HUMAN: 3, Status.ESCALATED: 4, Status.CONTRACT_REJECTED: 5,
         Status.ERROR: 1, Status.DISCARDED: 0}
 
@@ -301,7 +299,6 @@ def check_budget(repo: Path, spec: Spec, resume_from: Task | None, over_budget: 
 TRANSIENT = ("unavailable", "rate_limited")
 # How long a rate-limited model rests when its CLI does not say when it is back: a starting value (D-0044) until
 # the tunables registry learns it (lifecycle/S4).
-REST_S = 1800
 ROLE_FIELDS = ("implementer", "contract", "reviewer", "architect")
 
 
@@ -321,14 +318,14 @@ def resting(now: float | None = None) -> dict[str, float]:
 
 def _back_at(message: str, now: float) -> float:
     """When a limit message says the model is back ("try again at 2:12 PM", local time; "resets in 2h28m51s"),
-    else now + REST_S."""
+    else now + the rest_s tunable."""
     d = re.search(r"resets? in\s+(?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?", message, re.IGNORECASE)
     if d and any(d.groups()):
         h, mi, s = (int(g or 0) for g in d.groups())
         return now + h * 3600 + mi * 60 + s
     m = re.search(r"try again at (\d{1,2}):(\d{2})\s*([AP]M)?", message, re.IGNORECASE)
     if not m:
-        return now + REST_S
+        return now + tunables.value("rest_s")
     h, mi, ampm = int(m.group(1)), int(m.group(2)), (m.group(3) or "").upper()
     h = h % 12 + (12 if ampm == "PM" else 0) if ampm else h
     t = time.localtime(now)
@@ -620,7 +617,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         rev_rounds = [r for r in t.rounds if r.get("revision", 1) == revision]
         if gitutil.rev(wt, "HEAD") == t.base_sha:
             rnd["outcome"] = "no changes"
-            d = decide.after_round(rev_rounds, ROUND_RAIL)
+            d = decide.after_round(rev_rounds, tunables.value("round_rail"))
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail)
@@ -646,7 +643,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             rnd["outcome"] = "verify failed"
             t.save()
             _say(f"round {n}: {v.label} failed ({v.summary})")
-            d = decide.after_round(rev_rounds, ROUND_RAIL)
+            d = decide.after_round(rev_rounds, tunables.value("round_rail"))
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; last verify failed ({v.summary})")
@@ -662,7 +659,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             t.save()
             events.append(t.id, "verified", round=n, ok=False, label="acceptance", summary=failed.summary)
             _say(f"round {n}: hidden acceptance check failed ({failed.summary})")
-            d = decide.after_round(rev_rounds, ROUND_RAIL)
+            d = decide.after_round(rev_rounds, tunables.value("round_rail"))
             events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
             if d.action == decide.STOP:
                 return _stop(t, d.reason, Status.ESCALATED, d.detail + f"; acceptance failed ({failed.summary})")
@@ -717,7 +714,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
         events.append(t.id, "reviewed", round=n, verdict=review["verdict"], reviewers=review.get("reviewers"),
                       blocking=decide.blocking_count(rnd), findings=review["findings"],
                       unavailable=review.get("unavailable"))
-        d = decide.after_round(rev_rounds, ROUND_RAIL)
+        d = decide.after_round(rev_rounds, tunables.value("round_rail"))
         events.append(t.id, "decided", round=n, action=d.action, reason=d.reason, detail=d.detail)
         if d.action == decide.STOP and d.reason == "spec_conflict":
             conflicts = [f for f in decide.open_blocking(rnd) if f.get("basis") == "spec-conflict"]
@@ -750,7 +747,6 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
 
 # A runaway rail for the spec repair loop, not a stop rule: the loop stops when a pass resolves nothing. A starting
 # value (D-0044) until the tunables registry learns it (roadmap lifecycle/S4).
-CONTRACT_PASS_RAIL = 8
 
 
 def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
@@ -773,7 +769,7 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
     advice: list[str] = []
     follow_up: dict | None = None
     next_id = 1
-    for n in range(1, CONTRACT_PASS_RAIL + 1):
+    for n in range(1, tunables.value("contract_pass_rail") + 1):
         _step(t, "contract", f"contract review, pass {n} (independent {cast.contract.name})...",
               who=[cast.contract.name])
         k = t.context["contract_logs"] = t.context.get("contract_logs", 0) + 1  # across every contract loop
@@ -805,7 +801,7 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
             why = "the amendment resolved none of the open issues"
         elif cast.architect is None:
             why = "no model can take the architect role"
-        elif n == CONTRACT_PASS_RAIL:
+        elif n == tunables.value("contract_pass_rail"):
             why = f"the spec was still not accepted after {n} passes"
         if why:
             return spec, _stop(t, "contract_rejected", Status.ESCALATED,
@@ -877,7 +873,6 @@ def _amend(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: 
 ARCHITECT_CONSULTS = ("spec-conflict", "wrong-assumption", "missing-info", "decision-conflict")
 # A runaway rail for redesigns inside one task, not a stop rule (each must be a new revision). A starting value
 # (D-0044) until the tunables registry learns it (roadmap lifecycle/S4).
-REDESIGN_RAIL = 3
 
 
 def _redesign(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
@@ -888,7 +883,7 @@ def _redesign(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
     implementer goes on in the same worktree. Returns (new spec, None); (None, None) when nobody can amend or the
     rail is reached (the caller stops as before); (spec, exit code) when the task stopped on the way."""
     done = t.context.get("redesigns", 0)
-    if cast.architect is None or done >= REDESIGN_RAIL:
+    if cast.architect is None or done >= tunables.value("redesign_rail"):
         return None, None
     t.context["redesigns"] = done + 1
     events.append(t.id, "redesign", reason=reason, issues=issues)
@@ -1191,7 +1186,7 @@ def reconcile_stale() -> list[str]:
     """Running tasks whose process is gone (killed without a chance to record it) become typed stops."""
     fixed = []
     for t in store.all_tasks():
-        legacy_idle = t.pid is None and time.time() - t.updated > LEGACY_STALE_S  # tasks from before `pid`
+        legacy_idle = t.pid is None and time.time() - t.updated > tunables.value("legacy_stale_s")  # tasks from before `pid`
         if t.status is Status.RUNNING and (legacy_idle or (t.pid and not store.pid_alive(t.pid))):
             _save_patch(t)
             t.stop_reason = "interrupted"

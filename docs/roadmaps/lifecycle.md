@@ -24,7 +24,7 @@ purpose: Implementation rounds continue while findings get fixed, stop on no pro
   cost rail instead of a fixed round count.
 
 ### S4: Tunables
-status: todo
+status: done
 purpose: Every runtime-shaping number is a registered starting value with a safety rail; learned values live on
   the machine with an audit of each change and its evidence; a test rejects new fixed constants.
 

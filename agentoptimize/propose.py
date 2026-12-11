@@ -14,13 +14,12 @@ import json
 import re
 from pathlib import Path
 
-from agentkit import fit, policy, registry, runtimes
+from agentkit import fit, policy, registry, runtimes, tunables
 from agentkit.text import say
 
 from . import core
 
 REPO = Path(__file__).resolve().parent.parent
-MAX_PROPOSALS = 3
 
 PROPOSAL = {"type": "object", "additionalProperties": False,
             "required": ["title", "problem", "evidence", "change", "allowed_paths", "expected_effect"],
@@ -74,11 +73,11 @@ def propose(report: Path | None = None) -> tuple[list[Path], list[str]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     model = fit.judge("propose", registry.load())
-    reply = runtimes.call(model, runtimes.Request(PROMPT.format(n=MAX_PROPOSALS, report=report.read_text()), REPO,
+    reply = runtimes.call(model, runtimes.Request(PROMPT.format(n=tunables.value("optimizer_max_proposals"), report=report.read_text()), REPO,
                                                   out_dir / f"{stamp}-proposer.log", schema=SCHEMA, access="read"))
     proposals = (reply.structured or {}).get("proposals") or []
     written, rejected = [], []
-    for p in proposals[:MAX_PROPOSALS]:
+    for p in proposals[:tunables.value("optimizer_max_proposals")]:
         why = admissible(p)
         if why:
             rejected.append(f"{p.get('title', '?')}: {why}")

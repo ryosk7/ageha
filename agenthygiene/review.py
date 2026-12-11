@@ -13,14 +13,13 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentkit import text
+from agentkit import text, tunables
 
 STATE = Path(os.environ.get("AGENT_HYGIENE_STATE_DIR")
              or Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "agent-hygiene")
 PENDING = STATE / "pending"
 CLAUDE = os.environ.get("AGENT_HYGIENE_CLAUDE", "claude")
 MODEL = os.environ.get("AGENT_HYGIENE_MODEL")
-TIMEOUT_S = 1800
 
 PROMPT = """You review an agent's memory and instruction files. Do not edit any file; output only a proposal, as \
 Markdown written in the language with code {lang}.
@@ -81,7 +80,7 @@ def write_report(targets: list[Path], findings: list[str], today: dt.date) -> Pa
            "--allowedTools", "Bash,Read,Grep,Glob", "--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit"]
     if MODEL:
         cmd += ["--model", MODEL]
-    p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=STATE, timeout=TIMEOUT_S)
+    p = subprocess.run(cmd, input=prompt, capture_output=True, text=True, cwd=STATE, timeout=tunables.value("hygiene_review_timeout_s"))
     if p.returncode != 0 or not p.stdout.strip():
         raise RuntimeError(f"review agent failed (exit {p.returncode}): {p.stderr.strip()[:500]}")
     header = text.say("# Proposed review of the agent's memory and instruction files ({date})\n\n"
