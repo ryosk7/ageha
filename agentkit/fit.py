@@ -133,8 +133,8 @@ def parallel_attempts(model: Model, wanted: int) -> int:
     return max(1, min(wanted, model.concurrency))
 
 
-@dataclass(frozen=True)
-class Team:
+@dataclass
+class Team:  # mutable: a task re-casts a role in place when its model becomes unavailable (lifecycle/S5)
     implementer: Model
     contract: Model
     reviewer: Model

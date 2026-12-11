@@ -2,6 +2,7 @@
 
 import io
 import json
+import time
 import os
 import sqlite3
 import subprocess
@@ -1203,6 +1204,101 @@ class InTaskRedesignTest(RepoFixture):
         self.assertEqual((r["status"], r["stop_reason"]), ("escalated", "consult"), r)
         self.assertIn("spec-conflict: drop A", r["message"])
         self.assertIn("amendment was refused", r["message"])
+
+
+class ModelOutOfServiceTest(RepoFixture):
+    """Roadmap lifecycle/S5: a model at its usage limit (or otherwise out of service) gives its role to another
+    eligible model inside the task; a rate-limited model rests until it is back, for later tasks too."""
+
+    def test_a_reviewer_at_its_usage_limit_is_replaced_and_the_task_merges(self):
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"roles": {"implement": "agy", "review": "codex"}}))
+        self.script("agy-review-1.sh", "echo 'def div(a, b): return a / b' >> calc.py\n")
+        self.script("codex-limit", "")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        st = self.task_state(r)
+        self.assertNotEqual(st["team"]["reviewer"], "codex")
+        self.assertIn("codex", st["context"]["unavailable"])
+        resting = json.loads((self.state / "resting.json").read_text())
+        self.assertIn("codex", resting)
+        con = sqlite3.connect(self.state / "events.db")
+        kinds = [k for (k,) in con.execute("SELECT payload FROM events WHERE type = 'model_unavailable'")]
+        self.assertTrue(kinds and '"rate_limited"' in kinds[0], kinds)
+
+    def test_a_resting_model_is_left_out_of_the_next_task(self):
+        (self.state).mkdir(parents=True, exist_ok=True)
+        (self.state / "resting.json").write_text(json.dumps({"codex": time.time() + 3600}))
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"roles": {"implement": "agy", "review": "codex"}}))
+        self.script("agy-review-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        self.assertNotEqual(self.task_state(r)["team"]["reviewer"], "codex")
+        self.assertFalse((self.fake / "codex-prompt-1.txt").exists())
+
+    def test_a_task_error_is_not_a_model_out_of_service(self):
+        Path(self.env["AGEHA_MODELS_OVERLAY"]).write_text(json.dumps(
+            {"roles": {"implement": "agy", "review": "codex"}}))
+        self.script("agy-review-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("codex-fail", "")  # not logged in: unavailable for this task, but it does not rest
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        self.assertFalse((self.state / "resting.json").exists())
+
+
+class EnvironmentRepairTest(RepoFixture):
+    """Roadmap lifecycle/S5: a verification that fails for a missing dependency runs the repository's own setup
+    once, and verification runs again, without spending a round."""
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / "Makefile").write_text(
+            "verify:\n\t@test -e .deps || (echo \"ModuleNotFoundError: No module named 'dep'\"; exit 1)\n"
+            "setup:\n\t@touch .deps\n")
+        (self.repo / ".gitignore").write_text(".deps\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "deps")
+
+    def test_a_missing_dependency_is_set_up_and_verification_passes_in_the_same_round(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual((rc, r["status"], r["rounds"]), (0, "merged", 1), r)
+        self.assertEqual(self.calls("implement"), 1)
+        con = sqlite3.connect(self.state / "events.db")
+        self.assertEqual(con.execute("SELECT count(*) FROM events WHERE type = 'environment_repaired'").fetchone()[0], 1)
+
+    def test_a_code_failure_is_not_repaired(self):
+        (self.repo / "Makefile").write_text("verify:\n\t@! grep -q 'x = 1' calc.py\nsetup:\n\t@touch SETUP_RAN\n")
+        self.git("commit", "-qam", "plain")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        self.script("implement-2.sh", "sed -i 's/x = 1/x = 2/' calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        con = sqlite3.connect(self.state / "events.db")
+        self.assertEqual(con.execute("SELECT count(*) FROM events WHERE type = 'environment_repaired'").fetchone()[0], 0)
+
+
+class RestingTest(unittest.TestCase):
+    def test_back_at_reads_the_cli_s_time_or_rests_a_while(self):
+        from agentkit import task as taskmod
+        now = time.mktime((2026, 12, 11, 11, 42, 0, 0, 0, -1))
+        self.assertEqual(time.localtime(taskmod._back_at("try again at 2:12 PM.", now))[3:5], (14, 12))
+        self.assertGreater(taskmod._back_at("try again at 9:11 AM", now), now)  # tomorrow
+        self.assertEqual(taskmod._back_at("rate limited", now), now + taskmod.REST_S)
+
+    def test_limit_words(self):
+        from agentkit import runtimes
+        for text in ("You've hit your usage limit.", "429 Too Many Requests", "rate_limit_error", "quota exceeded",
+                     "Overloaded"):
+            self.assertTrue(runtimes.limited(text), text)
+        for text in ("not logged in", "exited 1", ""):
+            self.assertFalse(runtimes.limited(text), text)
+
+    def test_codex_detail_names_the_cause_not_the_warning(self):
+        from agentkit import runtimes
+        out = json.dumps({"type": "turn.failed", "error": {"message": "You've hit your usage limit."}})
+        self.assertIn("usage limit", runtimes._codex_error_detail(out, "WARNING: approvals\n"))
 
 
 class ContractNormalizationTest(unittest.TestCase):

@@ -29,6 +29,6 @@ purpose: Every runtime-shaping number is a registered starting value with a safe
   the machine with an audit of each change and its evidence; a test rejects new fixed constants.
 
 ### S5: Environment and transient failures recover inside the task
-status: todo
+status: done
 purpose: A missing dependency runs the deterministic setup repair and the phase reruns; transient model
   failures retry or move to another eligible model; only the person's decisions pause the task.

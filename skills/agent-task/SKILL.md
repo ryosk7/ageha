@@ -76,6 +76,10 @@ the same way.
      architect first: it amends the spec, the amendment passes the contract review, and the implementer goes on
      in the same task and worktree (`redesign` and `spec_amended` events). The stops below reach you only when
      the architect could not amend (its refused amendment is named in the message) or after 3 such redesigns.
+   - A model out of service (usage or rate limit, not logged in) hands its role to another eligible model inside
+     the task (`model_unavailable` event); a rate-limited one rests until it is back, and new tasks leave it out.
+     A missing dependency runs the repository's setup once (`environment_repaired`). Only when no model is left
+     for a role does the task stop (`unavailable` / `rate_limited`).
    - `4` escalated, `stop_reason` `spec_conflict`: a reviewer showed that the spec contradicts itself, so no
      implementation can pass. Redesign, do not retry: read the conflicting findings (both sides are in
      `evidence`), decide which requirement gives way or what replaces both, and write the amended spec. If the

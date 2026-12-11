@@ -7,6 +7,7 @@ FAKE_VENDOR=codex|agy. Per call number n, FAKE_DIR may hold:
   <vendor>-architect-<n>.json  the spec amendment to return when asked as the architect (default: an invalid one,
                              empty allowed_paths, so the amendment is refused)
   <vendor>-fail              exit 1 (e.g. not logged in)
+  <vendor>-limit             fail as the real CLI does at its usage limit (its text: the file's content)
 Records argv, cwd and prompt as <vendor>-argv-<n>.json / <vendor>-cwd-<n> / <vendor>-prompt-<n>.txt.
 """
 
@@ -36,6 +37,15 @@ else:
 (d / f"{vendor}-prompt-{n}.txt").write_text(prompt)
 if (d / f"{vendor}-fail").exists():
     sys.exit("fake vendor: not logged in")
+if (d / f"{vendor}-limit").exists():
+    msg = (d / f"{vendor}-limit").read_text() or "You've hit your usage limit. Try again at 2:12 PM."
+    if vendor == "codex":  # the cause is in the JSON events; stderr holds an unrelated warning
+        print(json.dumps({"type": "error", "message": msg}))
+        print(json.dumps({"type": "turn.failed", "error": {"message": msg}}))
+        sys.stderr.write("WARNING: This thread is configured to ask a human for approval.\n")
+        sys.exit(1)
+    print(json.dumps({"conversation_id": "c", "status": "ERROR", "error": msg}))
+    sys.exit(0)
 if (d / f"{vendor}-review-{n}.sh").exists():
     subprocess.run(["sh", str(d / f"{vendor}-review-{n}.sh")], check=True)
 if "member of a council" in prompt:  # ageha council: an independent answer

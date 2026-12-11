@@ -24,7 +24,7 @@ def stop_labels() -> dict[str, str]:
     return {"not_fixed": say("findings not fixed"), "no_progress": say("no progress"),
             "max_rounds": say("runaway rail"), "spec_conflict": say("spec contradicts itself"),
             "timeout": say("timed out"), "output_cap": say("output limit"), "budget": say("token budget"),
-            "interrupted": say("interrupted"), "agent_error": say("agent error"),
+            "interrupted": say("interrupted"), "agent_error": say("agent error"), "rate_limited": say("usage limit"),
             "gate_failure": say("merge gate failed"), "contract_rejected": say("spec returned"),
             "rebase_conflict": say("conflicts with main"), "held": say("waiting for selection"), "error": say("error")}
 

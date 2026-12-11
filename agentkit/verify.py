@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,6 +37,47 @@ def run(root: Path) -> Result:
     except subprocess.TimeoutExpired:
         out, ok, summary = "", False, f"timed out after {TIMEOUT_S}s"
     return Result(ok, entry.label, summary, "\n".join(out.rstrip().splitlines()[-TAIL:]))
+
+
+# A failure that says a dependency is missing from the environment, not that the code is wrong.
+MISSING = re.compile(r"No module named|command not found|Cannot find module|ERR_MODULE_NOT_FOUND"
+                     r"|not installed|executable file not found", re.IGNORECASE)
+
+
+def setup_entry(root: Path) -> tuple[str, ...] | None:
+    """The repository's own way to set its environment up: a Makefile `setup` target, a package.json `setup`
+    script, or `npm ci` for a package-lock.json without node_modules."""
+    for name in ("GNUmakefile", "makefile", "Makefile"):
+        mk = root / name
+        if mk.is_file() and re.search(r"(?m)^setup\s*:", mk.read_text(errors="replace")):
+            return ("make", "setup")
+    pkg = root / "package.json"
+    if pkg.is_file():
+        try:
+            scripts = json.loads(pkg.read_text()).get("scripts") or {}
+        except (ValueError, AttributeError):
+            scripts = {}
+        if isinstance(scripts, dict) and "setup" in scripts:
+            return ("npm", "run", "--silent", "setup")
+        if (root / "package-lock.json").is_file() and not (root / "node_modules").is_dir():
+            return ("npm", "ci")
+    return None
+
+
+def repair(root: Path, failed: Result) -> Result | None:
+    """When verification failed for a missing dependency and the repository says how to set itself up, run that
+    (roadmap lifecycle/S5): the environment is repaired deterministically, without spending a round on it.
+    None when the failure is not about the environment or there is no setup to run."""
+    argv = setup_entry(root) if not failed.ok and MISSING.search(failed.tail) else None
+    if argv is None:
+        return None
+    label = " ".join(argv)
+    try:
+        p = subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return Result(False, label, f"{label} failed: {e}", "")
+    return Result(p.returncode == 0, label, f"exit {p.returncode}",
+                  "\n".join((p.stdout + p.stderr).rstrip().splitlines()[-TAIL:]))
 
 
 def acceptance(root: Path, commands: tuple[str, ...]) -> Result | None:

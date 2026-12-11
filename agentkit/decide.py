@@ -100,7 +100,7 @@ def open_blocking(rnd: dict) -> list[dict]:
 # States with a next step for people (text: next_step()).
 NEXT_STEP_STATES = ("running", "stale", "needs_human", "contract_rejected", "not_fixed", "no_progress", "max_rounds",
                     "spec_conflict", "timeout", "output_cap", "budget", "interrupted", "agent_error", "gate_failure",
-                    "merged", "discarded", "error", "consult", "intent", "rebase_conflict")
+                    "merged", "discarded", "error", "consult", "intent", "rebase_conflict", "rate_limited")
 
 
 # Who acts next on a task in each state (roadmap process/S7): nothing should wait for someone to notice.
@@ -113,6 +113,7 @@ OWNERS = {
     "not_fixed": "architect", "no_progress": "architect", "max_rounds": "architect",
     "stale": "chief", "timeout": "chief", "budget": "chief", "output_cap": "chief", "interrupted": "chief",
     "agent_error": "chief", "gate_failure": "chief", "error": "chief", "rebase_conflict": "chief",
+    "rate_limited": "chief",
 }
 
 
@@ -154,6 +155,8 @@ def next_step(state: str) -> str:
         "output_cap": say("The implementer's output exceeded the limit. Split the task into smaller ones and resubmit"),
         "interrupted": say("Interrupted. Look at the saved diff, then resubmit or discard"),
         "agent_error": say("Agent error. Read the log, fix the cause and resubmit"),
+        "rate_limited": say("Every model that can take a role is at its usage limit. Resume the task once one is "
+                            "back (resting models and when they are back: the state dir's resting.json)"),
         "gate_failure": say("A merge precondition broke (such as a rebase conflict). Check the change and approve "
                             "again, or resubmit"),
         "rebase_conflict": say("Approved, but the base moved and conflicts with the change. Hand it back to the "
