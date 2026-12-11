@@ -5,17 +5,19 @@ goal: Bare `ageha` opens ageha's own chat, where the person talks to their bots 
 ## Steps
 
 ### S1: One approval module with the human check at the merge entry point
-status: todo
+status: done
+pr: 19
 purpose: The terminal and the chat share one approval implementation, and no caller can approve without
   the human check.
 
 ### S2: A minimal chat screen
-status: todo
+status: done
+pr: 21
 purpose: Bare `ageha` opens a chat over the chat log; `/approve` is handled by the screen itself (never by a
   bot), with the same summary and y/N as `ageha approve`.
 
 ### S3: chief joins the chat
-status: todo
+status: doing
 purpose: The chief bot answers in the chat from its folder (AGENTS.md) and hands code changes to the
   pipeline.
 
