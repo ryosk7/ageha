@@ -118,7 +118,7 @@ def check(decisions: list[Decision]) -> list[Decision]:
 def load_dir(path: Path) -> list[Decision]:
     if not path.is_dir():
         return []
-    return check([parse(f.name, f.read_text()) for f in sorted(path.glob("*.md")) if ID.match(f.stem)])
+    return check([parse(f.name, f.read_text()) for f in sorted(path.glob("*.md")) if _entry(f.name)])
 
 
 def load_at(repo: Path, sha: str) -> list[Decision]:
@@ -129,11 +129,21 @@ def load_at(repo: Path, sha: str) -> list[Decision]:
         return []
     out = []
     for name in p.stdout.split():
-        if ID.match(Path(name).stem) and name.endswith(".md"):
+        if _entry(name):
             text = subprocess.run(["git", "-C", str(repo), "show", f"{sha}:{DIR}/{name}"],
                                   capture_output=True, text=True, check=True).stdout
             out.append(parse(name, text))
     return check(out)
+
+
+def _entry(name: str) -> bool:
+    """A decision file. Any other Markdown file there is a mistake (a typo would silently drop a decision),
+    except README.md."""
+    if not name.endswith(".md") or name == "README.md":
+        return False
+    if not ID.match(Path(name).stem):
+        raise LedgerError(f"{name}: a file in {DIR} must be named after its id (D-0001.md)")
+    return True
 
 
 def personal_dir() -> Path:
@@ -148,20 +158,25 @@ def select(decisions: list[Decision], areas: tuple[str, ...] = ()) -> list[Decis
 
 
 def prompt_section(decisions: list[Decision]) -> str:
-    """The ledger as agents read it: fixed constraints, then open questions they must not settle."""
+    """The ledger as agents read it: open questions they must not settle, then the fixed constraints. Never
+    cut: an entry dropped silently is the drift this ledger exists to stop, so too much raises instead (the
+    spec must name fewer `areas`)."""
     active = [d for d in decisions if d.status == "active"]
     open_ = [d for d in decisions if d.status == "open"]
     if not active and not open_:
         return ""
-    lines = ["DECISIONS (made by the person; fixed constraints. Never contradict one. If the spec or the work "
-             "would, say so and cite its id: that is a reason to stop, not to work around it):"]
-    lines += [f"- {d.id} [{d.area}] {d.statement}" for d in active]
+    lines = []
     if open_:
         lines.append("OPEN QUESTIONS (the person has not decided these; do not decide them in code or spec):")
         lines += [f"- {d.id} [{d.area}] {d.statement}" for d in open_]
+    if active:
+        lines.append("DECISIONS (made by the person; fixed constraints. Never contradict one. If the spec or the "
+                     "work would, say so and cite its id: that is a reason to stop, not to work around it):")
+        lines += [f"- {d.id} [{d.area}] {d.statement}" for d in active]
     text = "\n".join(lines)
     if len(text) > PROMPT_MAX_CHARS:
-        text = text[:PROMPT_MAX_CHARS].rsplit("\n", 1)[0] + "\n- (more entries cut: narrow the spec's areas)"
+        raise LedgerError(f"the decisions for this task take {len(text)} characters (limit {PROMPT_MAX_CHARS}); "
+                          "name fewer `areas` in the spec")
     return text + "\n\n"
 
 

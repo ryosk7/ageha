@@ -129,9 +129,9 @@ def _context(repo: Path, sha: str, spec: Spec) -> tuple[str, dict]:
             text += roadmap.prompt_section(r, step_id)
             info.update(roadmap=spec.roadmap, goal=r.goal, step=f"{s.id}: {s.title}", purpose=s.purpose)
         chosen = decisions.select(decisions.load_at(repo, sha), spec.areas)
+        text += decisions.prompt_section(chosen)
     except (roadmap.RoadmapError, decisions.LedgerError) as e:
-        raise GateFailure(f"the roadmap or decision ledger at {sha[:8]} is invalid: {e}") from e
-    text += decisions.prompt_section(chosen)
+        raise GateFailure(f"the roadmap or decision ledger at {sha[:8]} cannot be used: {e}") from e
     info["decisions"] = list(decisions.ids(chosen))
     info["open_questions"] = [d.id for d in chosen if d.status == "open"]
     return text, info
@@ -240,6 +240,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
     brief = _brief(repo, t.base_sha)
     context, t.context = _context(repo, t.base_sha, spec)
     decision_ids = tuple(t.context["decisions"])
+    events.append(t.id, "context_loaded", **t.context)
     models = registry.load()
     cast = fit.team(models)
     t.implementer = cast.implementer.name
@@ -260,7 +261,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, resume_fro
         _step(t, "contract", f"contract review (independent {cast.contract.name})...", who=[cast.contract.name])
         with tracing.phase("contract review", "evaluator", **tracing.metadata(reviewer=cast.contract.name)):
             t.contract = agents.review_contract(cast.contract, wt, spec.visible, t.dir / "logs" / "contract.txt",
-                                                scratch, brief, context)
+                                                scratch, brief, context, decision_ids, bool(spec.roadmap))
             tracing.annotate(output=t.contract)
         events.append(t.id, "contract_reviewed", **t.contract)
         if t.contract["agree"]:

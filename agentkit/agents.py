@@ -242,10 +242,12 @@ def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dic
 
 
 def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path, scratch: Path,
-                    brief: str | None = None, context: str = "") -> dict:
+                    brief: str | None = None, context: str = "", decision_ids: tuple[str, ...] = (),
+                    has_roadmap: bool = False) -> dict:
     """`context`: the roadmap step and the decisions (agentkit/roadmap.py, agentkit/decisions.py)."""
     prompt = CONTRACT_PROMPT.format(brief=brief_section(brief) + context, spec=spec_text)
-    return normalize_contract(judge_call(model, "contract", worktree, prompt, CONTRACT_SCHEMA, log_path, scratch))
+    return normalize_contract(judge_call(model, "contract", worktree, prompt, CONTRACT_SCHEMA, log_path, scratch),
+                              decision_ids, has_roadmap)
 
 
 def weak_tests_section(tests: tuple[str, ...], guarantees: tuple[str, ...] = ()) -> str:
@@ -307,18 +309,23 @@ def _issue_field(item: dict, key: str) -> str:
     return str(item[key]).strip() if key in item else ""
 
 
-def normalize_contract(result: dict) -> dict:
+def normalize_contract(result: dict, decision_ids: tuple[str, ...] = (), has_roadmap: bool = False) -> dict:
     """Enforce what the schema cannot express: only a named defect in an acceptance criterion blocks.
     A blocking kind without a named criterion, or an advice kind, becomes non-blocking advice; a bare
-    string (legacy shape) still blocks. The model's own `agree` is ignored."""
+    string (legacy shape) still blocks. A decision_conflict blocks only when it names a decision the reviewer
+    was given, or "purpose" when the task has a roadmap step. The model's own `agree` is ignored."""
     blocking, advice = [], []
     issues = result.get("issues")
     for item in issues if isinstance(issues, list) else []:
         if isinstance(item, str):
             blocking.append(item)
         elif isinstance(item, dict):
-            rendered = f"{_issue_field(item, 'kind')}: {_issue_field(item, 'criterion')}: {_issue_field(item, 'detail')}"
-            (blocking if _issue_field(item, "kind") != "advice" and _issue_field(item, "criterion") else advice).append(rendered)
+            kind, criterion = _issue_field(item, "kind"), _issue_field(item, "criterion")
+            rendered = f"{kind}: {criterion}: {_issue_field(item, 'detail')}"
+            named = bool(criterion)
+            if kind == "decision_conflict":
+                named = criterion in decision_ids or (criterion.lower() == "purpose" and has_roadmap)
+            (blocking if kind != "advice" and named else advice).append(rendered)
     return {"agree": not blocking, "issues": blocking, "advice": advice}
 
 

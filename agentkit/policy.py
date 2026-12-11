@@ -33,6 +33,9 @@ JUDGE_GLOBS = (
     "evals/**",  # the harness regression suite: an implementer or optimizer must not grade itself
     "models.json",  # model profiles decide who implements and who reviews
 )
+# What the person decided and what every agent is told: a change here is a change of a decision, a plan or
+# the agents' brief, and only the person makes it (docs/decisions, D-0036). Any repository using ageha.
+DECISION_GLOBS = ("docs/decisions/**", "docs/roadmaps/**", "AGENTS.md", "CLAUDE.md")
 DEPENDENCY_GLOBS = (
     "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "requirements*.txt", "poetry.lock",
     "uv.lock", "Pipfile*", "go.mod", "go.sum", "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock",
@@ -171,6 +174,8 @@ def human_review_reasons(changes: list[Change], diff_text: str, allowed_paths: t
                 reasons.append(f"scope: {p} is outside allowed_paths")
             if match(p, JUDGE_GLOBS):
                 reasons.append(f"judge: {p} configures verification, lint, CI or this policy")
+            if match(p, DECISION_GLOBS):
+                reasons.append(f"decision: {p} records the person's decisions, a roadmap or the agents' brief")
             if match(p, DEPENDENCY_GLOBS):
                 reasons.append(f"dependency/infra: {p}")
             if match(p, IRREVERSIBLE_GLOBS):
