@@ -68,6 +68,26 @@ class DecideTest(unittest.TestCase):
         r3["tree"] = "C"
         self.assertEqual(decide.after_round([r1, r2, r3], 8).action, "next_round")
 
+    def test_returning_to_an_unjudged_state_or_with_fixes_is_not_an_oscillation(self):
+        r1, r2, r3 = rnd("timed out"), rnd("request_changes", 2), rnd("request_changes", 1)
+        r1["tree"], r2["tree"], r3["tree"] = "A", "B", "A"  # round 1 was never judged (a timeout)
+        self.assertEqual(decide.after_round([r1, r2, r3], 8).action, "next_round")
+        r1["outcome"] = "request_changes"
+        r1["review"] = {"findings": [{"severity": "blocking"}] * 3}
+        r3["review"]["previous"] = [{"number": 1, "status": "fixed"}]  # reviewers saw a fix
+        self.assertEqual(decide.after_round([r1, r2, r3], 8).action, "next_round")
+
+    def test_the_rail_names_no_progress_when_there_was_none(self):
+        r1, r2 = rnd("request_changes", 1), rnd("request_changes", 1)
+        r2["review"]["previous"] = [{"number": 1, "status": "not_fixed"}]
+        self.assertEqual(decide.after_round([r1, r2], 2).reason, "not_fixed")
+
+    def test_oscillation_names_the_round_as_the_task_counts_it(self):
+        r1, r2, r3 = rnd("request_changes", 3), rnd("request_changes", 2), rnd("request_changes", 1)
+        for r, n, tree in ((r1, 4, "A"), (r2, 5, "B"), (r3, 6, "A")):
+            r["round"], r["tree"] = n, tree
+        self.assertIn("after round 4", decide.after_round([r1, r2, r3], 8).detail)
+
     def test_two_rounds_without_changes_stop(self):
         d = decide.after_round([rnd("no changes"), rnd("no changes")], 8)
         self.assertEqual((d.action, d.reason), ("stop", "no_progress"))
@@ -75,9 +95,9 @@ class DecideTest(unittest.TestCase):
 
     def test_the_same_verification_failure_twice_stops_but_a_different_one_goes_on(self):
         a, b = rnd("verify failed"), rnd("verify failed")
-        a["verify_summary"] = b["verify_summary"] = "FAILED test_div"
+        a["verify_failure"] = b["verify_failure"] = "print-1"
         self.assertEqual(decide.after_round([a, b], 8).reason, "no_progress")
-        b["verify_summary"] = "FAILED test_mod"
+        b["verify_failure"] = "print-2"  # same exit code, different failure: it moved on
         self.assertEqual(decide.after_round([a, b], 8).action, "next_round")
 
     def test_fixed_previous_finding_is_progress_even_with_a_new_one(self):
@@ -509,3 +529,16 @@ class NewIdTest(unittest.TestCase):
             with ThreadPoolExecutor(8) as pool:
                 ids = list(pool.map(lambda _: store.new_id("same title"), range(16)))
         self.assertEqual(len(set(ids)), 16)
+
+
+class FailurePrintTest(unittest.TestCase):
+    """Two verification failures are 'the same' by their output, not by the exit code alone (lifecycle/S3)."""
+
+    def test_durations_and_temp_paths_do_not_count_but_the_failure_does(self):
+        from agentkit import task, verify
+        def r(tail):
+            return verify.Result(False, "make verify", "exit 2", tail)
+        a = task._failure_print(r("FAIL: test_div\nRan 655 tests in 103.2s\n/tmp/tmpab12/x"))
+        self.assertEqual(a, task._failure_print(r("FAIL: test_div\nRan 655 tests in 99.8s\n/tmp/tmpzz/x")))
+        self.assertNotEqual(a, task._failure_print(r("FAIL: test_mod\nRan 655 tests in 103.2s\n/tmp/tmpab12/x")))
+        self.assertEqual(task._failure_print(verify.Result(True, "make verify", "exit 0", "")), "")

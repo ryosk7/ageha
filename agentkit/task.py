@@ -11,6 +11,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -489,7 +490,7 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
             v = verify.run(wt)
             tracing.annotate(output=v.summary, **tracing.metadata(ok=v.ok, command=v.label),
                              level=None if v.ok else "WARNING")
-        rnd.update(verify_ok=v.ok, verify_label=v.label, verify_summary=v.summary)
+        rnd.update(verify_ok=v.ok, verify_label=v.label, verify_summary=v.summary, verify_failure=_failure_print(v))
         events.append(t.id, "verified", round=n, ok=v.ok, label=v.label, summary=v.summary)
         if not v.ok:
             rnd["outcome"] = "verify failed"
@@ -506,7 +507,8 @@ def _loop(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, models: di
 
         failed = verify.acceptance(wt, spec.acceptance)
         if failed is not None:
-            rnd.update(verify_ok=False, verify_label="acceptance", verify_summary=failed.summary, outcome="verify failed")
+            rnd.update(verify_ok=False, verify_label="acceptance", verify_summary=failed.summary, outcome="verify failed",
+                       verify_failure=_failure_print(failed))
             t.save()
             events.append(t.id, "verified", round=n, ok=False, label="acceptance", summary=failed.summary)
             _say(f"round {n}: hidden acceptance check failed ({failed.summary})")
@@ -742,6 +744,16 @@ def _redesign(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         return spec, _stop(t, reason, Status.ESCALATED,
                            f"{message} (the architect's amendment was refused: {'; '.join(problems)})")
     return _contract(t, new, wt, scratch, cast, brief, context, decision_ids)
+
+
+def _failure_print(v: verify.Result) -> str:
+    """What a verification failure looked like, without what changes on every run (durations, temp paths,
+    addresses): two rounds failing alike have the same print (decide.after_round: no progress)."""
+    if v.ok:
+        return ""
+    text = re.sub(r"\d+(\.\d+)?\s*(s|ms|seconds?)\b", "T", v.tail)
+    text = re.sub(r"/tmp/\S+|0x[0-9a-f]+", "X", text)
+    return pins.digest(f"{v.label}\n{v.summary}\n{text}")
 
 
 def _issue_text(f: dict) -> str:
