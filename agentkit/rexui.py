@@ -119,6 +119,7 @@ def run_in_background(argv: list[str], cwd: Path) -> int:
     report = store.ROOT / "reports" / f"{uuid.uuid4().hex}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
     log = report.with_suffix(".log")
+    reap()
     env = {**os.environ, DETACHED: "1", REPORT: str(report), CALLER: str(os.getpid())}
     dash = ensure_dashboard()
     if dash:
@@ -175,17 +176,37 @@ def _pane_lock():
         yield store.ROOT / PANE_LOCK
 
 
+def _holder_gone(holder: str) -> tuple[bool, Task | None]:
+    try:
+        h = store.load(holder)
+    except (OSError, ValueError, KeyError):
+        return True, None
+    return not (h.status == Status.RUNNING and store.pid_alive(h.pid)), h
+
+
+def reap() -> None:
+    """Close the pane of a holder that is no longer running (it was reconciled where Rex could not be reached)."""
+    if not available() or not (store.ROOT / PANE_LOCK).exists():
+        return
+    with _pane_lock() as holder_file:
+        holder = holder_file.read_text().strip() if holder_file.exists() else ""
+        if not holder:
+            return
+        gone, h = _holder_gone(holder)
+        if gone:
+            if h is not None and h.agent_block:
+                _rex("block", "close", h.agent_block)
+            holder_file.unlink()
+
+
 def _claim(t: Task) -> bool:
     """Take the one implementer pane for `t`, unless a running task holds it. A holder that is no longer running
     (it ended without giving it back: a crash, a kill) loses it, and its pane is closed."""
     with _pane_lock() as holder_file:
         holder = holder_file.read_text().strip() if holder_file.exists() else ""
         if holder and holder != t.id:
-            try:
-                h = store.load(holder)
-            except (OSError, ValueError, KeyError):
-                h = None
-            if h is not None and h.status == Status.RUNNING and store.pid_alive(h.pid):
+            gone, h = _holder_gone(holder)
+            if not gone:
                 return False
             if h is not None and h.agent_block:
                 _rex("block", "close", h.agent_block)
