@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO
@@ -32,9 +32,11 @@ class Timeout(Exception):
 
 @dataclass(frozen=True)
 class Grant:
-    """What `slot` yields when granted: other live holders at grant time, and the scope's limit then."""
+    """What `slot` yields when granted: other live holders at grant time, the scope's limit then, and the
+    descriptor of this holder's hold file (the one carrying the shared `flock` a child may inherit)."""
     others: int
     limit: int
+    hold_fd: int = field(default=-1, compare=False)
 
 
 _FDS_LOCK = threading.Lock()
@@ -199,6 +201,44 @@ def _release(hold_path: Path, hold_f: IO[bytes]) -> None:
         _unlock_and_close(hold_f)
 
 
+def _release_hold(scope: str, hold_path: Path, hold_f: IO[bytes]) -> None:
+    # Close the descriptor without flock(LOCK_UN): the shared lock belongs to the open file description, and
+    # LOCK_UN would drop it for a child that inherited the descriptor too. The kernel releases the lock only
+    # when the last descriptor to that description closes; until then the hold file keeps its slot counted.
+    _close_tracked(hold_f)
+    lock_path = _dir() / f"{_digest(scope)}.lock"
+    try:
+        lock_f = _acquire_state_lock(scope, lock_path, "ab", modelfacts.FACTS_LOCK_WAIT_S)
+    except Timeout:
+        # The probe is skipped; the now-unlocked hold file is removed by the next caller's
+        # _count_holders(cleanup=True) scan.
+        return
+    assert lock_f is not None
+    try:
+        # Every holder scan runs under the state lock, so a probe inside the same lock can never be seen as
+        # a live holder. The probe is always closed (releasing its exclusive lock) before the state lock is
+        # released, even when the flock or the unlink fails; a failed unlink propagates.
+        probe: IO[bytes] | None = None
+        try:
+            try:
+                probe = _open_tracked(hold_path, "rb")
+            except FileNotFoundError:
+                return
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                # A child still holds the shared lock: the entry stays, and the next caller drops it once the
+                # hold file can be locked exclusively.
+                return
+            with contextlib.suppress(FileNotFoundError):
+                hold_path.unlink()
+        finally:
+            if probe is not None:
+                _close_tracked(probe)
+    finally:
+        _unlock_and_close(lock_f)
+
+
 def _acquire_state_lock(
     scope: str, lock_path: Path, mode: str, wait_s: float, *, missing_ok: bool = False
 ) -> IO[bytes] | None:
@@ -283,7 +323,7 @@ def _acquire_slot(scope: str, start_limit: int, timeout_s: float) -> tuple[Grant
                     except BaseException:
                         _release(hold_path, hold_f)
                         raise
-                    return Grant(others=holders, limit=limit), hold_path, hold_f, os.getpid()
+                    return Grant(others=holders, limit=limit, hold_fd=hold_f.fileno()), hold_path, hold_f, os.getpid()
         finally:
             if locked:
                 _unlock_and_close(lock_f)
@@ -299,13 +339,27 @@ def _acquire_slot(scope: str, start_limit: int, timeout_s: float) -> tuple[Grant
 
 @contextlib.contextmanager
 def slot(scope: str, start_limit: int, timeout_s: float) -> Iterator[Grant]:
-    """Wait for a slot in `scope` up to `timeout_s`, yielding Grant(others, limit) until block exit."""
+    """Wait for a slot in `scope` up to `timeout_s`, yielding Grant(others, limit, hold_fd) until block exit.
+
+    On exit the taker's own hold descriptor is closed and the hold file is removed only if no child that
+    inherited it (through `child_kwargs`) still holds it; otherwise it stays until the last such holder ends.
+    """
     grant, hold_path, hold_f, owner_pid = _acquire_slot(scope, start_limit, timeout_s)
     try:
         yield grant
     finally:
         if os.getpid() == owner_pid:
-            _release(hold_path, hold_f)
+            _release_hold(scope, hold_path, hold_f)
+
+
+def child_kwargs(grant: Grant) -> dict:
+    """`subprocess` keyword arguments that keep `grant`'s slot live inside the child.
+
+    The supported launch is `subprocess.Popen`/`run` without `preexec_fn` (`start_new_session=True` is fine),
+    started while the `slot` block is still open: the child inherits the hold descriptor, and the slot stays
+    counted until the child (and any process it passed the descriptor on to) ends.
+    """
+    return {"pass_fds": (grant.hold_fd,)}
 
 
 def report(scope: str, overflowed_under_load: bool, ok: bool) -> int | None:

@@ -50,6 +50,28 @@ def _wait_file(path: Path, timeout: float = 5.0) -> str:
     raise AssertionError(f"timed out waiting for {path}")
 
 
+def _pid_gone(pid: int, timeout: float = 5.0) -> None:
+    """Wait until `pid` has really exited: by the time a process is a zombie (or has been reaped) the kernel has
+    closed all of its descriptors, so any slot it was holding is released. A done-file written just before exit
+    is not enough evidence, because the process may still be scheduled out and still own the descriptor."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()[0]
+        except (OSError, IndexError):
+            # The entry vanished or the read came back torn: poll again.
+            time.sleep(0.01)
+            continue
+        if state == "Z":
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"timed out waiting for pid {pid} to exit")
+
+
 def _spawn_py(code: str, env_extra: dict[str, str] | None = None) -> subprocess.Popen:
     env = {**os.environ, "PYTHONPATH": str(ROOT), **(env_extra or {})}
     return subprocess.Popen(
@@ -73,6 +95,59 @@ def _try_lock_from_subprocess(lock_path: Path) -> bool:
     )
     r = subprocess.run([sys.executable, "-c", code, str(lock_path)], timeout=5.0)
     return r.returncode == 0
+
+
+def _wait_code(ready_f: Path, stop_f: Path, done_f: Path | None = None) -> str:
+    """A child program: writes a ready file, waits for a stop file, and (before exiting) a done file."""
+    code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        f"Path({str(ready_f)!r}).write_text('1')\n"
+        f"while not Path({str(stop_f)!r}).exists():\n"
+        "    time.sleep(0.02)\n"
+    )
+    if done_f is not None:
+        code += f"Path({str(done_f)!r}).write_text('1')\n"
+    return code
+
+
+def _spawner_child_code(grand_ready_f: Path, done_f: Path, grand_code: str, grand_pid_f: Path) -> str:
+    """A child program: spawns a grandchild that inherits the hold descriptor, records the grandchild's pid,
+    waits for the grandchild's ready file, then exits so the grandchild is the only remaining holder."""
+    return (
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "fd = int(sys.argv[1])\n"
+        f"grand_code = {grand_code!r}\n"
+        "p = subprocess.Popen([sys.executable, '-c', grand_code, str(fd)], start_new_session=True, pass_fds=(fd,))\n"
+        f"Path({str(grand_pid_f)!r}).write_text(str(p.pid))\n"
+        f"while not Path({str(grand_ready_f)!r}).exists():\n"
+        "    time.sleep(0.02)\n"
+        f"Path({str(done_f)!r}).write_text('1')\n"
+    )
+
+
+def _taker_code(scope: str, child_code: str, ready_f: Path, *, use_kwargs: bool = True,
+                wait_child_exit: bool = False, after_block: list[str] | None = None,
+                child_pid_f: Path | None = None) -> str:
+    """A taker process: takes the slot, starts the child the way the runtimes do, and writes a ready file.
+    If `child_pid_f` is given, the direct child's pid is written there so the test can wait for its real exit."""
+    kwargs = ", **admission.child_kwargs(g)" if use_kwargs else ""
+    lines = [
+        "import subprocess, sys, time",
+        "from pathlib import Path",
+        "from agentkit import admission",
+        f"child_code = {child_code!r}",
+        f"with admission.slot({scope!r}, 1, 5.0) as g:",
+        f"    p = subprocess.Popen([sys.executable, '-c', child_code, str(g.hold_fd)], start_new_session=True{kwargs})",
+    ]
+    if child_pid_f is not None:
+        lines.append(f"    Path({str(child_pid_f)!r}).write_text(str(p.pid))")
+    lines.append(f"    Path({str(ready_f)!r}).write_text('1')")
+    if wait_child_exit:
+        lines.append("    p.wait(timeout=5.0)")  # the child process has ended; its descriptor is closed
+    lines += after_block if after_block is not None else ["    while True:", "        time.sleep(1.0)"]
+    return "\n".join(lines) + "\n"
 
 
 class _FakeClock:
@@ -816,6 +891,315 @@ if pid == 0:
                 self.assertEqual(g, admission.Grant(others=0, limit=1))
 
         self.assertTrue(moved)
+        self.assertEqual(self._holds(scope), [])
+
+    # ---------------------------------------------------------------- S3.2: the slot stays held by the child (task 2)
+
+    def test_child_keeps_slot_after_taker_sigkill(self):
+        # AC1/G1: the taker is SIGKILLed; the child that inherited the hold descriptor keeps the slot until it ends.
+        scope = "test:child-sigkill"
+        prefix = "cs"
+        taker_ready_f = Path(self.tmp.name) / f"{prefix}.ready"
+        child_ready_f = Path(self.tmp.name) / f"{prefix}.child-ready"
+        child_done_f = Path(self.tmp.name) / f"{prefix}.child-done"
+        child_stop_f = Path(self.tmp.name) / f"{prefix}.child-stop"
+        child_pid_f = Path(self.tmp.name) / f"{prefix}.child-pid"
+        taker = _spawn_py(
+            _taker_code(
+                scope, _wait_code(child_ready_f, child_stop_f, child_done_f), taker_ready_f,
+                child_pid_f=child_pid_f,
+            ),
+            {"AGEHA_FACTS_DIR": self.tmp.name},
+        )
+        child_pid: int | None = None
+        try:
+            _wait_file(taker_ready_f)
+            _wait_file(child_ready_f)
+            child_pid = int(_wait_file(child_pid_f).strip())
+            self.assertEqual(len(self._holds(scope)), 1)
+            os.kill(taker.pid, signal.SIGKILL)
+            taker.wait(timeout=5.0)
+
+            with self.assertRaises(admission.Timeout):
+                with admission.slot(scope, 1, 0.0):
+                    pass
+            self.assertEqual({r["scope"]: r for r in admission.status()}[scope]["holders"], 1)
+
+            child_stop_f.write_text("1")
+            _pid_gone(child_pid)  # its descriptors are closed only once the child process has really exited
+            # No deadline wait: the slot must be free the instant the child is gone.
+            with admission.slot(scope, 1, 0.0) as g:
+                self.assertEqual(g, admission.Grant(others=0, limit=1))
+            self.assertEqual(self._holds(scope), [])
+        finally:
+            child_stop_f.write_text("1")
+            if taker.poll() is None:
+                taker.kill()
+                taker.wait(timeout=5.0)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if taker.stderr:
+                taker.stderr.close()
+
+    def test_child_keeps_slot_after_taker_normal_exit(self):
+        # AC2/G2: the taker leaves the block normally while the child runs; the slot stays counted until the child ends.
+        scope = "test:child-normal"
+        prefix = "cn"
+        taker_ready_f = Path(self.tmp.name) / f"{prefix}.ready"
+        taker_stop_f = Path(self.tmp.name) / f"{prefix}.taker-stop"
+        leave_f = Path(self.tmp.name) / f"{prefix}.leave"
+        child_ready_f = Path(self.tmp.name) / f"{prefix}.child-ready"
+        child_done_f = Path(self.tmp.name) / f"{prefix}.child-done"
+        child_stop_f = Path(self.tmp.name) / f"{prefix}.child-stop"
+        child_pid_f = Path(self.tmp.name) / f"{prefix}.child-pid"
+        taker = _spawn_py(
+            _taker_code(
+                scope, _wait_code(child_ready_f, child_stop_f, child_done_f), taker_ready_f,
+                after_block=[
+                    f"Path({str(leave_f)!r}).write_text('1')",
+                    f"while not Path({str(taker_stop_f)!r}).exists():",
+                    "    time.sleep(0.02)",
+                ],
+                child_pid_f=child_pid_f,
+            ),
+            {"AGEHA_FACTS_DIR": self.tmp.name},
+        )
+        child_pid: int | None = None
+        try:
+            _wait_file(taker_ready_f)
+            _wait_file(child_ready_f)
+            child_pid = int(_wait_file(child_pid_f).strip())
+            _wait_file(leave_f)  # the taker left the block while the child is still running
+
+            with self.assertRaises(admission.Timeout):
+                with admission.slot(scope, 1, 0.0):
+                    pass
+            self.assertEqual(len(self._holds(scope)), 1)  # the hold file still exists
+
+            child_stop_f.write_text("1")
+            _pid_gone(child_pid)  # its descriptors are closed only once the child process has really exited
+            # No deadline wait: the slot must be free the instant the child is gone.
+            with admission.slot(scope, 1, 0.0) as g:
+                self.assertEqual(g, admission.Grant(others=0, limit=1))
+            self.assertEqual(self._holds(scope), [])  # the stale hold file is gone
+        finally:
+            taker_stop_f.write_text("1")
+            child_stop_f.write_text("1")
+            try:
+                taker.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                taker.kill()
+                taker.wait(timeout=5.0)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if taker.stderr:
+                taker.stderr.close()
+
+    def test_child_without_child_kwargs_does_not_keep_slot(self):
+        # AC3/G3: a child started without child_kwargs holds nothing; task 1's behaviour is unchanged.
+        scope = "test:child-no-kwargs"
+        prefix = "ck"
+        taker_ready_f = Path(self.tmp.name) / f"{prefix}.ready"
+        child_ready_f = Path(self.tmp.name) / f"{prefix}.child-ready"
+        child_stop_f = Path(self.tmp.name) / f"{prefix}.child-stop"
+        taker = _spawn_py(
+            _taker_code(scope, _wait_code(child_ready_f, child_stop_f), taker_ready_f, use_kwargs=False),
+            {"AGEHA_FACTS_DIR": self.tmp.name},
+        )
+        try:
+            _wait_file(taker_ready_f)
+            _wait_file(child_ready_f)
+            os.kill(taker.pid, signal.SIGKILL)
+            taker.wait(timeout=5.0)
+
+            # The child still runs but holds the slot not: it is granted at once.
+            t0 = time.monotonic()
+            with admission.slot(scope, 1, 0.0) as g:
+                self.assertEqual(g, admission.Grant(others=0, limit=1))
+            self.assertLess(time.monotonic() - t0, 0.2)
+            self.assertEqual(self._holds(scope), [])
+        finally:
+            child_stop_f.write_text("1")
+            if taker.poll() is None:
+                taker.kill()
+                taker.wait(timeout=5.0)
+            if taker.stderr:
+                taker.stderr.close()
+
+    def test_hold_file_removed_by_own_exit_when_child_already_exited(self):
+        # AC4: the child exits before the taker leaves the block; the taker's own exit removes the hold file.
+        scope = "test:child-gone"
+        prefix = "cg"
+        taker_ready_f = Path(self.tmp.name) / f"{prefix}.ready"
+        taker_stop_f = Path(self.tmp.name) / f"{prefix}.taker-stop"
+        leave_f = Path(self.tmp.name) / f"{prefix}.leave"
+        child_ready_f = Path(self.tmp.name) / f"{prefix}.child-ready"
+        child_stop_f = Path(self.tmp.name) / f"{prefix}.child-stop"
+        taker = _spawn_py(
+            _taker_code(
+                scope, _wait_code(child_ready_f, child_stop_f), taker_ready_f,
+                wait_child_exit=True,
+                after_block=[
+                    f"Path({str(leave_f)!r}).write_text('1')",
+                    f"while not Path({str(taker_stop_f)!r}).exists():",
+                    "    time.sleep(0.02)",
+                ],
+            ),
+            {"AGEHA_FACTS_DIR": self.tmp.name},
+        )
+        try:
+            _wait_file(taker_ready_f)
+            _wait_file(child_ready_f)
+            child_stop_f.write_text("1")
+            _wait_file(leave_f)  # the taker left the block after the child process had exited
+            self.assertEqual(self._holds(scope), [])  # removed by slot's own exit
+        finally:
+            taker_stop_f.write_text("1")
+            child_stop_f.write_text("1")
+            try:
+                taker.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                taker.kill()
+                taker.wait(timeout=5.0)
+            if taker.stderr:
+                taker.stderr.close()
+
+    def test_grandchild_keeps_slot_after_child_and_taker_end(self):
+        # AC5/G5: the child passes the descriptor on to a grandchild and exits; the slot stays counted until
+        # the grandchild ends.
+        scope = "test:grandchild"
+        prefix = "gc"
+        taker_ready_f = Path(self.tmp.name) / f"{prefix}.ready"
+        child_done_f = Path(self.tmp.name) / f"{prefix}.child-done"
+        child_pid_f = Path(self.tmp.name) / f"{prefix}.child-pid"
+        grand_ready_f = Path(self.tmp.name) / f"{prefix}.grand-ready"
+        grand_done_f = Path(self.tmp.name) / f"{prefix}.grand-done"
+        grand_stop_f = Path(self.tmp.name) / f"{prefix}.grand-stop"
+        grand_pid_f = Path(self.tmp.name) / f"{prefix}.grand-pid"
+        child_code = _spawner_child_code(
+            grand_ready_f, child_done_f, _wait_code(grand_ready_f, grand_stop_f, grand_done_f), grand_pid_f
+        )
+        taker = _spawn_py(
+            _taker_code(scope, child_code, taker_ready_f, child_pid_f=child_pid_f),
+            {"AGEHA_FACTS_DIR": self.tmp.name},
+        )
+        child_pid: int | None = None
+        grand_pid: int | None = None
+        try:
+            _wait_file(taker_ready_f)
+            _wait_file(grand_ready_f)
+            child_pid = int(_wait_file(child_pid_f).strip())
+            grand_pid = int(_wait_file(grand_pid_f).strip())
+            os.kill(taker.pid, signal.SIGKILL)
+            taker.wait(timeout=5.0)
+            _pid_gone(child_pid)  # the direct child has really exited; only the grandchild holds the descriptor
+
+            with self.assertRaises(admission.Timeout):
+                with admission.slot(scope, 1, 0.0):
+                    pass
+
+            grand_stop_f.write_text("1")
+            _pid_gone(grand_pid)  # its descriptors are closed only once the grandchild has really exited
+            # No deadline wait: the slot must be free the instant the grandchild is gone.
+            with admission.slot(scope, 1, 0.0) as g:
+                self.assertEqual(g, admission.Grant(others=0, limit=1))
+            self.assertEqual(self._holds(scope), [])
+        finally:
+            grand_stop_f.write_text("1")
+            if taker.poll() is None:
+                taker.kill()
+                taker.wait(timeout=5.0)
+            for pid in (child_pid, grand_pid):
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if taker.stderr:
+                taker.stderr.close()
+
+    def test_grant_exposes_hold_fd_and_ignores_it_in_equality(self):
+        # AC6: the yielded Grant carries the open hold descriptor; equality ignores hold_fd.
+        scope = "test:hold-fd"
+        with admission.slot(scope, 1, 1.0) as g:
+            self.assertGreaterEqual(g.hold_fd, 0)
+            self.assertEqual(g, admission.Grant(others=0, limit=1))
+            # The descriptor is the taker's own hold file: a new description (dup, so the slot's own descriptor
+            # is untouched) can take a shared lock on it.
+            with os.fdopen(os.dup(g.hold_fd), "rb") as f:
+                fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        self.assertEqual(self._holds(scope), [])
+
+    def test_release_probe_under_state_lock(self):
+        # AC8/G6: a scan that lands on the release probe's exclusive lock sees it as busy state lock, never
+        # as a live holder; the probe runs only under the state lock.
+        scope = "test:probe"
+        seen = False
+        nested: list[BaseException] = []
+        in_wrapper = False
+        orig_flock = fcntl.flock
+
+        def wrapping_flock(fd, op):
+            nonlocal in_wrapper, seen
+            res = orig_flock(fd, op)
+            is_probe = (
+                op == (fcntl.LOCK_EX | fcntl.LOCK_NB)
+                and ".hold." in (getattr(fd, "name", "") or "")
+                and res is None
+            )
+            if is_probe and not in_wrapper:
+                in_wrapper = True
+                try:
+                    with self.assertRaises(admission.Timeout) as ctx:
+                        with admission.slot(scope, 1, 0.0):
+                            pass
+                    nested.append(ctx.exception)
+                finally:
+                    in_wrapper = False
+                    seen = True
+            return res
+
+        patcher = mock.patch.object(admission.fcntl, "flock", side_effect=wrapping_flock)
+        with admission.slot(scope, 1, 5.0):
+            # Patch the probe's flock only: the acquisition above already ran unpatched, and the release probe
+            # runs on block exit, while the patch is still active.
+            patcher.start()
+        patcher.stop()
+
+        self.assertTrue(seen)
+        self.assertEqual(len(nested), 1)
+        self.assertIn("state lock busy", str(nested[0]))
+        self.assertNotIn("holders=1", str(nested[0]))
+        self.assertEqual(self._holds(scope), [])
+        with admission.slot(scope, 1, 0.0) as g:
+            self.assertEqual(g.others, 0)
+
+    def test_release_state_lock_fallback(self):
+        # AC9: when the state lock is not obtainable within FACTS_LOCK_WAIT_S, the exit skips the probe and
+        # leaves the hold file; the next caller removes it.
+        scope = "test:release-fallback"
+        lock_path = self._lock(scope)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        held = open(lock_path, "ab")  # noqa: SIM115
+        try:
+            with mock.patch.object(modelfacts, "FACTS_LOCK_WAIT_S", 0.05):
+                with admission.slot(scope, 1, 5.0):
+                    # Hold the state lock from a separate descriptor while the block is still open, so that
+                    # leaving the block cannot run the release probe.
+                    fcntl.flock(held, fcntl.LOCK_EX)
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+            held.close()
+
+        self.assertEqual(len(self._holds(scope)), 1)  # the hold file is left in place
+        with admission.slot(scope, 1, 0.0) as g:
+            self.assertEqual(g, admission.Grant(others=0, limit=1))
         self.assertEqual(self._holds(scope), [])
 
 
