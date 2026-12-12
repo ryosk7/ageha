@@ -14,10 +14,14 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
+import itertools
 import json
 import re
 import os
+import queue
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -84,15 +88,332 @@ def child_env() -> dict:
     return env
 
 
-def _exec(cmd: list[str], req: Request, env: dict, argv_prompt: list[str] | None = None) -> subprocess.CompletedProcess:
-    """Runs cmd with the prompt on stdin, or cmd + argv_prompt."""
+# ---------------------------------------------------------------- live stream of a headless call
+#
+# While a headless CLI runs, each stdout line is reduced to an allowlist of fields, masked, and appended to
+# req.log.with_suffix(".stream") as "ts\tseq\tjson\n" after a first line "#who\t<model>\n". The stream is best
+# effort: a failed open or write stops it for that call and never changes the call's outcome. A reader
+# attributes a stream file to a model only when it starts with a complete "#who\t<name>\n" line, and counts
+# only lines that end with "\n".
+
+_SEQ = itertools.count(1)
+_SEQ_LOCK = threading.Lock()
+_SECRET_NAME = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH", re.IGNORECASE)
+_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+_DRAIN_S = 1.0  # how long a call waits, once its child is done, for its pipes (a grandchild may hold them) or its stream writer
+
+
+def _secrets(env: dict) -> tuple[str, ...]:
+    return tuple(sorted({v for k, v in env.items() if _SECRET_NAME.search(k) and isinstance(v, str) and len(v) >= 8}))
+
+
+def mask(s: str, secrets: tuple[str, ...]) -> str:
+    """Replace every maximal run of characters covered by an occurrence of a secret with "***", until none is left
+    (a "***" written next to other text may itself form a secret)."""
+    while True:
+        spans = []
+        for sec in secrets:
+            i = s.find(sec)
+            while i != -1:
+                spans.append((i, i + len(sec)))
+                i = s.find(sec, i + 1)
+        if not spans:
+            return s
+        merged: list[list[int]] = []
+        for a, b in sorted(spans):
+            if merged and a <= merged[-1][1]:  # overlapping or adjacent: one run of marked characters
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        out, pos = [], 0
+        for a, b in merged:
+            out += [s[pos:a], "***"]
+            pos = b
+        out.append(s[pos:])
+        s = "".join(out)
+
+
+def _ends_with_secret_start(s: str, k: int, secrets: tuple[str, ...]) -> bool:
+    """Whether some non-empty suffix of s[:k] is a proper prefix of a secret."""
+    return any(s.endswith(sec[:n], 0, k) for sec in secrets for n in range(1, min(k, len(sec) - 1) + 1))
+
+
+_DROP = object()
+
+
+class _StreamReducer:
+    """One call's reduction of stdout lines to the allowlisted fields, masked. Holds per-step agy text."""
+
+    def __init__(self, secrets: tuple[str, ...]):
+        self.secrets = secrets
+        self.pending: dict[str, str] = {}
+
+    def _v(self, v):
+        if isinstance(v, str):
+            return mask(v, self.secrets)
+        if v is None or isinstance(v, (bool, int, float)):
+            return v
+        return _DROP
+
+    def _pick(self, src: dict, keys: tuple[str, ...]) -> dict:
+        out = {}
+        for k in keys:
+            if k in src and (v := self._v(src[k])) is not _DROP:
+                out[k] = v
+        return out
+
+    def _content_item(self, it) -> dict:
+        if not isinstance(it, dict):
+            return {}
+        out = self._pick(it, ("type",))
+        t = it.get("type")
+        if t == "tool_use":
+            out.update(self._pick(it, ("name",)))
+            if isinstance(it.get("input"), dict):
+                out["input"] = self._pick(it["input"], ("file_path", "command", "pattern", "description"))
+        elif t == "thinking":
+            out.update(self._pick(it, ("thinking",)))
+        elif t == "text":
+            out.update(self._pick(it, ("text",)))
+        return out
+
+    def _text_delta(self, step, delta: str) -> str:
+        key = json.dumps(step) if self._v(step) is not _DROP else "null"
+        masked = mask(self.pending.get(key, "") + delta, self.secrets)
+        k = len(masked)
+        while k > 0 and _ends_with_secret_start(masked, k, self.secrets):
+            k -= 1
+        self.pending[key] = masked[k:]
+        return masked[:k]
+
+    def _step(self, su: dict) -> dict:
+        out = self._pick(su, ("step_index", "state", "step_type", "tool_name"))
+        if isinstance(su.get("text_delta"), str):
+            out["text_delta"] = self._text_delta(su.get("step_index"), su["text_delta"])
+        info = su.get("tool_info")
+        if isinstance(info, dict) and isinstance(info.get("parameters"), dict):
+            out["tool_info"] = {"parameters": self._pick(info["parameters"],
+                                                         ("Path", "CommandLine", "Command", "Query", "Pattern"))}
+        return out
+
+    def reduce(self, raw: str) -> dict:
+        try:
+            d = json.loads(raw)
+        except (ValueError, RecursionError):
+            return {}
+        if not isinstance(d, dict):
+            return {}
+        out = self._pick(d, ("type", "subtype", "is_error", "event"))
+        msg = d.get("message")
+        if d.get("type") == "assistant" and isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            out["message"] = {"content": [self._content_item(it) for it in msg["content"]]}
+        item = d.get("item")
+        if isinstance(item, dict):
+            r = self._pick(item, ("type", "command", "exit_code", "text"))
+            if isinstance(item.get("changes"), list):
+                r["changes"] = [self._pick(c, ("path",)) if isinstance(c, dict) else {} for c in item["changes"]]
+            out["item"] = r
+        if isinstance(d.get("step_update"), dict):
+            out["step_update"] = self._step(d["step_update"])
+        return out
+
+    def line(self, raw: str) -> str:
+        return json.dumps(self.reduce(raw), ensure_ascii=False)
+
+
+def _stream_write(f, data: bytes) -> None:
+    """One write of one stream line; a short write is a failure."""
+    n = f.write(data)
+    if n is None or n < len(data):
+        raise OSError(f"short write to the stream file ({n} of {len(data)} bytes)")
+
+
+def _create_private(path: Path) -> int:
+    """A new file at path, mode 0600 from the moment it exists; an existing file there is removed, never reused."""
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    fd = os.open(path, _CREATE, 0o600)
     try:
-        return subprocess.run(cmd + (argv_prompt or []), cwd=req.cwd, capture_output=True, text=True,
-                              input="" if argv_prompt else req.prompt, timeout=req.timeout_s, env=env)
-    except subprocess.TimeoutExpired as e:
-        raise AgentError(f"{cmd[0]} timed out after {req.timeout_s}s", "timeout") from e
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_stream(path: Path):
+    """The stream file, created anew (as _create_private), or None when it cannot be."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+    except OSError:
+        return None
+    fd = None
+    try:
+        fd = os.open(path, _CREATE, 0o600)
+        os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "wb", buffering=0)
+    except OSError:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        return None
+
+
+_END = object()
+
+
+class _Stream:
+    """The live stream of one call (see above). The stdout reader only stamps and enqueues each line (event); one
+    writer thread per call reduces, masks and writes them, so a slow or failing write never holds up the reading."""
+
+    def __init__(self, path: Path, who: str, env: dict):
+        self.secrets = _secrets(env)
+        self.reducer = _StreamReducer(self.secrets)
+        self.q: queue.SimpleQueue = queue.SimpleQueue()
+        self.f = _open_stream(path)  # only the writer touches it after this
+        self.writer: threading.Thread | None = None
+        if self.f is None:
+            return
+        self.q.put(f"#who\t{mask(who, self.secrets)}\n")  # checked by the writer like every line (_line)
+        self.writer = threading.Thread(target=self._write_all, daemon=True)
+        self.writer.start()
+
+    def _leaks(self, line: str) -> bool:
+        return any(s in line for s in self.secrets)
+
+    def event(self, raw: str) -> None:
+        """Called by the stdout reader for each line, as it is read: stamp it and hand it to the writer."""
+        if self.writer is None:
+            return
+        with _SEQ_LOCK:
+            ts, seq = time.time(), next(_SEQ)
+        self.q.put((ts, seq, raw))
+
+    def _line(self, item) -> bytes | None:
+        """The stream line of a queued item, checked last as a whole: a line holding a secret falls back to its
+        empty form, and one that still holds a secret (through its ts or seq, e.g. a clock frozen at a secret's
+        digits) is withheld (None)."""
+        if isinstance(item, str):
+            line, fallback = item, "#who\t***\n"
+        else:
+            ts, seq, raw = item
+            head = f"{ts:.3f}\t{seq}\t"
+            line, fallback = head + self.reducer.line(raw) + "\n", head + "{}\n"
+        try:
+            line.encode("utf-8")
+        except UnicodeEncodeError:  # e.g. a lone surrogate from a JSON escape
+            line = fallback
+        if self._leaks(line):
+            line = fallback
+        return None if self._leaks(line) else line.encode("utf-8")
+
+    def _write_all(self) -> None:
+        """The writer: writes the queued lines in order until the end marker or the first failure, then closes."""
+        try:
+            while (item := self.q.get()) is not _END:
+                data = self._line(item)
+                if data is None:  # withheld: stop as after a failed write
+                    break
+                _stream_write(self.f, data)
+        except Exception:  # the stream is best effort: stop using it, discard the rest
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                self.f.close()
+
+    def finish(self) -> None:
+        """No more lines: let the writer finish, waiting for it at most _DRAIN_S (it goes on in the background)."""
+        if self.writer is not None:
+            self.q.put(_END)
+            self.writer.join(_DRAIN_S)
+
+
+def _exec(cmd: list[str], req: Request, env: dict, argv_prompt: list[str] | None = None, *,
+          who: str = "", done: Callable[[], None] | None = None) -> subprocess.CompletedProcess:
+    """Runs cmd with the prompt on stdin, or cmd + argv_prompt, streaming its stdout events to the stream file.
+    done() is called once, when the child and the reading of its pipes are over (or the spawn failed), before the
+    stream writer is drained: what the call measures ends there."""
+    done = done or (lambda: None)
+    stream = _Stream(req.log.with_suffix(".stream"), who, env)
+    args = cmd + (argv_prompt or [])
+    try:
+        p = subprocess.Popen(args, cwd=req.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env)
     except FileNotFoundError as e:
+        done()
+        stream.finish()
         raise AgentError(f"{cmd[0]} is not installed", "unavailable") from e
+    except BaseException:  # a Popen failure other than a missing binary (e.g. not executable) still ends the
+        done()  # call's measurement: release the in-flight slot and drain the stream writer before re-raising
+        stream.finish()
+        raise
+    out: list[str] = []
+    err: list[str] = []
+    failures: list[BaseException] = []
+
+    def guarded(fn):
+        def run():
+            try:
+                fn()
+            except BaseException as e:  # re-raised by the caller, as subprocess.run would raise it
+                failures.append(e)
+        return run
+
+    def feed():
+        try:
+            p.stdin.write("" if argv_prompt else req.prompt)
+        except BrokenPipeError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                p.stdin.close()
+
+    def pump_out():
+        for line in p.stdout:
+            out.append(line)
+            stream.event(line[:-1] if line.endswith("\n") else line)
+
+    def pump_err():
+        for line in p.stderr:
+            err.append(line)
+
+    threads = [threading.Thread(target=guarded(fn), daemon=True) for fn in (feed, pump_out, pump_err)]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + req.timeout_s
+    try:
+        try:
+            p.wait(timeout=req.timeout_s)
+            for t in threads:
+                t.join(max(0.0, deadline - time.monotonic()))
+                if t.is_alive():
+                    raise subprocess.TimeoutExpired(args, req.timeout_s)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            for t in threads:
+                t.join(_DRAIN_S)
+            e = subprocess.TimeoutExpired(args, req.timeout_s, output="".join(list(out)), stderr="".join(list(err)))
+            raise AgentError(f"{cmd[0]} timed out after {req.timeout_s}s", "timeout") from e
+    except BaseException:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        raise
+    finally:
+        done()
+        stream.finish()
+        for t, pipe in zip(threads, (p.stdin, p.stdout, p.stderr)):
+            if not t.is_alive():  # a pipe still read by a thread is left to it (closing could block on its lock)
+                with contextlib.suppress(OSError):
+                    pipe.close()
+    if failures:
+        raise failures[0]
+    return subprocess.CompletedProcess(args, p.returncode, "".join(out), "".join(err))
 
 
 _IN_FLIGHT_LOCK = threading.Lock()
@@ -100,21 +421,31 @@ _IN_FLIGHT: dict[str, int] = {}
 _RECORD_WARNED = False
 
 
-@contextlib.contextmanager
-def _track_in_flight(scope: str):
-    """Count other in-flight calls to `scope` in this process when a call starts."""
+def _enter_in_flight(scope: str) -> int:
+    """Count this call in flight for `scope`; returns how many other calls to it were in flight."""
     with _IN_FLIGHT_LOCK:
         concurrent = _IN_FLIGHT.get(scope, 0)
         _IN_FLIGHT[scope] = concurrent + 1
+    return concurrent
+
+
+def _leave_in_flight(scope: str) -> None:
+    with _IN_FLIGHT_LOCK:
+        left = _IN_FLIGHT.get(scope, 1) - 1
+        if left <= 0:
+            _IN_FLIGHT.pop(scope, None)
+        else:
+            _IN_FLIGHT[scope] = left
+
+
+@contextlib.contextmanager
+def _track_in_flight(scope: str):
+    """Count other in-flight calls to `scope` in this process when a call starts."""
+    concurrent = _enter_in_flight(scope)
     try:
         yield concurrent
     finally:
-        with _IN_FLIGHT_LOCK:
-            left = _IN_FLIGHT.get(scope, 1) - 1
-            if left <= 0:
-                _IN_FLIGHT.pop(scope, None)
-            else:
-                _IN_FLIGHT[scope] = left
+        _leave_in_flight(scope)
 
 
 def _warn_record_error(err: Exception) -> None:
@@ -156,6 +487,76 @@ def _as_text(v: str | bytes | None) -> str:
     return v if isinstance(v, str) else ""
 
 
+def _json_objects(stdout: str):
+    """The stdout lines that are JSON objects, as (line, object)."""
+    for line in stdout.split("\n"):
+        try:
+            d = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(d, dict):
+            yield line, d
+
+
+def _claude_result(stdout: str) -> tuple[str, dict] | None:
+    """The last `stream-json` line of type "result", as (line, object)."""
+    found = None
+    for line, d in _json_objects(stdout):
+        if d.get("type") == "result":
+            found = (line, d)
+    return found
+
+
+def _agy_result(stdout: str) -> dict | None:
+    """The inner result object of the last `stream-json` line {"event": "result", "result": {...}}."""
+    found = None
+    for _, d in _json_objects(stdout):
+        if d.get("event") == "result" and isinstance(d.get("result"), dict):
+            found = d["result"]
+    return found
+
+
+def _facts_stdout(parser_name: str, stdout: str) -> str:
+    """What the modelfacts parser of a runtime reads: one JSON object for claude and agy, the JSONL for codex."""
+    if parser_name == "from_claude":
+        r = _claude_result(stdout)
+        return r[0] if r else ""
+    if parser_name == "from_agy":
+        a = _agy_result(stdout)
+        return json.dumps(a) if a is not None else ""
+    return stdout
+
+
+def _write_log(path: Path, text: str) -> None:
+    """The call log, created anew with mode 0600; a log the user cannot write fails as write_text would."""
+    if os.path.lexists(path) and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+    try:
+        fd = _create_private(path)
+    except PermissionError as e:  # a directory that forbids replacing the log: write the existing one in place
+        fd = _private_in_place(path, e)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def _private_in_place(path: Path, err: PermissionError) -> int:
+    """The existing regular file at path, made 0600 and emptied before anything is written; when there is no
+    such file, err (what prevented replacing it) is raised."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise err from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise err
+        os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _run_cli(model: Model, cmd: list[str], req: Request, env: dict, parser_name: str,
              parse_reply: Callable[[subprocess.CompletedProcess], Reply],
              argv_prompt: list[str] | None = None) -> Reply:
@@ -163,35 +564,43 @@ def _run_cli(model: Model, cmd: list[str], req: Request, env: dict, parser_name:
     sc = modelfacts.scope(model)
     model_id = model.model_id or ""
     timed_out_err: AgentError | None = None
-    with _track_in_flight(sc) as concurrent:
-        t0 = time.monotonic()
-        try:
-            p = _exec(cmd, req, env, argv_prompt=argv_prompt)
-        except AgentError as err:
-            if err.kind != "timeout":
-                raise
-            elapsed = time.monotonic() - t0
-            timed_out_err = err
-        else:
-            elapsed = time.monotonic() - t0
+    concurrent = _enter_in_flight(sc)
+    t0 = time.monotonic()
+    ended: list[float] = []
+
+    def done() -> None:
+        """The end of what this call measures (before its stream writer drains); later calls do nothing."""
+        if not ended:
+            ended.append(time.monotonic() - t0)
+            _leave_in_flight(sc)
+
+    try:
+        p = _exec(cmd, req, env, argv_prompt=argv_prompt, who=model.name, done=done)
+    except AgentError as err:
+        if err.kind != "timeout":
+            raise
+        timed_out_err = err
+    finally:
+        done()  # only if _exec did not call it
+    elapsed = ended[0]
     if timed_out_err is not None:
         cause = timed_out_err.__cause__
         stdout = _as_text(cause.stdout) if isinstance(cause, subprocess.TimeoutExpired) else ""
         stderr = _as_text(cause.stderr) if isinstance(cause, subprocess.TimeoutExpired) else ""
         outcome = modelfacts.Outcome(exit_code=None, timed_out=True, elapsed_s=elapsed, stderr=stderr)
-        _parse_and_record(parser_name, sc, model_id, outcome, stdout, concurrent, ok=False)
+        _parse_and_record(parser_name, sc, model_id, outcome, _facts_stdout(parser_name, stdout), concurrent, ok=False)
         raise timed_out_err
     outcome = modelfacts.Outcome(exit_code=p.returncode, timed_out=False, elapsed_s=elapsed, stderr=p.stderr)
     ok = False
     try:
         # Written here (not in _exec) so a log-write error still records the started CLI call; cmd omits argv_prompt.
         req.log.parent.mkdir(parents=True, exist_ok=True)
-        req.log.write_text(f"$ {' '.join(cmd)}\n--- prompt\n{req.prompt}\n--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}")
+        _write_log(req.log, f"$ {' '.join(cmd)}\n--- prompt\n{req.prompt}\n--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}")
         reply = parse_reply(p)
         ok = True
         return reply
     finally:
-        _parse_and_record(parser_name, sc, model_id, outcome, p.stdout, concurrent, ok=ok)
+        _parse_and_record(parser_name, sc, model_id, outcome, _facts_stdout(parser_name, p.stdout), concurrent, ok=ok)
 
 
 # ---------------------------------------------------------------- claude-code
@@ -321,7 +730,7 @@ def claude_code(model: Model, req: Request) -> Reply:
         if why is None:
             return claude_code_pane(model, req)
         print(f"[agent-task] the implementer runs headless: {why}", flush=True)
-    cmd = [model.command(), "-p", "--output-format", "json"]
+    cmd = [model.command(), "-p", "--output-format", "stream-json", "--verbose"]
     if req.schema is not None:
         cmd += ["--json-schema", json.dumps(req.schema)]
     cmd += _claude_code_args(model, req, "acceptEdits")
@@ -330,21 +739,31 @@ def claude_code(model: Model, req: Request) -> Reply:
         env.pop("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", None)
 
     def _parse(p: subprocess.CompletedProcess) -> Reply:
-        lines = [line for line in p.stdout.strip().splitlines() if line.startswith("{")]
-        if not lines:
-            out = (p.stderr + p.stdout).strip()
+        found = _claude_result(p.stdout)
+        if found is None:
+            # Classified on stderr only: claude-code's stdout is the stream of model events (assistant text,
+            # tool calls), not a status line. Model text may mention a limit ("you hit your rate limit") and
+            # must neither decide the kind nor be unmasked into the message; the limit's own words come
+            # on stderr.
+            out = p.stderr.strip()
             raise AgentError(f"{model.name} exited {p.returncode} without a JSON result; see {req.log}"
                              + (f": {out[-300:]}" if limited(out) else ""),  # the limit's own words say when it is back
                              "rate_limited" if limited(out) else "agent_error")
-        try:
-            d = json.loads(lines[-1])
-        except json.JSONDecodeError as e:
-            raise AgentError(f"{model.name} printed invalid JSON; see {req.log}") from e
+        d = found[1]
         if d.get("is_error"):
             text = str(d.get("result"))
-            kind = ("output_cap" if "output token maximum" in text or "max_output_tokens" in text
-                    else "rate_limited" if limited(text) else "agent_error")
-            raise AgentError(f"{model.name} reported an error: {text[:500]}; see {req.log}", kind)
+            errors = d.get("errors")
+            extra = "\n".join(e for e in errors if isinstance(e, str)) if isinstance(errors, list) else ""
+            # classified on the result text when it is a non-empty string, else on `errors` (a limit stated only
+            # there: its own words say when it is back), else on the result text as before
+            said = d["result"] if isinstance(d.get("result"), str) and d["result"] else extra or text
+            if "output token maximum" in text or "max_output_tokens" in text:  # on the result text only
+                kind, shown = "output_cap", text
+            elif limited(said):
+                kind, shown = "rate_limited", said
+            else:
+                kind, shown = "agent_error", text
+            raise AgentError(f"{model.name} reported an error: {shown[:500]}; see {req.log}", kind)
         usage = {k: d.get(k) for k in ("usage", "total_cost_usd", "duration_ms", "duration_api_ms", "num_turns")}
         tracing.annotate(**tracing.usage_attrs(usage), **tracing.metadata(agent_session=d.get("session_id")))
         return Reply(d.get("session_id"), d.get("result") or "", d.get("structured_output"), str(req.log), usage)
@@ -508,7 +927,7 @@ def agy_cli(model: Model, req: Request) -> Reply:
     if model.model_id:
         raise AgentError("the agy-cli runtime cannot select a model_id", "unavailable")
     req = _with_system(req)
-    cmd = [model.command(), "--output-format", "json", "--sandbox", "--dangerously-skip-permissions",
+    cmd = [model.command(), "--output-format", "stream-json", "--sandbox", "--dangerously-skip-permissions",
            "--disable-slash-commands"]
     if req.schema is not None:
         cmd += ["--json-schema", json.dumps(req.schema)]
@@ -516,15 +935,17 @@ def agy_cli(model: Model, req: Request) -> Reply:
         cmd += ["--add-dir", str(d)]
 
     def _parse(p: subprocess.CompletedProcess) -> Reply:
-        lines = [ln for ln in p.stdout.strip().splitlines() if ln.startswith("{")]
-        if p.returncode != 0 or not lines:
+        d = _agy_result(p.stdout)
+        if p.returncode != 0 or d is None:
             detail = (p.stderr or p.stdout).strip()[-300:]
+            extra = d.get("error") if d is not None and isinstance(d.get("error"), str) else ""
+            # classified on stderr followed by the terminal result's error (a status label in one, its code in
+            # the other still reads as a limit). stderr is stripped and the two are joined by a single space:
+            # the space keeps a bare code's word boundary when the other side starts with a letter
+            # ("HTTP 429" + "Too many requests"), while stripping keeps a trailing label within the classifier's
+            # few-non-word-char allowance of the code ("status: " + "429", not "status:\n" + " " + "429").
             raise AgentError(f"{model.name} exited {p.returncode}: {detail}",
-                             "rate_limited" if limited(p.stderr) else "unavailable")
-        try:
-            d = json.loads(lines[-1])
-        except json.JSONDecodeError as e:
-            raise AgentError(f"{model.name} printed invalid JSON; see {req.log}", "unavailable") from e
+                             "rate_limited" if limited(p.stderr.strip() + " " + extra) else "unavailable")
         if d.get("status") != "SUCCESS":  # {conversation_id, status, response, structured_output, ...}
             detail = str(d.get('error') or d.get('response'))[:300]
             raise AgentError(f"{model.name} status {d.get('status')}: {detail}",

@@ -8,6 +8,8 @@ FAKE_VENDOR=codex|agy. Per call number n, FAKE_DIR may hold:
                              empty allowed_paths, so the amendment is refused)
   <vendor>-fail              exit 1 (e.g. not logged in)
   <vendor>-limit             fail as the real CLI does at its usage limit (its text: the file's content)
+  <vendor>-stream-wait       print one event, flush, then wait for <vendor>-stream-go (the test's signal)
+Output is each CLI's streaming JSONL (codex `exec --json`, agy `--output-format stream-json`).
 Records argv, cwd and prompt as <vendor>-argv-<n>.json / <vendor>-cwd-<n> / <vendor>-prompt-<n>.txt.
 """
 
@@ -15,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 d, vendor, args = Path(os.environ["FAKE_DIR"]), os.environ["FAKE_VENDOR"], sys.argv[1:]
@@ -35,6 +38,24 @@ if vendor == "agy":  # real agy: -p needs its value attached; it does not read s
 else:
     prompt = sys.stdin.read()
 (d / f"{vendor}-prompt-{n}.txt").write_text(prompt)
+
+
+def agy_result(result: dict) -> None:
+    print(json.dumps({"event": "result", "result": result}))
+
+
+if (d / f"{vendor}-stream-wait").exists():
+    if vendor == "codex":
+        print(json.dumps({"type": "item.started", "item": {
+            "type": "command_execution", "command": "/bin/bash -lc 'cat a.txt'", "aggregated_output": "",
+            "exit_code": None, "status": "in_progress"}}), flush=True)
+    else:
+        print(json.dumps({"event": "step_update", "step_update": {
+            "step_index": 2, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file",
+            "tool_info": {"name": "read_file", "parameters": {"Path": "/w/a.txt", "Limit": 5}}}}), flush=True)
+    deadline = time.monotonic() + 30
+    while not (d / f"{vendor}-stream-go").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
 if (d / f"{vendor}-fail").exists():
     sys.exit("fake vendor: not logged in")
 if (d / f"{vendor}-limit").exists():
@@ -44,7 +65,7 @@ if (d / f"{vendor}-limit").exists():
         print(json.dumps({"type": "turn.failed", "error": {"message": msg}}))
         sys.stderr.write("WARNING: This thread is configured to ask a human for approval.\n")
         sys.exit(1)
-    print(json.dumps({"conversation_id": "c", "status": "ERROR", "error": msg}))
+    agy_result({"conversation_id": "c", "status": "ERROR", "error": msg})
     sys.exit(0)
 if (d / f"{vendor}-review-{n}.sh").exists():
     subprocess.run(["sh", str(d / f"{vendor}-review-{n}.sh")], check=True)
@@ -62,5 +83,6 @@ else:
 if vendor == "codex":
     Path(args[args.index("-o") + 1]).write_text(json.dumps(review))
 else:
-    print(json.dumps({"conversation_id": "c", "status": "SUCCESS", "response": json.dumps(review),
-                      "structured_output": review}))
+    print(json.dumps({"event": "init", "conversation_id": "c"}))
+    agy_result({"conversation_id": "c", "status": "SUCCESS", "response": json.dumps(review),
+                "structured_output": review})
