@@ -99,8 +99,9 @@ class RuntimeFactsTest(unittest.TestCase):
         )
         agy_fake = _make_script(
             self.base / "fake-agy",
-            "import json\nprint(json.dumps({'conversation_id': 'c1', 'status': 'SUCCESS', 'response': 'agy answer', "
-            "'usage': {'input_tokens': 55, 'output_tokens': 66}}))\n",
+            "import json\nprint(json.dumps({'event': 'init'}))\n"
+            "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c1', 'status': 'SUCCESS', "
+            "'response': 'agy answer', 'usage': {'input_tokens': 55, 'output_tokens': 66}}}))\n",
         )
 
         m_claude = self._model("mc", "claude-code", claude_fake, model_id="mid-1")
@@ -146,7 +147,8 @@ class RuntimeFactsTest(unittest.TestCase):
         fake = _make_script(
             self.base / "claude-exit1-ok",
             "import json, sys\n"
-            "print(json.dumps({'is_error': False, 'result': 'ok', 'usage': {'input_tokens': 3, 'output_tokens': 4}}))\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', "
+            "'usage': {'input_tokens': 3, 'output_tokens': 4}}))\n"
             "sys.exit(1)\n",
         )
         m = self._model("mc-ok1", "claude-code", fake)
@@ -233,7 +235,7 @@ class RuntimeFactsTest(unittest.TestCase):
         self.assertEqual(mf.scopes(), [])
 
     def test_lock_held_by_another_process_bounds_wait_and_reports_measured_wait(self):
-        fake = _make_script(self.base / "claude-fast", "import json\nprint(json.dumps({'is_error': False, 'result': 'ok'}))\n")
+        fake = _make_script(self.base / "claude-fast", "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}))\n")
         m = self._model("mc-lock", "claude-code", fake)
         lock_file = mf._file(mf.scope(m))
         with subprocess.Popen(
@@ -260,7 +262,7 @@ class RuntimeFactsTest(unittest.TestCase):
         self.assertRegex(err.getvalue(), r"\d+\.\d+s")
 
     def test_lock_held_by_another_thread_bounds_wait_and_warns_once(self):
-        fake = _make_script(self.base / "claude-fast-t", "import json\nprint(json.dumps({'is_error': False, 'result': 'ok'}))\n")
+        fake = _make_script(self.base / "claude-fast-t", "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}))\n")
         m = self._model("mc-tlock", "claude-code", fake)
         lock_file = mf._file(mf.scope(m))
         locked, release = threading.Event(), threading.Event()
@@ -291,7 +293,7 @@ class RuntimeFactsTest(unittest.TestCase):
         self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
 
     def test_unwritable_facts_dir_does_not_change_reply(self):
-        fake = _make_script(self.base / "claude-ro", "import json\nprint(json.dumps({'is_error': False, 'result': 'still-ok'}))\n")
+        fake = _make_script(self.base / "claude-ro", "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'still-ok'}))\n")
         ro_dir = self.base / "ro-facts"
         ro_dir.mkdir()
         ro_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
@@ -310,7 +312,7 @@ class RuntimeFactsTest(unittest.TestCase):
             "import json, sys, time; from pathlib import Path\nprompt = sys.stdin.read()\n"
             f"(Path({str(started1)!r}) if 'one' in prompt else Path({str(started2)!r})).write_text('1')\n"
             f"deadline = time.monotonic() + 10\nwhile not Path({str(go)!r}).exists() and time.monotonic() < deadline:\n"
-            "    time.sleep(0.02)\nprint(json.dumps({'is_error': False, 'result': prompt.strip()}))\n",
+            "    time.sleep(0.02)\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': prompt.strip()}))\n",
         )
         m = self._model("mc-conc", "claude-code", fake)
         replies, errors = [], []
@@ -380,7 +382,7 @@ class RuntimeFactsTest(unittest.TestCase):
     def test_headless_log_write_failure_still_records_ok_false(self):
         fake = _make_script(
             self.base / "claude-logfail",
-            "import json\nprint(json.dumps({'is_error': False, 'result': 'ok', "
+            "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', "
             "'usage': {'input_tokens': 7, 'output_tokens': 9}}))\n",
         )
         m = self._model("mc-logfail", "claude-code", fake)
