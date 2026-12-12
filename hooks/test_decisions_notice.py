@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 HOOK = Path(__file__).resolve().parent / "decisions_notice.py"
+sys.path[:0] = [str(HOOK.parent), str(HOOK.parent.parent)]  # the hook and agentkit, for in-process checks
 ENTRY = "---\nid: {id}\ndate: 2026-12-10\narea: chat\nstatus: {status}\nbuilt: none\n---\n{text}\n"
 
 
@@ -29,6 +30,8 @@ class DecisionsNoticeTest(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
         self.env = {k: v for k, v in os.environ.items() if k != "AGENT_TO_AGENT"}
         self.env["XDG_CONFIG_HOME"] = str(self.config)
+        self.state = base / "state"  # never the real event log (chief's record is read from it)
+        self.env["AGENTKIT_STATE_DIR"] = str(self.state)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -98,8 +101,10 @@ class DecisionsNoticeTest(unittest.TestCase):
         sys.path.insert(0, str(HOOK.parent))
         import decisions_notice
         from unittest import mock
+        from agentkit import store
         with mock.patch.object(decisions_notice, "HERE", here), mock.patch.dict(os.environ, self.env), \
-                mock.patch.object(decisions_notice, "MAX_CHARS", max_chars or decisions_notice.MAX_CHARS):
+                mock.patch.object(decisions_notice, "MAX_CHARS", max_chars or decisions_notice.MAX_CHARS), \
+                mock.patch.object(store, "ROOT", self.state):
             return decisions_notice.notice(str(self.repo)), decisions_notice
 
     def test_a_text_that_fits_is_unchanged(self):
@@ -140,6 +145,63 @@ class DecisionsNoticeTest(unittest.TestCase):
             self.assertIn(f"- {id_} [process]{mark}", lines)
             expected = expected.replace(f"- {id_} [process] {statement.strip()}{mark}\n", f"- {id_} [process]{mark}\n")
         self.assertEqual(text, expected)  # only ageha's unbuilt lines changed, nothing moved
+
+    # ---- chief's own record (roadmap team/S5): before the decisions, never cut
+
+    RECORD = "chief's record (your specs): sent back 0, too big 1, multi-stage 0"
+
+    def _refuse(self, kinds=("guarantees",)):
+        from agentkit import events, store
+        from unittest import mock
+        with mock.patch.object(store, "ROOT", self.state):
+            events.append("chief", "spec_refused", title="t", problems=[k + ": x" for k in kinds], kinds=list(kinds))
+
+    def test_a_refusal_puts_the_record_before_the_decisions(self):
+        self._refuse()
+        text = self.run_hook()
+        self.assertIn(self.RECORD, text)
+        self.assertLess(text.index(self.RECORD), text.index("PERSONAL-MARKER"))
+        self.assertLess(text.index(self.RECORD), text.index("PROJECT-MARKER"))
+
+    def test_an_empty_state_dir_has_no_record(self):
+        self.state.mkdir()
+        self.assertNotIn("chief's record", self.run_hook())
+        self.assertFalse((self.state / "events.db").exists())  # reading the record creates nothing
+
+    def test_agent_to_agent_sessions_get_no_record(self):
+        self._refuse()
+        self.assertEqual(self.run_hook(env={**self.env, "AGENT_TO_AGENT": "1"}), "")
+
+    def test_the_record_survives_the_cut(self):
+        self._refuse()
+        here = self._ageha([(f"D-{n:04d}", "none", "word " * 60) for n in range(10, 30)])
+        full, dn = self._notice(here, max_chars=10 ** 6)
+        text, _ = self._notice(here, max_chars=len(dn.RULES) + len(self.RECORD) + 600)
+        self.assertLess(len(text), len(full))
+        self.assertIn("[cut at", text)
+        self.assertTrue(text.startswith(dn.RULES + "\n\n" + self.RECORD), text[:600])
+        text, _ = self._notice(here, max_chars=50)  # smaller than the rules: the rules and the record stay whole
+        self.assertIn("[cut at", text)
+        self.assertTrue(text.startswith(dn.RULES + "\n\n" + self.RECORD), text[:600])
+
+    def test_no_ledger_entries_give_the_rules_and_the_record(self):
+        self._refuse(("stages",))
+        import decisions_notice
+        from agentkit import store
+        from unittest import mock
+        with mock.patch.object(decisions_notice, "sources", return_value=[]), \
+                mock.patch.object(store, "ROOT", self.state):
+            text = decisions_notice.notice(str(self.repo))
+        self.assertEqual(text, decisions_notice.RULES + "\n\nchief's record (your specs): sent back 0, too big 0, "
+                         "multi-stage 1. Keep specs to one stage and within the size limits; see agent-task stats.")
+
+    def test_a_broken_record_is_reported_and_the_decisions_still_given(self):
+        self.state.mkdir()
+        (self.state / "events.db").write_text("not a database")
+        text = self.run_hook()
+        self.assertIn("Broken (tell the person):", text)
+        self.assertIn("chief's record cannot be read", text)
+        self.assertIn("PROJECT-MARKER", text)
 
 
 if __name__ == "__main__":

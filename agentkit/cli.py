@@ -18,16 +18,38 @@ import sys
 from pathlib import Path
 
 from . import spec as specmod
-from . import human, rexui, store, task
+from . import events, human, rexui, store, task
 
 APPROVE_REFUSAL = ("agent-task approve must be run by a human in an interactive terminal "
                    "(your own shell, e.g. a Rex pane; not from inside an agent)")
+
+
+def _refused_size(s: specmod.Spec, over_budget: str) -> bool:
+    """The size check (task.check_size) before anything starts, a background process included: True when the
+    spec is refused, after saying why."""
+    try:
+        task.check_size(s, over_budget)
+    except SystemExit as e:
+        print(e.code, file=sys.stderr)
+        return True
+    return False
+
+
+def _spec_changed(task_id: str, s: specmod.Spec) -> bool:
+    """Whether the given spec differs from the task's saved spec, the way task.resume compares them
+    (task._same_spec): a resume with its own spec continues that work, so only a changed spec is size-checked
+    here, before anything starts. A task that does not exist is changed; task.resume reports it, as before."""
+    try:
+        return not task._same_spec(store.load(task_id), s)
+    except KeyError:
+        return True
 
 
 def _stats() -> int:
     entries = list({e["id"]: e for e in store.ledger()}.values())  # last record per task wins
     if not entries:
         print("no finished tasks yet")
+        _chief_line()
         return 0
     by_status = collections.Counter(e["status"] for e in entries)
     print("outcomes:", dict(by_status))
@@ -58,7 +80,13 @@ def _stats() -> int:
         print("recurring blocking findings (candidates for a lint rule, type, or test):")
         for c, n in recurring:
             print(f"  {n}x {c}")
+    _chief_line()
     return 0
+
+
+def _chief_line() -> None:
+    r = events.chief_record()
+    print(f"chief: sent back {r['sent_back']}, too big {r['too_big']}, multi-stage {r['multi_stage']}")
 
 
 def _status(task_id: str | None) -> int:
@@ -80,7 +108,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--base")
     r.add_argument("--mode", choices=["local", "remote"],
                    help="local: merge into the local branch; remote: through a pull request (default: remote when the repository is on GitHub and gh is signed in)")
-    budget_help = "chief's reason to run a roadmap step whose redesign budget is spent (recorded in the event log)"
+    budget_help = ("chief's reason to run a roadmap step whose redesign budget is spent, or a spec over the size limits "
+                   "(recorded in the event log)")
     r.add_argument("--over-budget", default="", metavar="REASON", help=budget_help)
     for name in ("approve", "discard"):
         sub.add_parser(name).add_argument("id")
@@ -104,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
             s = specmod.parse(a.spec.read_text())
         except (OSError, specmod.SpecError) as e:
             print(f"agent-task: invalid spec: {e}", file=sys.stderr)
+            return 2
+        if _refused_size(s, a.over_budget):
             return 2
         if rexui.available() and not rexui.handoff().detached:
             return rexui.run_in_background(argv[argv.index("run"):], Path.cwd())
@@ -134,6 +165,8 @@ def main(argv: list[str] | None = None) -> int:
             s = specmod.parse(a.spec.read_text()) if a.spec else None
         except (OSError, specmod.SpecError) as e:
             print(f"agent-task: invalid spec: {e}", file=sys.stderr)
+            return 2
+        if s is not None and _spec_changed(a.id, s) and _refused_size(s, a.over_budget):
             return 2
         if rexui.available() and not rexui.handoff().detached:  # like run: in the background, followed here
             return rexui.run_in_background(argv[argv.index("resume"):], Path.cwd())

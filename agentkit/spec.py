@@ -153,6 +153,52 @@ def _guarantees(body: str) -> tuple[str, ...]:
     return tuple(ids)
 
 
+# ---------------------------------------------------------------- size and stages (roadmap team/S5)
+
+SIZE_KINDS = ("guarantees", "lines", "stages")
+_STAGE = re.compile(r"^#{2,4} (Stage|Phase)\b")
+_FENCE = re.compile(r"^\s*(`{3,})")
+
+
+def stages(body: str) -> int:
+    """Stage headings (`## Stage 1`, `### Phase 2: ...`) outside code fences. A fence is opened by a line
+    starting with three or more backticks and closed only by a line starting with at least as many: a shorter
+    run inside it is content, so a four-backtick example may quote stage headings and a nested ``` fence."""
+    n, fence = 0, 0
+    for line in body.splitlines():
+        run = _FENCE.match(line)
+        if run:
+            if fence and len(run.group(1)) >= fence:
+                fence = 0  # a closing fence (a longer run also closes)
+            elif not fence:
+                fence = len(run.group(1))
+        elif not fence and _STAGE.match(line):
+            n += 1
+    return n
+
+
+def size_problems(spec: Spec) -> list[str]:
+    """Why the spec is too big for one task: one string per problem, starting with its kind (SIZE_KINDS) and a
+    colon, naming the count and the limit (the tunables spec_max_guarantees, spec_max_lines, spec_max_stages)."""
+    from . import tunables
+    problems = []
+    limit = tunables.value("spec_max_guarantees")
+    if len(spec.guarantees) > limit:
+        problems.append(f"guarantees: {len(spec.guarantees)} guarantees, limit {limit}")
+    limit, n = tunables.value("spec_max_lines"), len(spec.body.splitlines())
+    if n > limit:
+        problems.append(f"lines: {n} body lines, limit {limit}")
+    limit, n = tunables.value("spec_max_stages"), stages(spec.body)
+    if n > limit:
+        problems.append(f"stages: {n} stage headings, limit {limit}; split into one task per stage")
+    return problems
+
+
+def size_kinds(problems: list[str]) -> list[str]:
+    """The sorted kinds of the size problems among `problems` (other problems never start with a kind)."""
+    return sorted({k for p in problems for k in SIZE_KINDS if p.startswith(k + ": ")})
+
+
 # ---------------------------------------------------------------- amendments (roadmap lifecycle/S1)
 
 # Sections the architect may add to but never take from: they hold what the task is for (D-0045).

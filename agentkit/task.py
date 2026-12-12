@@ -304,6 +304,20 @@ def check_budget(repo: Path, spec: Spec, resume_from: Task | None, over_budget: 
     return spent
 
 
+def check_size(spec: Spec, over_budget: str) -> list[str]:
+    """Refuse (SystemExit) a spec too big or with more than one stage for one task (spec.size_problems; roadmap
+    team/S5), unless chief gives a reason; returns the problems, for the record. The refusal is recorded as a
+    `spec_refused` fact under the task id `chief` and has no other side effect."""
+    from . import spec as specmod
+    problems = specmod.size_problems(spec)
+    if problems and not over_budget.strip():
+        events.append("chief", "spec_refused", title=spec.title, problems=problems,
+                      kinds=specmod.size_kinds(problems))
+        raise SystemExit(f"agent-task: spec too big for one task: {'; '.join(problems)}. Split the spec into smaller "
+                         "tasks; to go on anyway, run again with --over-budget \"REASON\" (recorded)")
+    return problems
+
+
 # Model failures that are about the model being out of service, not about the task: the role moves to another
 # eligible model inside the task (roadmap lifecycle/S5).
 TRANSIENT = ("unavailable", "rate_limited")
@@ -466,6 +480,8 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     entry = os.environ.pop(queue.ENTRY_ENV, None)  # a queued entry's run (queue.launch); never inherited further
     repo = gitutil.toplevel(repo_dir)
     spent = check_budget(repo, spec, resume_from, over_budget)
+    # a resume that keeps its task's spec continues that work: only a new spec is checked for its size
+    size = check_size(spec, over_budget) if resume_from is None or not _same_spec(resume_from, spec) else []
     models = registry.load()
     cast = _queued_cast(entry) if entry else _available_cast()
     base = base or (resume_from.base if resume_from else None) or gitutil.current_branch(repo)
@@ -496,8 +512,9 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     start = base_sha
     events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
                   spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start)
-    if spent:
-        events.append(t.id, "budget_override", spent=spent, reason=over_budget.strip())
+    if spent or size:
+        events.append(t.id, "budget_override", spent="; ".join(filter(None, [spent, *size])),
+                      reason=over_budget.strip())
     _say(f"task {t.id} ({mode}) on {base}@{base_sha[:8]}; state: {t.dir}")
     tracing.begin(t.id, spec.title, mode).open_root("agent-task run", "agent", input=spec.visible,
                                                    **tracing.metadata(repo=str(repo), base=base))
@@ -910,7 +927,7 @@ def _amend(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: 
     """One amendment by the architect, answering `issues` (dicts with id, kind, criterion, quote, detail).
     Returns (the new spec, {"answers", "diff", "added"}, []) once it is saved as the next revision, or
     (spec, {}, problems) when it was refused: it cites a personal id, it is not a valid spec, it takes from the
-    task's purpose (spec.amendment_problems), or it repeats an earlier revision (the amendments oscillate).
+    task's purpose (spec.amendment_problems), it is too big for one task (spec.size_problems), or it repeats an earlier revision (the amendments oscillate).
     Revision numbers and their digests live in t.context, so contract repair and later redesigns share them."""
     from . import spec as specmod
     revision = t.context.get("revision", 1)
@@ -928,13 +945,14 @@ def _amend(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: 
     else:
         try:
             new = specmod.amend(spec, amendment["allowed_paths"], amendment["body"])
-            problems = specmod.amendment_problems(spec, new)
+            problems = specmod.amendment_problems(spec, new) + specmod.size_problems(new)
         except specmod.SpecError as e:
             problems = [f"not a valid spec: {e}"]
         if not problems and pins.digest(new.visible) in seen:
             problems = [f"it repeats revision {seen[pins.digest(new.visible)]}: the amendments oscillate"]
     if problems:
-        events.append(t.id, "spec_amendment_refused", revision=revision + 1, problems=problems, reason=reason)
+        events.append(t.id, "spec_amendment_refused", revision=revision + 1, problems=problems, reason=reason,
+                      kinds=specmod.size_kinds(problems))
         return spec, {}, problems
     if not (t.dir / "spec-r1.md").exists():
         (t.dir / "spec-r1.md").write_text(spec.raw)
@@ -1261,6 +1279,8 @@ def resume(task_id: str, spec: Spec | None, over_budget: str = "") -> int:
     from .spec import parse
     spec = spec or parse((old.dir / "spec.md").read_text())
     check_budget(gitutil.toplevel(Path(old.repo)), spec, old, over_budget)  # before the old PR is closed
+    if not _same_spec(old, spec):
+        check_size(spec, over_budget)
     _available_cast()
     if old.mode == "remote" and old.pr_url:
         _gh("pr", "close", old.pr_url, cwd=Path(old.repo), check=False)

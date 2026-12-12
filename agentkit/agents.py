@@ -87,6 +87,10 @@ DECISIONS or does not serve the PURPOSE OF THIS STEP given above ("decision_conf
 decision id or "purpose"); "criterion" quotes or names it.
 Everything else, including extra edge cases and wording, is "advice" (non-blocking; it is passed to the
 implementer, which may ignore it).
+A scenario that rests on inputs, sizes or timings the spec lists under "Out of scope", or that falls outside its
+"Input domain", is advice and never blocking, unless the Goal needs that case: then the scope declaration itself
+conflicts with the Goal, and that is one blocking "decision_conflict" with criterion "purpose" that quotes the
+scope line.
 "quote": copy, verbatim, the part of the spec the issue is about (for missing_for_goal, the Goal or requirement
 that needs the missing part). An issue whose quote is not in the spec cannot block.
 List every blocking issue you find in this one pass: an architect answers them all at once, and a later pass may
@@ -225,6 +229,7 @@ resolved, then answer each issue by id.
   DECISIONS above.
 - Resolve an issue by making the behaviour precise, by adding an acceptance criterion, by fixing allowed_paths,
   or by declaring a case out of scope (`## Out of scope`) when the Goal does not need it.
+- Never answer advice by adding guarantees: at most one sentence about it goes into `## Out of scope`.
 - Read the repository as needed; base every statement about the code on what you read.
 - Never write "P-" followed by four digits, not even as an example or test data: such ids name the person's
   private decisions and an amendment containing one is refused. Write a placeholder such as P-NNNN instead.
