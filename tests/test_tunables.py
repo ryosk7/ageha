@@ -4,15 +4,18 @@ import ast
 import json
 import os
 import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from agentkit import tunables
-
 ROOT = Path(__file__).resolve().parent.parent
-PACKAGES = ("agentkit", "ageha", "agentoptimize", "agenthygiene", "agenttrace", "adapters", "hooks")
+sys.path.insert(0, str(ROOT))  # on its own, not only after another module put it there (tools/ptest.py)
+
+from agentkit import tunables  # noqa: E402
+
+PACKAGES = ("agentkit", "ageha", "agentoptimize", "agenthygiene", "agenttrace", "adapters", "hooks", "tools")
 
 # Module-level numbers that do not shape how work runs. Each says why; anything else belongs in
 # agentkit/tunables.py. An entry that no longer exists fails too, so the list cannot rot.
