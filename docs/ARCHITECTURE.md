@@ -106,6 +106,7 @@ Every event goes into an append-only event log (SQLite). State and the next step
 | Resuming | `ageha resume` (`agentkit/task.py`) | Redoing stopped work from scratch |
 | Checks on every edit | `hooks/edit_check.py` (PostToolUse in the configs of models that implement) | Noticing a syntax error many turns later |
 | Regression tests of the harness | `evals/cases`, `ageha eval` (part of `make verify`) | Fixed failures coming back; optimization grading itself |
+| Parallel test runner: each test module of `make verify` in its own worker, the same test ids as serial discovery, workers per CPU a tunable, every run recorded (`test_runs.jsonl`), an interrupted run leaves no process behind | `tools/ptest.py` | Slow verification repeated three times per task (D-0051) |
 | Council | `ageha council` (LangGraph, resumable with SQLite) | One model's assumptions |
 | Competing implementations | `ageha compete` | The variance of a single implementation |
 | Model traits | `models.json`, `~/.config/ageha/models.local.json`, `agentkit/registry.py` | Model dependencies scattered through the code |

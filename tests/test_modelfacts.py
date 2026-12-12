@@ -30,14 +30,14 @@ def _outcome(exit_code=0, timed_out=False, elapsed_s=2.0, stderr=""):
     return mf.Outcome(exit_code=exit_code, timed_out=timed_out, elapsed_s=elapsed_s, stderr=stderr)
 
 
+WRITER_WAIT_S = 120  # how long the test waits for each writer process
+
+
 def _worker(facts_dir: str, scope: str, base_at: float) -> None:
     """G4: one of several processes appending to one scope. Module level so it pickles under any start
-    method; AGEHA_FACTS_DIR is set inside so the real state dir is never touched. The lock wait is raised
-    here, in the child, so it holds under any start method: on a loaded machine the other writer can hold
-    or win the lock for longer than the default wait, and record() would then raise TimeoutError. The test
-    checks that concurrent appends lose and tear nothing, not how long a lock takes."""
+    method; AGEHA_FACTS_DIR is set inside so the real state dir is never touched. record() runs with the
+    production lock wait and retry pause."""
     os.environ["AGEHA_FACTS_DIR"] = facts_dir
-    mf.FACTS_LOCK_WAIT_S = max(mf.FACTS_LOCK_WAIT_S, 60.0)
     for i in range(200):
         mf.record(_obs(scope, base_at + i))
 
@@ -313,12 +313,17 @@ class StoreTest(unittest.TestCase):
 
     def test_concurrent_writers_in_several_processes(self):  # G4
         scope = "conc"
-        procs = [multiprocessing.Process(target=_worker, args=(self.tmp.name, scope, base))
+        # Its own facts dir on a tmpfs: the other test modules' disk I/O in a parallel `make verify` must not slow
+        # the writers' fsync. What is checked (no record lost or torn) does not depend on the file system.
+        shm = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.addCleanup(shm.cleanup)
+        os.environ["AGEHA_FACTS_DIR"] = shm.name  # setUp's tearDown restores it
+        procs = [multiprocessing.Process(target=_worker, args=(shm.name, scope, base))
                  for base in (1000.0, 2000.0)]
         for p in procs:
             p.start()
         for p in procs:
-            p.join(timeout=120)
+            p.join(timeout=WRITER_WAIT_S)
             if p.is_alive():
                 p.terminate()
                 p.join()

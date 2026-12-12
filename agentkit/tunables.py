@@ -45,6 +45,8 @@ _ALL = (
     # verification (agentkit/verify.py)
     Tunable("verify_timeout_s", 900, (60, 7200), "wall time of verifications that finished"),
     Tunable("verify_tail_lines", 120, (20, 2000), "output lines an implementer needed to fix a failed verification"),
+    Tunable("test_workers_per_cpu", 1.0, (0.25, 4.0), "wall time of `make verify`'s test runs by worker count "
+            "(facts dir test_runs.jsonl)", integer=False),
     # what the reviewers and agents are given
     Tunable("risk_diff_lines", 200, (20, 5000), "diff size of the changes whose extra review found a blocking issue"),
     Tunable("brief_max_chars", 6000, (1000, 50000), "brief length the agents' context allows"),
