@@ -67,7 +67,8 @@
       "models",
       "trace",
       "hygiene",
-      "optimize"
+      "optimize",
+      "queue"
     ]
   },
   "retired": {

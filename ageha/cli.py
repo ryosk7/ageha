@@ -14,6 +14,8 @@
   ageha stats                  outcomes, revert rate, recurring findings
   ageha import                 load tasks from before the event log into it
   ageha resume ID [--spec S]   continue a stopped task's saved work (optionally with an amended spec)
+  ageha queue [add SPEC [-C DIR] [--base B] [--after ID ...] | drop ID | fill]
+                               queued specs start by themselves when a running task ends, within capacity
   ageha setup [--check]        make this machine match the repository (launchers, model connections, hooks, venv)
   ageha config [show|set|unset] [--project]  your settings (asked once at first run): report language, commit
                                author, trailer, merge mode, notifications; per project with --project
@@ -171,6 +173,61 @@ def cmd_models(argv: list[str]) -> int:
     return 0
 
 
+def _age(seconds: float) -> str:
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h"
+    return f"{int(seconds // 86400)}d"
+
+
+def cmd_queue(argv: list[str]) -> int:
+    """The queue of specs that start by themselves when a running task ends (agentkit/queue.py)."""
+    import time
+    from agentkit import queue
+    ap = argparse.ArgumentParser(prog="ageha queue")
+    sub = ap.add_subparsers(dest="cmd")
+    a = sub.add_parser("add")
+    a.add_argument("spec", type=Path)
+    a.add_argument("-C", dest="dir", type=Path, default=Path("."))
+    a.add_argument("--base")
+    a.add_argument("--after", nargs="+", action="extend", default=[], metavar="ID")
+    sub.add_parser("drop").add_argument("id")
+    sub.add_parser("fill")
+    sub.add_parser("launch").add_argument("id")
+    args = ap.parse_args(argv)
+    try:
+        if args.cmd == "add":
+            e = queue.add(args.spec, args.dir, args.after, args.base)
+            print(say("Queued: {id}", id=e["id"]))
+            for qid in queue.fill():
+                print(say("Started: {id}", id=qid))
+            return 0
+        if args.cmd == "drop":
+            queue.drop(args.id)
+            print(say("Dropped: {id}", id=args.id))
+            return 0
+    except queue.QueueError as e:
+        print(say("ageha queue: {error}", error=e), file=sys.stderr)
+        return 2
+    if args.cmd == "fill":
+        for qid in queue.fill():
+            print(say("Started: {id}", id=qid))
+        return 0
+    if args.cmd == "launch":
+        return queue.launch(args.id)
+    entries = queue.entries()
+    if not entries:
+        print(say("The queue is empty."))
+    now = time.time()
+    for e in entries:
+        cols = [e["id"], e["state"], _age(now - e["added"]), e.get("title", ""),
+                "after " + ",".join(e["after"]) if e["after"] else "", e.get("task") or "",
+                e.get("reason", "") if e["state"] == "failed" else ""]
+        print("\t".join(cols).rstrip())
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
@@ -224,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if cmd == "models":
         return cmd_models(rest)
+    if cmd == "queue":
+        return cmd_queue(rest)
     if cmd == "deps":
         from . import deps
         return deps.main(rest)

@@ -39,6 +39,8 @@ _ALL = (
     Tunable("roadmap_redesigns", 3, (1, 30), "redesigns of one roadmap before its steps merged"),
     Tunable("rest_s", 1800, (60, 86400), "how long a rate-limited model stayed out when its CLI did not say"),
     Tunable("legacy_stale_s", 3 * 3600, (600, 7 * 86400), "how long a task from before `pid` was idle and alive"),
+    Tunable("max_running_tasks", 8, (1, 64), "tasks running at once that the queue keeps (agentkit/queue.py), "
+            "against the machine's load and the tasks' outcomes"),
     Tunable("agent_timeout_s", 3600, (300, 6 * 3600), "wall time of agent calls that finished"),
     # verification (agentkit/verify.py)
     Tunable("verify_timeout_s", 900, (60, 7200), "wall time of verifications that finished"),
