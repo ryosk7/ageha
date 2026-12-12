@@ -42,6 +42,10 @@ _ALL = (
     Tunable("max_running_tasks", 8, (1, 64), "tasks running at once that the queue keeps (agentkit/queue.py), "
             "against the machine's load and the tasks' outcomes"),
     Tunable("agent_timeout_s", 3600, (300, 6 * 3600), "wall time of agent calls that finished"),
+    # the size of one task's spec (agentkit/spec.py size_problems; roadmap team/S5)
+    Tunable("spec_max_guarantees", 12, (3, 60), "guarantees of the specs whose contract review converged"),
+    Tunable("spec_max_lines", 160, (40, 1000), "body lines of the specs whose contract review converged"),
+    Tunable("spec_max_stages", 1, (1, 5), "stage headings of the specs that merged as one task"),
     # verification (agentkit/verify.py)
     Tunable("verify_timeout_s", 900, (60, 7200), "wall time of verifications that finished"),
     Tunable("verify_tail_lines", 120, (20, 2000), "output lines an implementer needed to fix a failed verification"),

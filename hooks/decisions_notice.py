@@ -14,6 +14,9 @@ The text is kept under MAX_CHARS (a hook's added context is cut when it grows la
 then decisions still to build in full, then built ones by id only; anything cut is named with where to read it.
 When the text is too long, the unbuilt decisions of ageha's own ledger are given by id and area only before
 anything is cut.
+
+chief's own record (roadmap team/S5: specs sent back, too big, multi-stage; agentkit/events.py chief_record) comes
+right after the rules whenever a count is not zero, and is never cut.
 """
 
 from __future__ import annotations
@@ -67,9 +70,24 @@ def _line(e) -> str:
     return f"- {e.id} [{e.area}] {text}"
 
 
+def record() -> str:
+    """chief's record as one part of the notice, "" when every count is zero."""
+    from agentkit import events
+    r = events.chief_record()
+    if not any(r.values()):
+        return ""
+    return (f"chief's record (your specs): sent back {r['sent_back']}, too big {r['too_big']}, multi-stage "
+            f"{r['multi_stage']}. Keep specs to one stage and within the size limits; see agent-task stats.")
+
+
 def notice(cwd: str) -> str:
     from agentkit import decisions, roadmap
     opens, todo, built, maps, errors = [], [], [], [], []
+    try:
+        head = record()
+    except Exception as e:  # the record is evidence: a broken event log must not cost chief the decisions
+        head = ""
+        errors.append(f"- chief's record cannot be read ({type(e).__name__}): {e}")
     for label, d, personal in sources(cwd):
         try:
             entries = [e for e in decisions.load_dir(d, personal=personal) if e.status != "superseded"]
@@ -89,20 +107,23 @@ def notice(cwd: str) -> str:
                         maps.append(f"- {r.name}: " + "; ".join(f"{s.id} {s.title} ({s.status})" for s in active))
             except (roadmap.RoadmapError, OSError) as e:
                 errors.append(f"- the roadmaps of {label} cannot be read ({type(e).__name__}): {e}")
-    if not (opens or todo or built or errors):
+    if not (opens or todo or built or errors or head):
         return ""
     where = ", ".join(str(d) for _, d, _ in sources(cwd))
-    text = _assemble(errors, opens, [full for full, _, _ in todo], built, maps)
+    text = _assemble(head, errors, opens, [full for full, _, _ in todo], built, maps)
     if len(text) > MAX_CHARS:
-        text = _assemble(errors, opens, [short if ours else full for full, short, ours in todo], built, maps)
+        text = _assemble(head, errors, opens, [short if ours else full for full, short, ours in todo], built, maps)
     if len(text) > MAX_CHARS:
         cut = f"\n\n[cut at {MAX_CHARS} characters: read the rest in {where}]"
-        text = text[:MAX_CHARS - len(cut)].rsplit("\n", 1)[0] + cut
+        kept = RULES + ("\n\n" + head if head else "")  # the text starts with it; it is never cut
+        body = text[:MAX_CHARS - len(cut)].rsplit("\n", 1)[0]
+        text = (body if len(body) >= len(kept) else kept) + cut
     return text
 
 
-def _assemble(errors: list[str], opens: list[str], todo: list[str], built: list[str], maps: list[str]) -> str:
-    parts = [RULES]
+def _assemble(head: str, errors: list[str], opens: list[str], todo: list[str], built: list[str],
+              maps: list[str]) -> str:
+    parts = [RULES] + ([head] if head else [])
     if errors:
         parts.append("Broken (tell the person):\n" + "\n".join(errors))
     if opens:

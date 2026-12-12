@@ -18,7 +18,7 @@ from pathlib import Path
 from . import store
 
 TYPES = frozenset({
-    "task_started", "context_loaded", "contract_reviewed", "contract_pinned", "spec_amended", "spec_amendment_refused", "redesign", "model_unavailable", "environment_repaired", "implemented", "verified", "reviewed", "decided",
+    "task_started", "context_loaded", "contract_reviewed", "contract_pinned", "spec_amended", "spec_amendment_refused", "spec_refused", "redesign", "model_unavailable", "environment_repaired", "implemented", "verified", "reviewed", "decided",
     "consulted", "intent_reviewed", "budget_override", "step", "stopped", "carried", "merged", "needs_human", "approved", "discarded", "synced", "imported",
     "queued", "dequeued",
 })
@@ -90,3 +90,27 @@ def import_legacy() -> int:
                rounds=t.rounds, contract=t.contract, message=t.message, created=t.created, updated=t.updated)
         n += 1
     return n
+
+
+def chief_record() -> dict:
+    """chief's own record (roadmap team/S5): tasks whose contract review sent the spec back, and specs refused
+    for their size or for more than one stage (`spec_refused`, and `spec_amendment_refused` by its `kinds`;
+    an event without `kinds` counts in neither)."""
+    out = {"sent_back": 0, "too_big": 0, "multi_stage": 0}
+    if not db_path().is_file():
+        return out
+    with closing(_connect()) as con:
+        rows = con.execute("SELECT task_id, type, payload FROM events WHERE type IN "
+                           "('contract_reviewed', 'spec_refused', 'spec_amendment_refused')").fetchall()
+    sent_back = set()
+    for task_id, type_, raw in rows:
+        payload = json.loads(raw)
+        if type_ == "contract_reviewed":
+            if payload.get("agree") is False:
+                sent_back.add(task_id)
+            continue
+        kinds = payload.get("kinds") or []
+        out["too_big"] += "guarantees" in kinds or "lines" in kinds
+        out["multi_stage"] += "stages" in kinds
+    out["sent_back"] = len(sent_back)
+    return out
