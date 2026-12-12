@@ -35,6 +35,15 @@ class RebaseConflict(GateFailure):
     """The base moved and the work no longer applies cleanly: the implementer resolves it in a resumed task."""
 
 
+def successors(tasks: list[Task]) -> dict[str, str]:
+    """Superseded task id -> id of the most recently created task naming it in `resumed_from`."""
+    out: dict[str, str] = {}
+    for t in sorted(tasks, key=lambda t: t.created):
+        if t.resumed_from and t.resumed_from != t.id:
+            out[t.resumed_from] = t.id
+    return out
+
+
 # ---------------------------------------------------------------- helpers
 
 def _say(msg: str) -> None:
@@ -514,7 +523,7 @@ def _prepare_phase(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, c
         resume_from.finish(Status.DISCARDED, f"superseded by {t.id} (work continued there; branch "
                                              f"{resume_from.branch} kept)")
         _write_record(resume_from)
-        events.append(resume_from.id, "discarded", superseded_by=t.id)
+        events.append(resume_from.id, "discarded", superseded_by=t.id, reason=f"resumed as {t.id}")
 
     spec, stop_info = _contract(t, spec, wt, scratch, cast, brief, context, decision_ids)
     if stop_info is not None:
@@ -1162,6 +1171,11 @@ def approve(task_id: str, via: str = "terminal", report: bool = True) -> int:
     if not human.human_terminal():
         raise human.NotHuman("agent-task approve must be run by a human in an interactive terminal, not an agent")
     t = store.load(task_id)
+    newer = successors(store.all_tasks()).get(t.id)
+    if newer:
+        raise SystemExit(
+            f"agent-task: {task_id} was superseded by {newer}; the work continues there (`ageha status {newer}`)"
+        )
     if t.status not in (Status.NEEDS_HUMAN, Status.ESCALATED):
         raise SystemExit(f"agent-task: {task_id} is {t.status.value}; only needs_human or escalated tasks can be approved")
     if t.stop_reason == "intent":
@@ -1170,6 +1184,11 @@ def approve(task_id: str, via: str = "terminal", report: bool = True) -> int:
     if t.stop_reason == "contract_rejected":
         raise SystemExit(f"agent-task: {task_id} stopped at the spec review, before any implementation; resume it "
                          "with a revised spec (`ageha resume ID --spec NEW_SPEC`) or discard it")
+    if not t.worktree or not Path(t.worktree).is_dir():
+        raise SystemExit(
+            f"agent-task: {task_id} has no worktree; discard it (`ageha discard {task_id}`) "
+            f"or resume it (`ageha resume {task_id}`)"
+        )
     from .spec import parse
     tracing.begin(t.id, t.title, t.mode).open_root("agent-task approve", "chain")
     events.append(t.id, "approved", via=via)

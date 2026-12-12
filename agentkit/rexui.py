@@ -33,8 +33,10 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import decide, panes, store
@@ -47,6 +49,29 @@ DETACHED = "AGEHA_DETACHED"  # set in the background pipeline process
 REPORT = "AGEHA_REPORT"      # where that process writes its result for the waiting caller
 CALLER = "AGEHA_CALLER_PID"  # the waiting caller
 DASH_BLOCK = "AGEHA_DASHBOARD_BLOCK"  # the dashboard pane; the implementer's pane opens below it
+_HANDOFF_VARS = (DETACHED, REPORT, CALLER)
+
+
+@dataclass(frozen=True)
+class Handoff:
+    detached: bool = False
+    report: str = ""
+    caller: str = ""
+
+
+_handoff = Handoff()
+
+
+def handoff() -> Handoff:
+    """Adopt the background hand-off from the environment (stripping the vars so children never inherit them),
+    or return the already-adopted state."""
+    global _handoff
+    if any(k in os.environ for k in _HANDOFF_VARS):
+        detached = bool(os.environ.pop(DETACHED, ""))
+        report = os.environ.pop(REPORT, "")
+        caller = os.environ.pop(CALLER, "")
+        _handoff = Handoff(detached=detached, report=report, caller=caller)
+    return _handoff
 DASHBOARD = "ageha"
 STATUS_APP = "ageha"
 STATUS_ID = "task"           # one record per pipeline pane: a task resumed in the same pane replaces it
@@ -155,9 +180,27 @@ def run_in_background(argv: list[str], cwd: Path) -> int:
 
 def write_report(status: str, exit_code: int, text: str) -> None:
     """In the background run: hand the result to the waiting caller (run_in_background)."""
-    path = os.environ.get(REPORT)
-    if path:
-        Path(path).write_text(json.dumps({"status": status, "exit": exit_code, "text": text}, ensure_ascii=False))
+    path = handoff().report
+    if not path:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"status": status, "exit": exit_code, "text": text}, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(payload)
+        os.replace(tmp_name, target)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def open_task(t: Task) -> None:

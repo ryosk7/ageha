@@ -59,9 +59,13 @@ def cmd_status(task_id: str | None) -> int:
     if not tasks:
         print(say("No tasks yet."))
         return 0
+    superseded = task.successors(tasks)
     for t in tasks[-20:]:
-        print(views.one_line(t))
-    waiting = [t for t in tasks if t.status.value == "needs_human"]
+        if t.id in superseded:
+            print(f"{views.pad(f'superseded by {superseded[t.id]}', 32)}  {t.id}  {t.title[:60]}")
+        else:
+            print(views.one_line(t))
+    waiting = approval.waiting(tasks)
     if waiting:
         print("\n" + say("Waiting for approval: {n}. Review them with `ageha approve`.", n=len(waiting)))
     return 0
@@ -187,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "approve":
         return cmd_approve(rest[0] if rest else None)
     if cmd == "recheck":
-        ids = rest or [t.id for t in _tasks() if t.status.value == "needs_human" and t.worktree and Path(t.worktree).is_dir()]
+        ids = rest or [t.id for t in approval.waiting(_tasks()) if t.worktree and Path(t.worktree).is_dir()]
         if not ids:
             print(say("No changes are waiting for approval."))
         rc = 0

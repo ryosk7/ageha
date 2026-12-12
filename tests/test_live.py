@@ -513,5 +513,86 @@ class ModeNameTest(unittest.TestCase):
             self.assertEqual(store.load("old").mode, "remote")
 
 
+class HandoffTest(unittest.TestCase):
+    """Background hand-off adoption, child isolation, and 0600 atomic report writes (G5, G6, G13)."""
+
+    def test_g13_handoff_adopts_strips_remembers_and_import_leaves_environ_unchanged(self):
+        with mock.patch.object(rexui, "_handoff", rexui.Handoff()), \
+                mock.patch.dict(os.environ, {"AGEHA_DETACHED": "1", "AGEHA_REPORT": "/tmp/r.json",
+                                             "AGEHA_CALLER_PID": "4242"}):
+            h1 = rexui.handoff()
+            self.assertEqual(h1, rexui.Handoff(detached=True, report="/tmp/r.json", caller="4242"))
+            for key in (rexui.DETACHED, rexui.REPORT, rexui.CALLER):
+                self.assertNotIn(key, os.environ)
+            # Second call with none present returns the same adopted state.
+            self.assertEqual(rexui.handoff(), h1)
+            # Present-but-empty replaces state and strips the variable.
+            os.environ[rexui.DETACHED] = ""
+            h2 = rexui.handoff()
+            self.assertEqual(h2, rexui.Handoff(detached=False, report="", caller=""))
+            self.assertNotIn(rexui.DETACHED, os.environ)
+
+        # Importing agentkit.rexui leaves os.environ unchanged.
+        env = {**os.environ, "AGEHA_DETACHED": "1", "AGEHA_REPORT": "/tmp/imp.json", "AGEHA_CALLER_PID": "99"}
+        code = (f"import json, os, sys; sys.path.insert(0, {str(HERE.parent)!r}); "
+                "import agentkit.rexui; "
+                "print(json.dumps({k: os.environ.get(k) for k in ('AGEHA_DETACHED','AGEHA_REPORT','AGEHA_CALLER_PID')}))")
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True)
+        self.assertEqual(json.loads(p.stdout),
+                         {"AGEHA_DETACHED": "1", "AGEHA_REPORT": "/tmp/imp.json", "AGEHA_CALLER_PID": "99"})
+
+    def test_g6_write_report_creates_0600_under_umask_000_with_expected_json(self):
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "sub" / "report.json"
+            old_umask = os.umask(0o000)
+            try:
+                with mock.patch.object(rexui, "_handoff", rexui.Handoff()), \
+                        mock.patch.dict(os.environ, {"AGEHA_DETACHED": "1", "AGEHA_REPORT": str(report),
+                                                     "AGEHA_CALLER_PID": "7"}):
+                    rexui.write_report("needs_human", 3, "payload-text")
+            finally:
+                os.umask(old_umask)
+            self.assertTrue(report.is_file())
+            self.assertEqual(list(report.parent.iterdir()), [report])
+            self.assertEqual(stat.S_IMODE(report.stat().st_mode), 0o600)
+            self.assertEqual(json.loads(report.read_text()),
+                             {"status": "needs_human", "exit": 3, "text": "payload-text"})
+
+    def test_g5_background_cli_strips_handoff_before_children_and_still_writes_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            report = base / "report.json"
+            spec = base / "spec.md"
+            spec.write_text("---\ntitle: Demo\nallowed_paths:\n  - a.py\n---\n\n## Goal\nDemo\n\n"
+                            "## Input domain\nNone\n\n## Out of scope\nNone\n")
+            child_seen = base / "child_seen.json"
+            runner = (
+                f"import json, os, subprocess, sys; sys.path.insert(0, {str(HERE.parent)!r})\n"
+                "from unittest import mock\n"
+                "from agentkit import cli, rexui, task\n"
+                "def fake_run(*_a, **_kw):\n"
+                "    for k in ('AGEHA_DETACHED', 'AGEHA_REPORT', 'AGEHA_CALLER_PID'):\n"
+                "        assert k not in os.environ, f'leaked in parent: {k}'\n"
+                "    out = subprocess.run([sys.executable, '-c',\n"
+                "        'import json, os; print(json.dumps([k for k in (\"AGEHA_DETACHED\",\"AGEHA_REPORT\",\"AGEHA_CALLER_PID\") if k in os.environ]))'],\n"
+                "        capture_output=True, text=True, check=True).stdout\n"
+                f"    open({str(child_seen)!r}, 'w').write(out)\n"
+                "    rexui.write_report('merged', 0, 'ok')\n"
+                "    return 0\n"
+                "with mock.patch.object(rexui, 'available', return_value=True), \\\n"
+                "        mock.patch.object(rexui, 'run_in_background', side_effect=AssertionError('recursed')), \\\n"
+                "        mock.patch.object(task, 'run', side_effect=fake_run):\n"
+                f"    rc = cli.main(['run', {str(spec)!r}])\n"
+                "sys.exit(rc)\n"
+            )
+            env = {**os.environ, "AGEHA_DETACHED": "1", "AGEHA_REPORT": str(report), "AGEHA_CALLER_PID": "1234"}
+            p = subprocess.run([sys.executable, "-c", runner], capture_output=True, text=True, env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(json.loads(child_seen.read_text()), [])
+            self.assertTrue(report.is_file())
+            self.assertEqual(json.loads(report.read_text()), {"status": "merged", "exit": 0, "text": "ok"})
+
+
 if __name__ == "__main__":
     unittest.main()
