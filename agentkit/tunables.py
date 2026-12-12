@@ -62,6 +62,11 @@ _ALL = (
     Tunable("optimizer_fetch_limit", 20000, (1000, 500000), "trace observations a week of work produces"),
     Tunable("optimizer_top", 5, (1, 50), "rows of the optimizer report that led to an accepted proposal"),
     Tunable("optimizer_max_proposals", 3, (1, 20), "proposals per run the person or the gates accepted"),
+    # adaptive admission (agentkit/admission.py; roadmap models/S3)
+    Tunable("admission_decrease", 0.5, (0.1, 0.9), "factor the scope limit drops by on overflow under load",
+            integer=False),
+    Tunable("admission_growth_successes", 5, (1, 100), "ok reports per current limit slot before the limit grows by one"),
+    Tunable("admission_max", 16, (1, 256), "upper bound on concurrent slots for one scope"),
 )
 REGISTRY: dict[str, Tunable] = {t.name: t for t in _ALL}
 
