@@ -263,7 +263,10 @@ class GuaranteeTest(unittest.TestCase):
                 out = reviewers.review_extra(models, repo, "prompt", Path(tmp) / "logs", 1, Path(tmp) / "scratch",
                                              guarantees=("G1",))
             self.assertEqual(set(out), {"alpha", "beta"})
-            self.assertEqual(stub.call_count, 2)
+            # Counted from the recorded call list: review_extra calls the stub from several threads, and
+            # Mock.call_count is bumped with an unlocked `+= 1` that can lose an update under load, while
+            # each call's list.append is atomic.
+            self.assertEqual(len(stub.call_args_list), 2)
             for call in stub.call_args_list:
                 self.assertEqual(call.kwargs["guarantees"], ("G1",))
 

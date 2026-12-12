@@ -32,8 +32,12 @@ def _outcome(exit_code=0, timed_out=False, elapsed_s=2.0, stderr=""):
 
 def _worker(facts_dir: str, scope: str, base_at: float) -> None:
     """G4: one of several processes appending to one scope. Module level so it pickles under any start
-    method; AGEHA_FACTS_DIR is set inside so the real state dir is never touched."""
+    method; AGEHA_FACTS_DIR is set inside so the real state dir is never touched. The lock wait is raised
+    here, in the child, so it holds under any start method: on a loaded machine the other writer can hold
+    or win the lock for longer than the default wait, and record() would then raise TimeoutError. The test
+    checks that concurrent appends lose and tear nothing, not how long a lock takes."""
     os.environ["AGEHA_FACTS_DIR"] = facts_dir
+    mf.FACTS_LOCK_WAIT_S = max(mf.FACTS_LOCK_WAIT_S, 60.0)
     for i in range(200):
         mf.record(_obs(scope, base_at + i))
 
