@@ -12,6 +12,8 @@ agents get the relevant repository entries with their task, and never the privat
 
 The text is kept under MAX_CHARS (a hook's added context is cut when it grows large): open questions first,
 then decisions still to build in full, then built ones by id only; anything cut is named with where to read it.
+When the text is too long, the unbuilt decisions of ageha's own ledger are given by id and area only before
+anything is cut.
 """
 
 from __future__ import annotations
@@ -75,7 +77,8 @@ def notice(cwd: str) -> str:
             errors.append(f"- the {label.split(' (')[0]} ledger cannot be read ({type(e).__name__}): {e}")
             continue
         opens += [_line(e) for e in entries if e.status == "open"]
-        todo += [_line(e) + ("" if e.built == "none" else " (partly built)")
+        mark = {"none": "", "partial": " (partly built)"}
+        todo += [(_line(e) + mark[e.built], f"- {e.id} [{e.area}]" + mark[e.built], label.startswith("ageha ("))
                  for e in entries if e.status == "active" and e.built != "done"]
         built += [e.id for e in entries if e.status == "active" and e.built == "done"]
         if not personal:
@@ -89,6 +92,16 @@ def notice(cwd: str) -> str:
     if not (opens or todo or built or errors):
         return ""
     where = ", ".join(str(d) for _, d, _ in sources(cwd))
+    text = _assemble(errors, opens, [full for full, _, _ in todo], built, maps)
+    if len(text) > MAX_CHARS:
+        text = _assemble(errors, opens, [short if ours else full for full, short, ours in todo], built, maps)
+    if len(text) > MAX_CHARS:
+        cut = f"\n\n[cut at {MAX_CHARS} characters: read the rest in {where}]"
+        text = text[:MAX_CHARS - len(cut)].rsplit("\n", 1)[0] + cut
+    return text
+
+
+def _assemble(errors: list[str], opens: list[str], todo: list[str], built: list[str], maps: list[str]) -> str:
     parts = [RULES]
     if errors:
         parts.append("Broken (tell the person):\n" + "\n".join(errors))
@@ -100,11 +113,7 @@ def notice(cwd: str) -> str:
         parts.append("Decisions built (read the file before touching their area): " + ", ".join(built))
     if maps:
         parts.append("Roadmaps in progress:\n" + "\n".join(maps))
-    text = "\n\n".join(parts)
-    if len(text) > MAX_CHARS:
-        cut = f"\n\n[cut at {MAX_CHARS} characters: read the rest in {where}]"
-        text = text[:MAX_CHARS - len(cut)].rsplit("\n", 1)[0] + cut
-    return text
+    return "\n\n".join(parts)
 
 
 def main() -> int:
