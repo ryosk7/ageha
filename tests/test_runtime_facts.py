@@ -99,8 +99,9 @@ class RuntimeFactsTest(unittest.TestCase):
         )
         agy_fake = _make_script(
             self.base / "fake-agy",
-            "import json\nprint(json.dumps({'conversation_id': 'c1', 'status': 'SUCCESS', 'response': 'agy answer', "
-            "'usage': {'input_tokens': 55, 'output_tokens': 66}}))\n",
+            "import json\nprint(json.dumps({'event': 'init'}))\n"
+            "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c1', 'status': 'SUCCESS', "
+            "'response': 'agy answer', 'usage': {'input_tokens': 55, 'output_tokens': 66}}}))\n",
         )
 
         m_claude = self._model("mc", "claude-code", claude_fake, model_id="mid-1")
@@ -146,7 +147,8 @@ class RuntimeFactsTest(unittest.TestCase):
         fake = _make_script(
             self.base / "claude-exit1-ok",
             "import json, sys\n"
-            "print(json.dumps({'is_error': False, 'result': 'ok', 'usage': {'input_tokens': 3, 'output_tokens': 4}}))\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', "
+            "'usage': {'input_tokens': 3, 'output_tokens': 4}}))\n"
             "sys.exit(1)\n",
         )
         m = self._model("mc-ok1", "claude-code", fake)
@@ -211,6 +213,55 @@ class RuntimeFactsTest(unittest.TestCase):
                 self.assertFalse(obs.ok)
                 self.assertTrue(obs.rate_limited)
 
+    def test_timeout_passes_the_result_emitted_before_it_to_the_parser(self):
+        # The timeout path hands the parser the result line read before the timeout (not just the outcome):
+        # a result with usage emitted before the hang reaches from_claude, and its tokens are recorded.
+        slow = _make_script(
+            self.base / "slow-result",
+            "import json, time\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'so-far', "
+            "'usage': {'input_tokens': 7, 'output_tokens': 8}}), flush=True)\n"
+            "time.sleep(30)\n",
+        )
+        m = self._model("slow-result", "claude-code", slow)
+        seen: list[str] = []
+        orig = mf.from_claude
+
+        def spy(scope, model_id, outcome, stdout, *, at, concurrent=0, _orig=orig):
+            seen.append(stdout)
+            return _orig(scope, model_id, outcome, stdout, at=at, concurrent=concurrent)
+
+        with mock.patch.object(mf, "from_claude", side_effect=spy):
+            with self.assertRaises(runtimes.AgentError) as ctx:
+                runtimes.call(m, self._req("to-result", timeout_s=1))
+        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertEqual(len(seen), 1)
+        self.assertIn('"result": "so-far"', seen[0])
+        self.assertIn('"input_tokens": 7', seen[0])
+        [obs] = mf.load(mf.scope(m))
+        self.assertFalse(obs.ok)
+        self.assertEqual((obs.input_tokens, obs.output_tokens), (7, 8))
+
+    def test_a_non_missing_popen_failure_records_nothing_and_releases_the_slot(self):
+        # A Popen failure other than a missing binary (the file exists but is not executable, so Popen
+        # raises PermissionError) must still end the call's measurement: no observation is recorded and the
+        # in-flight slot is released, so the next call to the scope sees no concurrency.
+        noexec = self.base / "noexec"
+        noexec.write_text("import sys\n")
+        noexec.chmod(0o644)
+        m = self._model("noexec", "claude-code", noexec)
+        with self.assertRaises(OSError):  # PermissionError, not FileNotFoundError
+            runtimes.call(m, self._req("noexec"))
+        self.assertEqual(mf.load(mf.scope(m)), [])
+        # a call to the same scope now runs alone: the slot the failed call held was released
+        ok = _make_script(self.base / "noexec-ok",
+                          "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', "
+                          "'usage': {'input_tokens': 1, 'output_tokens': 2}}), flush=True)\n")
+        m2 = self._model("noexec", "claude-code", ok)
+        self.assertEqual(runtimes.call(m2, self._req("noexec-ok")).text, "ok")
+        [obs] = mf.load(mf.scope(m2))
+        self.assertEqual(obs.concurrent, 0)
+
     def test_prestart_failures_record_nothing(self):
         models = [
             self._model("missing", "claude-code", str(self.base / "does-not-exist")),
@@ -233,7 +284,7 @@ class RuntimeFactsTest(unittest.TestCase):
         self.assertEqual(mf.scopes(), [])
 
     def test_lock_held_by_another_process_bounds_wait_and_reports_measured_wait(self):
-        fake = _make_script(self.base / "claude-fast", "import json\nprint(json.dumps({'is_error': False, 'result': 'ok'}))\n")
+        fake = _make_script(self.base / "claude-fast", "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}))\n")
         m = self._model("mc-lock", "claude-code", fake)
         lock_file = mf._file(mf.scope(m))
         with subprocess.Popen(
@@ -260,7 +311,7 @@ class RuntimeFactsTest(unittest.TestCase):
         self.assertRegex(err.getvalue(), r"\d+\.\d+s")
 
     def test_lock_held_by_another_thread_bounds_wait_and_warns_once(self):
-        fake = _make_script(self.base / "claude-fast-t", "import json\nprint(json.dumps({'is_error': False, 'result': 'ok'}))\n")
+        fake = _make_script(self.base / "claude-fast-t", "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}))\n")
         m = self._model("mc-tlock", "claude-code", fake)
         lock_file = mf._file(mf.scope(m))
         locked, release = threading.Event(), threading.Event()
@@ -291,7 +342,7 @@ class RuntimeFactsTest(unittest.TestCase):
         self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
 
     def test_unwritable_facts_dir_does_not_change_reply(self):
-        fake = _make_script(self.base / "claude-ro", "import json\nprint(json.dumps({'is_error': False, 'result': 'still-ok'}))\n")
+        fake = _make_script(self.base / "claude-ro", "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'still-ok'}))\n")
         ro_dir = self.base / "ro-facts"
         ro_dir.mkdir()
         ro_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
@@ -310,7 +361,7 @@ class RuntimeFactsTest(unittest.TestCase):
             "import json, sys, time; from pathlib import Path\nprompt = sys.stdin.read()\n"
             f"(Path({str(started1)!r}) if 'one' in prompt else Path({str(started2)!r})).write_text('1')\n"
             f"deadline = time.monotonic() + 10\nwhile not Path({str(go)!r}).exists() and time.monotonic() < deadline:\n"
-            "    time.sleep(0.02)\nprint(json.dumps({'is_error': False, 'result': prompt.strip()}))\n",
+            "    time.sleep(0.02)\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': prompt.strip()}))\n",
         )
         m = self._model("mc-conc", "claude-code", fake)
         replies, errors = [], []
@@ -340,6 +391,98 @@ class RuntimeFactsTest(unittest.TestCase):
         t2.join(timeout=10)
         self.assertEqual((errors, len(replies)), ([], 2))
         self.assertEqual(sorted(r.concurrent for r in mf.load(mf.scope(m))), [0, 1])
+
+    def _blocked_writer(self, drain_s: float = 3.0) -> threading.Event:
+        """Every stream write blocks until the returned event is set (at the end of the test); _DRAIN_S is
+        clearly above a fake child's run time."""
+        release = threading.Event()
+        real_write = runtimes._stream_write
+
+        def blocked(f, data):
+            release.wait(60)
+            real_write(f, data)
+
+        for patch in (mock.patch.object(runtimes, "_stream_write", blocked),
+                      mock.patch.object(runtimes, "_DRAIN_S", drain_s)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(release.set)
+        return release
+
+    def _watch_done(self, prompt: str) -> threading.Event:
+        """An event set once the call with `prompt` has called its done callback (it then drains its writer)."""
+        seen = threading.Event()
+        real_exec = runtimes._exec
+
+        def wrapped(cmd, req, env, argv_prompt=None, *, who="", done=None):
+            def d():
+                done()
+                if req.prompt == prompt:
+                    seen.set()
+            return real_exec(cmd, req, env, argv_prompt, who=who, done=d)
+
+        patch = mock.patch.object(runtimes, "_exec", wrapped)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return seen
+
+    def _quick_claude(self) -> Path:
+        return _make_script(self.base / "claude-quick", "import json, sys\nsys.stdin.read()\n"
+                            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'quick'}))\n")
+
+    def test_elapsed_excludes_the_stream_writer_drain(self):  # G14
+        self._blocked_writer()
+        m = self._model("mc-drain", "claude-code", self._quick_claude())
+        start = time.monotonic()
+        self.assertEqual(runtimes.call(m, self._req("drain")).text, "quick")
+        took = time.monotonic() - start
+        [obs] = mf.load(mf.scope(m))
+        self.assertGreaterEqual(took, runtimes._DRAIN_S - 0.1)  # the call itself waited for its blocked writer
+        self.assertLess(obs.elapsed_s, runtimes._DRAIN_S)
+        self.assertLess(obs.elapsed_s, took - 1.0)
+
+    def _first_call_draining(self, model_a: Model) -> tuple[threading.Thread, list]:
+        """Starts call A ("first") in a thread and returns once A has called done and drains its writer."""
+        a_done = self._watch_done("first")
+        results: list = []
+
+        def run_a():
+            try:
+                results.append(runtimes.call(model_a, runtimes.Request("first", self.base, self.base / "a.log")))
+            except Exception as e:
+                results.append(e)
+
+        t = threading.Thread(target=run_a)
+        t.start()
+        self.assertTrue(a_done.wait(20))
+        self.assertTrue(t.is_alive())  # A is in its writer join
+        return t, results
+
+    def test_a_call_draining_its_writer_is_not_concurrent(self):  # G14
+        release = self._blocked_writer()
+        m = self._model("mc-pair", "claude-code", self._quick_claude())
+        t, results = self._first_call_draining(m)
+        self.assertEqual(runtimes.call(m, runtimes.Request("second", self.base, self.base / "b.log")).text, "quick")
+        release.set()
+        t.join(20)
+        self.assertEqual([r.text for r in results], ["quick"])
+        self.assertEqual([o.concurrent for o in mf.load(mf.scope(m))], [0, 0])
+
+    def test_a_failed_spawn_draining_its_writer_is_not_concurrent(self):  # G15
+        release = self._blocked_writer()
+        missing = self._model("mc-spawn", "claude-code", self.base / "no-such-cli")
+        valid = self._model("mc-spawn", "claude-code", self._quick_claude())
+        self.assertEqual(mf.scope(missing), mf.scope(valid))
+        t, results = self._first_call_draining(missing)
+        self.assertEqual(runtimes.call(valid, runtimes.Request("second", self.base, self.base / "b.log")).text,
+                         "quick")
+        release.set()
+        t.join(20)
+        [err] = results
+        self.assertIsInstance(err, runtimes.AgentError)
+        self.assertEqual(err.kind, "unavailable")
+        [obs] = mf.load(mf.scope(valid))  # none for A
+        self.assertEqual(obs.concurrent, 0)
 
     def test_pane_path_records_success_timeout_and_skips_unopened_pane(self):
         cfg, wt = self.base / "cfg", self.base / "wt" / "task"
@@ -380,7 +523,7 @@ class RuntimeFactsTest(unittest.TestCase):
     def test_headless_log_write_failure_still_records_ok_false(self):
         fake = _make_script(
             self.base / "claude-logfail",
-            "import json\nprint(json.dumps({'is_error': False, 'result': 'ok', "
+            "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok', "
             "'usage': {'input_tokens': 7, 'output_tokens': 9}}))\n",
         )
         m = self._model("mc-logfail", "claude-code", fake)
