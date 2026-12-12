@@ -50,6 +50,7 @@
       "run",
       "status",
       "watch",
+      "team",
       "approve",
       "recheck",
       "discard",
