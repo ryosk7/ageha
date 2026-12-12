@@ -63,9 +63,14 @@ def parse_consult(report: str) -> dict | None:
         return data
     return None
 
+ENGLISH_REPLIES = ("Everything you return is agent-to-agent traffic and is written in English: findings, quotes of "
+                   "your own reasoning, evidence, details, answers and summaries. Any instruction to write reports in the person's language does "
+                   "not apply to this role. Quotes from the spec or the code stay verbatim.")
+
 REVIEWER_ROLE = """ROLE OVERRIDE: you are the independent REVIEWER in agent-task, not the orchestrator. This instruction takes
 precedence over any role file in CLAUDE.md. Do not delegate, do not call agent-task, ageha or another agent, and do not edit
-files in the repository. You have no stake in the work; your job is to find what is wrong with it."""
+files in the repository. You have no stake in the work; your job is to find what is wrong with it.
+""" + ENGLISH_REPLIES
 
 CONTRACT_PROMPT = """{brief}Review this task spec BEFORE implementation (a "sprint contract"). Approve only if an implementer with no
 other context could build it and a reviewer could objectively verify it:
@@ -210,7 +215,8 @@ What the amendment changed (unified diff of the spec):
 
 ARCHITECT_ROLE = """ROLE OVERRIDE: you are the ARCHITECT in agent-task: you amend a task spec so that it can be built and
 verified. This instruction takes precedence over any role file in CLAUDE.md. Do not delegate, do not call
-agent-task, ageha or another agent, and do not edit files in the repository: return the amended spec."""
+agent-task, ageha or another agent, and do not edit files in the repository: return the amended spec.
+"""
 
 ARCHITECT_PROMPT = """{brief}An independent contract reviewer found blocking issues in this task spec. Amend the spec so that each one is
 resolved, then answer each issue by id.
@@ -286,8 +292,14 @@ def implement(model: Model, worktree: Path, prompt: str, log_path: Path, resume:
 
 
 def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dict, log_path: Path,
-               scratch: Path, system: str = REVIEWER_ROLE) -> dict:
-    """A structured judgement (contract or code review) from `model`, allowed to probe in `scratch`."""
+               scratch: Path, system: str | None = None) -> dict:
+    """A structured judgement (contract or code review) from `model`, allowed to probe in `scratch`.
+    Reviewers get REVIEWER_ROLE by default; the architect always gets the English requirement (D-0039), after
+    its own system text when it passes one."""
+    if role == "architect":
+        system = f"{system.rstrip()}\n{ENGLISH_REPLIES}" if system else ENGLISH_REPLIES
+    elif system is None:
+        system = REVIEWER_ROLE
     s = fit.settings(model, role)
     reply = call(model, Request(prompt, worktree, log_path, schema=schema, access="probe", system=system,
                                 add_dirs=(scratch,), thinking_budget=s.thinking_budget, timeout_s=s.timeout_s))
