@@ -20,18 +20,26 @@ from . import views
 REFUSAL = "ageha approve is run by a person in a terminal (such as a Rex pane). Agents cannot approve."
 
 
+def waiting(tasks: list[Task]) -> list[Task]:
+    """The needs_human tasks not superseded by a later resumed task, in the given order."""
+    superseded = task.successors(tasks)
+    return [t for t in tasks if t.status.value == "needs_human" and t.id not in superseded]
+
+
 def candidates(task_id: str | None = None) -> list[Task]:
     """The tasks to offer for approval: only that one when an id is given, else the waiting ones.
 
-    Without an id: needs_human first, then escalated tasks whose worktree still exists
-    (approving one overrides the reviewers).
+    Without an id: waiting(all tasks) first, then non-superseded escalated tasks whose worktree
+    still exists (approving one overrides the reviewers).
     """
     if task_id:
         return [store.load(task_id)]
-    waiting = [t for t in store.all_tasks() if t.status.value == "needs_human"]
-    escalated = [t for t in store.all_tasks()
-                 if t.status.value == "escalated" and t.worktree and Path(t.worktree).is_dir()]
-    return waiting + escalated
+    tasks = store.all_tasks()
+    superseded = task.successors(tasks)
+    escalated = [t for t in tasks
+                 if t.status.value == "escalated" and t.id not in superseded
+                 and t.worktree and Path(t.worktree).is_dir()]
+    return waiting(tasks) + escalated
 
 
 @dataclass(frozen=True)
@@ -75,6 +83,7 @@ def review(task_id: str | None = None, *, via: str = "terminal", ask=input, out=
         return 2
     try:
         items = candidates(task_id)
+        superseded = task.successors(store.all_tasks()) if items else {}
     except KeyError:
         if not catch_errors:
             raise
@@ -89,7 +98,19 @@ def review(task_id: str | None = None, *, via: str = "terminal", ask=input, out=
         emit(say("No changes are waiting for approval."))
         return 0
     rc = 0
+    refused = False
     for i, t in enumerate(items, 1):
+        if t.id in superseded:
+            newer = superseded[t.id]
+            emit(say("Cannot approve {task_id}: superseded by {newer}; the work continues there (`ageha status {newer}`)",
+                     task_id=t.id, newer=newer), file=stderr)
+            refused = True
+            continue
+        if not t.worktree or not Path(t.worktree).is_dir():
+            emit(say("Cannot approve {task_id}: worktree is missing; discard it (`ageha discard {task_id}`) "
+                     "or resume it (`ageha resume {task_id}`)", task_id=t.id), file=stderr)
+            refused = True
+            continue
         try:
             summary = views.approval_summary(t)
         except KeyboardInterrupt:
@@ -128,14 +149,16 @@ def review(task_id: str | None = None, *, via: str = "terminal", ask=input, out=
                 raise
             emit(say("Approval interrupted."))
             return 130
-        except (SystemExit, KeyError) as exc:
+        except SystemExit as exc:
+            raw = exc.code if exc.code not in (None, "") else "aborted"
+            emit(say("Cannot approve {task_id}: {reason}", task_id=t.id, reason=_one_line(raw)), file=stderr)
+            refused = True
+            continue
+        except KeyError as exc:
             if not catch_errors:
                 raise
-            if isinstance(exc, SystemExit):
-                raw = exc.code if exc.code not in (None, "") else "aborted"
-            else:
-                raw = exc.args[0] if exc.args else exc
-            emit(say("Cannot approve {task_id}: {reason}", task_id=t.id, reason=_one_line(raw)))
+            raw = exc.args[0] if exc.args else exc
+            emit(say("Cannot approve {task_id}: {reason}", task_id=t.id, reason=_one_line(raw)), file=stderr)
             continue
         except Exception as exc:
             if not catch_errors:
@@ -157,4 +180,4 @@ def review(task_id: str | None = None, *, via: str = "terminal", ask=input, out=
             emit(say("Approved, but the merge failed (exit code {code}). See why with `ageha status {task_id}`.",
                      code=result.code, task_id=result.task.id))
             rc = rc or result.code
-    return rc
+    return rc or (1 if refused else 0)

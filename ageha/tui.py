@@ -35,7 +35,7 @@ from agentkit import events, registry, rexui, store
 from agentkit.store import Task
 from agentkit.text import say
 
-from . import board, fleet
+from . import approval, board, fleet
 from .board import ACTIVE, DONE, FAILED, PENDING, WARN
 
 ICON = {DONE: ("✓", "green"), ACTIVE: ("●", "cyan"), FAILED: ("✗", "red"), WARN: ("!", "yellow"),
@@ -134,7 +134,7 @@ def _running_card(t: Task, now: float) -> Panel:
 def dashboard(tasks: list[Task], now: float | None = None) -> Group:
     now = now or time.time()
     running = [t for t in tasks if t.status.value == "running" and store.pid_alive(t.pid)]
-    waiting = [t for t in tasks if t.status.value == "needs_human"]
+    waiting = approval.waiting(tasks)
     today = [t for t in tasks if t.status.value == "merged" and time.localtime(t.updated)[:3] == time.localtime(now)[:3]]
     head = Text()
     head.append(" ageha ", style="bold black on cyan")
@@ -189,7 +189,7 @@ def side(tasks: list[Task], now: float | None = None) -> Group:
     """The dashboard for a slim pane: what runs, what waits for a person, what just finished, one line each."""
     now = now or time.time()
     running = [t for t in tasks if t.status.value == "running" and store.pid_alive(t.pid)]
-    waiting = [t for t in tasks if t.status.value == "needs_human"]
+    waiting = approval.waiting(tasks)
     head = Text(no_wrap=True)
     head.append(" ageha ", style="bold black on cyan")
     head.append(f" {time.strftime('%H:%M', time.localtime(now))}  ")
@@ -342,7 +342,7 @@ def screen(items: list[fleet.Entry], tasks: list[Task], state: fleet.State, cons
     if not items:
         top.append(_line(say("No agents at work"), "grey50"))
         top.append(_line("Running ageha tasks, Claude Code sessions in Rex panes and subagents appear here.", "grey50"))
-    waiting = [t for t in tasks if t.status.value == "needs_human"]
+    waiting = approval.waiting(tasks)
     if waiting:
         top += [Text(), _line(say("Waiting"), "bold yellow")] + [_line(f"⏸ {t.title}", "yellow") for t in waiting]
     top += _recent(tasks, 6)

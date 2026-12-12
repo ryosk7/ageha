@@ -13,13 +13,12 @@ from __future__ import annotations
 import argparse
 import collections
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 
 from . import spec as specmod
-from . import human, store, task
+from . import human, rexui, store, task
 
 APPROVE_REFUSAL = ("agent-task approve must be run by a human in an interactive terminal "
                    "(your own shell, e.g. a Rex pane; not from inside an agent)")
@@ -72,6 +71,7 @@ def _status(task_id: str | None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    rexui.handoff()
     ap = argparse.ArgumentParser(prog="agent-task", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
@@ -105,8 +105,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, specmod.SpecError) as e:
             print(f"agent-task: invalid spec: {e}", file=sys.stderr)
             return 2
-        from . import rexui
-        if rexui.available() and not os.environ.get(rexui.DETACHED):
+        if rexui.available() and not rexui.handoff().detached:
             return rexui.run_in_background(argv[argv.index("run"):], Path.cwd())
         return task.run(a.dir, s, a.base, a.mode, over_budget=a.over_budget)
     if a.cmd == "approve":
@@ -136,8 +135,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, specmod.SpecError) as e:
             print(f"agent-task: invalid spec: {e}", file=sys.stderr)
             return 2
-        from . import rexui
-        if rexui.available() and not os.environ.get(rexui.DETACHED):  # like run: in the background, followed here
+        if rexui.available() and not rexui.handoff().detached:  # like run: in the background, followed here
             return rexui.run_in_background(argv[argv.index("resume"):], Path.cwd())
         return task.resume(a.id, s, a.over_budget)
     if a.cmd == "status":
