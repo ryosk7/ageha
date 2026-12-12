@@ -6,7 +6,7 @@ orchestrator's own Claude Code config only.
 Decisions that lived only in a conversation were lost at compaction and after /clear, or were overridden by
 older notes (audit 2026-12-11). The ledger is the durable source (agentkit/decisions.py); this hook makes sure
 the orchestrator reads it again whenever its memory of the conversation is gone. Sources: the person's private
-ledger (~/.config/ageha/decisions), ageha's own ledger and the ledger of the repository the session starts in
+ledger (~/.config/ageha/decisions), the ledger of the repository the session starts in and ageha's own ledger
 (once per repository, whichever worktree). Skipped for agent-to-agent sessions (AGENT_TO_AGENT=1): pipeline
 agents get the relevant repository entries with their task, and never the private ones.
 
