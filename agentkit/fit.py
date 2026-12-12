@@ -52,16 +52,21 @@ def _pinned(role: str, models: dict[str, Model], roles: dict[str, str] | None) -
     if m is None:
         raise NoModel(f"ageha: role {role!r} is pinned to {name!r}, which is unknown or disabled "
                       f"(available: {', '.join(sorted(models)) or 'none'})")
-    missing = {k: (getattr(m, k), v) for k, v in NEEDS[role].items() if getattr(m, k) < v}
-    if missing:
-        why = ", ".join(f"{k}={got} < {need}" for k, (got, need) in missing.items())
-        raise NoModel(f"ageha: role {role!r} is pinned to {name!r}, which does not meet its needs ({why})")
+    # A pin always works, whatever the scores (D-0057): the needs are a prior for the derived choice, never
+    # a refusal; a cast below its prior is recorded on the task (agentkit/task.py, below_prior).
     return m
 
 
 def _resolve_pins(models: dict[str, Model], roles: dict[str, str] | None) -> dict[str, Model | None]:
+    """Every team-role pin, resolved, plus the independence check: a model never reviews its own work, so
+    `implement` and `review` cannot be pinned to the same model."""
     _check_roles(roles)
-    return {role: _pinned(role, models, roles) for role in TEAM_ROLES}
+    pins = {role: _pinned(role, models, roles) for role in TEAM_ROLES}
+    if pins["implement"] is not None and pins["review"] is not None \
+            and pins["review"].name == pins["implement"].name:
+        raise NoModel(f"ageha: roles 'implement' and 'review' are pinned to the same model "
+                      f"{pins['implement'].name!r}; a model never reviews its own work")
+    return pins
 
 
 def able(role: str, models: dict[str, Model], *, private: bool = False) -> list[Model]:
@@ -125,8 +130,8 @@ def _merged_needs(role: str, extra: dict[str, int] | None) -> dict[str, int]:
 
 def chief(models: dict[str, Model], roles: dict[str, str] | None = None,
           bot_needs: dict[str, int] | None = None) -> Model:
-    """The chat's chief bot: a pinned roles.chief model (may have egress; must be READ_ONLY and meet both role
-    and bot needs), or else the best local (egress=False) READ_ONLY judge meeting both needs."""
+    """The chat's chief bot: a pinned roles.chief model (may have egress; must be READ_ONLY, whatever its
+    scores: D-0057), or else the best local (egress=False) READ_ONLY judge meeting role and bot needs."""
     _check_roles(roles)
     needs = _merged_needs("chief", bot_needs)
     if roles and "chief" in roles:
@@ -140,10 +145,6 @@ def chief(models: dict[str, Model], roles: dict[str, str] | None = None,
         if m.runtime not in runtimes.READ_ONLY:
             raise NoModel(f"ageha: role 'chief' is pinned to {name!r}: "
                           f"runtime {m.runtime} cannot confine chief to reading the repository")
-        missing = {k: (getattr(m, k), v) for k, v in needs.items() if getattr(m, k) < v}
-        if missing:
-            why = ", ".join(f"{k}={got} < {need}" for k, (got, need) in missing.items())
-            raise NoModel(f"ageha: role 'chief' is pinned to {name!r}, which does not meet its needs ({why})")
         return m
     cands = sorted(
         (m for m in able("chief", models, private=True)
@@ -190,12 +191,21 @@ class Team:  # mutable: a task re-casts a role in place when its model becomes u
 
 
 def team(models: dict[str, Model], roles: dict[str, str] | None = None) -> Team:
-    """The pipeline's cast for one task. Explicit role pins win; unpinned roles are derived from traits
-    (the reviewer avoids the implementer's family: shared blind spots)."""
+    """The pipeline's cast for one task. Pins win whatever the scores (D-0057); unpinned roles are derived
+    from traits. A model never reviews its own work: the reviewer is never the implementer, so a pinned
+    reviewer must be another model and the derived one is chosen among the models other than the
+    implementer (and avoids its family)."""
     pinned = _resolve_pins(models, roles)
     impl = pinned["implement"] or implementer(models)
     contract = pinned["contract"] or judge("contract", models)
-    reviewer = pinned["review"] or judge("review", models, avoid_family=impl.family)
+    if pinned["review"] is not None:
+        if pinned["review"].name == impl.name:
+            raise NoModel(f"ageha: role 'review' is pinned to {impl.name!r}, which implements the task; "
+                          "a model never reviews its own work")
+        reviewer = pinned["review"]
+    else:
+        reviewer = judge("review", {k: m for k, m in models.items() if k != impl.name},
+                         avoid_family=impl.family)
     architect = pinned["architect"]
     if architect is not None and architect.name == contract.name:
         raise NoModel(f"ageha: role 'architect' is pinned to {architect.name!r}, which also reviews the spec; "

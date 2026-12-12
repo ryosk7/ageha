@@ -365,9 +365,10 @@ class ChiefAnswerTest(ChiefFixture):
         chief.answer(self.log, m1, self.repo)
         self.assertEqual(_flag_values(self._argv(1), "--tools"), ["Read,Grep,Glob"])
 
+        # A pin always works, whatever its scores (D-0057): the bot's needs are a prior for the
+        # derived choice, never a refusal of a pinned chief.
         _write_chief_bot(self.settings_dir, needs={"tool_use": 3})
-        with self.assertRaises(chief.Unavailable):
-            chief.resolve()
+        self.assertEqual(chief.resolve().model.name, "local_alt")
 
         _write_chief_bot(self.settings_dir)
         self.ov_path.unlink(missing_ok=True)

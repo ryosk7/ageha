@@ -83,9 +83,11 @@ class RolePinsFitTest(unittest.TestCase):
         self.assertEqual(cast.reviewer.name, "strong_b")
         self.assertNotEqual(cast.reviewer.family, cast.implementer.family)
 
-    def test_pinning_same_family_for_implement_and_review_is_honored(self):
-        cast = fit.team(self.ms, {"implement": "strong_a", "review": "strong_a"})
-        self.assertEqual((cast.implementer.name, cast.reviewer.name), ("strong_a", "strong_a"))
+    def test_pinning_implement_and_review_to_one_model_is_refused(self):
+        # a model never reviews its own work (D-0057): the pin is refused, whatever the scores
+        with self.assertRaises(fit.NoModel) as ctx:
+            fit.team(self.ms, {"implement": "strong_a", "review": "strong_a"})
+        self.assertIn("its own work", str(ctx.exception))
 
     def test_unknown_model_raises_nomodel_naming_role_model_and_reason(self):
         for role in ("implement", "review", "contract"):
@@ -97,28 +99,19 @@ class RolePinsFitTest(unittest.TestCase):
                 self.assertIn("ghost", msg)
                 self.assertIn("unknown or disabled", msg)
 
-    def test_model_below_role_needs_raises_nomodel_naming_role_model_and_trait(self):
-        with self.assertRaises(fit.NoModel) as ctx:
-            fit.team(self.ms, {"implement": "weak"})
-        msg = str(ctx.exception)
-        self.assertIn("implement", msg)
-        self.assertIn("weak", msg)
-        self.assertIn("tool_use", msg)
+    def test_pins_below_role_needs_are_honored_and_self_review_still_refused(self):
+        # D-0057: the role needs are a prior for the derived choice, never a refusal of a pin
+        cast = fit.team(self.ms, {"implement": "weak"})
+        self.assertEqual(cast.implementer.name, "weak")
+        self.assertEqual(cast.reviewer.name, "strong_a")  # weak cannot review; the derived reviewer does
 
+        cast = fit.team(self.ms, {"contract": "weak"})
+        self.assertEqual(cast.contract.name, "weak")
+
+        # but independence still holds: cheap is the derived implementer, so it cannot also review
         with self.assertRaises(fit.NoModel) as ctx:
             fit.team(self.ms, {"review": "cheap"})
-        msg = str(ctx.exception)
-        self.assertIn("review", msg)
-        self.assertIn("cheap", msg)
-        self.assertIn("reasoning", msg)
-
-        with self.assertRaises(fit.NoModel) as ctx:
-            fit.team(self.ms, {"contract": "weak"})
-        msg = str(ctx.exception)
-        self.assertIn("contract", msg)
-        self.assertIn("weak", msg)
-        self.assertIn("reasoning", msg)
-        self.assertIn("structured", msg)
+        self.assertIn("its own work", str(ctx.exception))
 
     def test_unknown_role_key_raises_nomodel(self):
         with self.assertRaises(fit.NoModel) as ctx:
@@ -127,12 +120,14 @@ class RolePinsFitTest(unittest.TestCase):
 
     def test_invalid_pin_is_not_masked_by_missing_other_derived_roles(self):
         only_cheap = models(cheap={"family": "f1", "reasoning": 1, "calibration": 2, "structured": 2, "tool_use": 2})
+        # pinning cheap to review as well is a pin conflict; it is reported even though no model could take
+        # contract, because pins are resolved before the cast is formed
         with self.assertRaises(fit.NoModel) as ctx:
-            fit.team(only_cheap, {"review": "cheap"})
+            fit.team(only_cheap, {"implement": "cheap", "review": "cheap"})
         msg = str(ctx.exception)
         self.assertIn("review", msg)
         self.assertIn("cheap", msg)
-        self.assertIn("reasoning", msg)
+        self.assertIn("its own work", msg)
 
         with self.assertRaises(fit.NoModel) as ctx:
             fit.team(only_cheap, {"review": "ghost"})
@@ -142,36 +137,35 @@ class RolePinsFitTest(unittest.TestCase):
         self.assertIn("unknown or disabled", msg)
 
         only_weak = models(weak={"family": "f5", "reasoning": 1, "calibration": 1, "structured": 1, "tool_use": 1})
+        # the weak pins are honoured (D-0057); the cast still cannot form, and the failure names the
+        # derived role that is missing, not the pin
         for role in ("contract", "review"):
             with self.subTest(role=role):
                 with self.assertRaises(fit.NoModel) as ctx:
                     fit.team(only_weak, {role: "weak"})
                 msg = str(ctx.exception)
-                self.assertIn(role, msg)
-                self.assertIn("weak", msg)
-                self.assertIn("reasoning", msg)
-                self.assertIn("structured", msg)
+                self.assertIn("implement", msg)
+                self.assertIn("tool_use", msg)
 
     def test_implementer_respects_pin_and_defaults_unchanged(self):
         self.assertEqual(fit.implementer(self.ms).name, "cheap")
         self.assertEqual(fit.implementer(self.ms, None).name, "cheap")
         self.assertEqual(fit.implementer(self.ms, {"implement": "strong_b"}).name, "strong_b")
-        with self.assertRaises(fit.NoModel) as ctx:
-            fit.implementer(self.ms, {"implement": "weak"})
-        self.assertIn("implement", str(ctx.exception))
+        # D-0057: a below-needs implement pin is honoured; the needs are no longer a refusal
+        self.assertEqual(fit.implementer(self.ms, {"implement": "weak"}).name, "weak")
         with self.assertRaises(fit.NoModel) as ctx:
             fit.implementer(self.ms, {"reviewer": "strong_a"})
         self.assertIn("reviewer", str(ctx.exception))
-        for role, bad, reason in (("review", "ghost", "unknown or disabled"),
-                                  ("review", "cheap", "reasoning"),
-                                  ("contract", "weak", "reasoning")):
+        with self.assertRaises(fit.NoModel) as ctx:
+            fit.implementer(self.ms, {"implement": "strong_b", "review": "ghost"})
+        msg = str(ctx.exception)
+        self.assertIn("review", msg)
+        self.assertIn("ghost", msg)
+        self.assertIn("unknown or disabled", msg)
+        # other role pins are validated, not score-checked: the implementer answer is unchanged
+        for role, bad in (("review", "cheap"), ("contract", "weak")):
             with self.subTest(role=role, bad=bad):
-                with self.assertRaises(fit.NoModel) as ctx:
-                    fit.implementer(self.ms, {"implement": "strong_b", role: bad})
-                msg = str(ctx.exception)
-                self.assertIn(role, msg)
-                self.assertIn(bad, msg)
-                self.assertIn(reason, msg)
+                self.assertEqual(fit.implementer(self.ms, {"implement": "strong_b", role: bad}).name, "strong_b")
 
 
 class RolePinsOverlayAndCallersTest(unittest.TestCase):
@@ -307,12 +301,12 @@ class RolePinsOverlayAndCallersTest(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("one request at a time", err.getvalue())
 
-            # Invalid review/contract pins are still reported loudly even when implementer concurrency is 1.
+            # Invalid pins are still reported loudly even when implementer concurrency is 1: unknown models,
+            # and a model pinned to review its own implementation (a model never reviews its own work).
             for roles_cfg, role, model_name, reason in (
                 ({"review": "missing"}, "review", "missing", "unknown or disabled"),
                 ({"implement": "m_serial", "review": "missing"}, "review", "missing", "unknown or disabled"),
-                ({"implement": "m_serial", "review": "m_serial"}, "review", "m_serial", "reasoning"),
-                ({"implement": "m_serial", "contract": "m_serial"}, "contract", "m_serial", "reasoning"),
+                ({"implement": "m_serial", "review": "m_serial"}, "implement", "m_serial", "its own work"),
             ):
                 with self.subTest(roles=roles_cfg):
                     ov.write_text(json.dumps({"roles": roles_cfg}))
@@ -323,6 +317,14 @@ class RolePinsOverlayAndCallersTest(unittest.TestCase):
                     self.assertIn(role, msg)
                     self.assertIn(model_name, msg)
                     self.assertIn(reason, msg)
+
+            # A contract pin below its needs is honoured (D-0057): compete reaches the concurrency check.
+            ov.write_text(json.dumps({"roles": {"implement": "m_serial", "contract": "m_serial"}}))
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, env), contextlib.redirect_stderr(err):
+                rc = compete.main([str(spec)])
+            self.assertEqual(rc, 2)
+            self.assertIn("one request at a time", err.getvalue())
 
             # Disabled review pin is also reported loudly when implementer concurrency is 1.
             env_disabled = self._write_env(t, {

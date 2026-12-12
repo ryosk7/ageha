@@ -385,6 +385,14 @@ def _cast_names(cast: fit.Team) -> dict[str, str | None]:
     return {f: _name(getattr(cast, f)) for f in ROLE_FIELDS}
 
 
+def _below_prior(cast: fit.Team) -> list[str]:
+    """The cast's roles whose model scores below the role's needs (D-0057: a pin wins whatever its scores;
+    the cast is recorded in the task's event log with the prior it beat)."""
+    return [PIN_KEY[f] for f in ROLE_FIELDS
+            if getattr(cast, f) is not None
+            and any(getattr(getattr(cast, f), k) < v for k, v in fit.NEEDS[PIN_KEY[f]].items())]
+
+
 def _queued_cast(entry: str) -> fit.Team:
     """The cast a queued entry was admitted with (queue.fill), taken as pins. When it cannot be had any more (a
     reserved model went to rest), the entry fails with `cast_changed` before any task record is written."""
@@ -511,7 +519,9 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
             print(f"[agent-task] could not attach task {t.id} to queue entry {entry}: {e}", file=sys.stderr)
     start = base_sha
     events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
-                  spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start)
+                  spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start,
+                  cast={PIN_KEY[f]: _name(getattr(cast, f)) for f in ROLE_FIELDS},
+                  below_prior=_below_prior(cast))  # D-0057: which pins beat the role needs, if any
     if spent or size:
         events.append(t.id, "budget_override", spent="; ".join(filter(None, [spent, *size])),
                       reason=over_budget.strip())
