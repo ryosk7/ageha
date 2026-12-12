@@ -160,6 +160,15 @@ class RegistryTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENTKIT_AGENT_TIMEOUT": ""}):
             self.assertEqual(runtimes.Request("p", Path("."), Path("l")).timeout_s, 7200)
 
+    def test_the_number_of_tasks_running_at_once_is_a_tunable(self):
+        from agentkit import events
+        t = tunables.REGISTRY["max_running_tasks"]
+        self.assertEqual((t.start, t.rail), (8, (1, 64)))
+        self.assertEqual(tunables.value("max_running_tasks"), 8)
+        tunables.learn("max_running_tasks", 12, "12 tasks ran at once within the endpoints' capacity", samples=9)
+        self.assertEqual(tunables.value("max_running_tasks"), 12)
+        self.assertTrue({"queued", "dequeued"} <= events.TYPES)
+
     def test_the_pipeline_reads_the_learned_value(self):
         from agentkit import task as taskmod
         tunables.learn("rest_s", 600, "limits reset within 10 minutes in 9 cases", samples=9)

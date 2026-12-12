@@ -16,10 +16,11 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import time
 from pathlib import Path
 
-from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
+from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -307,6 +308,8 @@ def check_budget(repo: Path, spec: Spec, resume_from: Task | None, over_budget: 
 # eligible model inside the task (roadmap lifecycle/S5).
 TRANSIENT = ("unavailable", "rate_limited")
 ROLE_FIELDS = ("implementer", "contract", "reviewer", "architect")
+# a cast's role field -> the role name fit.team takes pins by (fit.TEAM_ROLES)
+PIN_KEY = {"implementer": "implement", "contract": "contract", "reviewer": "review", "architect": "architect"}
 
 
 def _resting_file() -> Path:
@@ -363,6 +366,29 @@ def _available_cast(exclude: set[str] = frozenset(), pins: dict[str, str] | None
     return fit.team(models, roles)
 
 
+def _cast_names(cast: fit.Team) -> dict[str, str | None]:
+    """role field -> model name (None for an empty role): the form of a task's team and a queue entry's cast."""
+    return {f: _name(getattr(cast, f)) for f in ROLE_FIELDS}
+
+
+def _queued_cast(entry: str) -> fit.Team:
+    """The cast a queued entry was admitted with (queue.fill), taken as pins. When it cannot be had any more (a
+    reserved model went to rest), the entry fails with `cast_changed` before any task record is written."""
+    try:
+        reserved = queue.reserved_cast(entry)
+    except queue.QueueError as e:
+        raise SystemExit(f"agent-task: queue entry {entry}: {e}") from None
+    try:
+        cast = _available_cast(pins={PIN_KEY[f]: n for f, n in reserved.items() if n})
+    except fit.NoModel:
+        cast = None
+    if cast is None or _cast_names(cast) != reserved:
+        queue.fail(entry, "cast_changed")
+        raise SystemExit(f"agent-task: queue entry {entry}: cast_changed (a model it was admitted with is out of "
+                         "service)")
+    return cast
+
+
 def _out_of_service(t: Task) -> set[str]:
     return set(t.context.get("unavailable", [])) | set(resting())
 
@@ -380,29 +406,33 @@ def _recast(t: Task, cast: fit.Team, role: str, err: "agents.AgentError") -> boo
         out.append(failed.name)
     until = rest(failed.name, str(err)) if err.kind == "rate_limited" else None
     try:
-        # The whole cast is taken anew, never spliced: fit.team keeps its roles independent of each other (the
-        # reviewer outside the implementer's family, the architect never the contract reviewer). A model that has
-        # amended this task's spec never becomes the contract reviewer that judges the amendment.
-        new = _available_cast(set(out))
-        authors = set(t.context.get("amended_by", []))
-        if new.contract.name in authors:
-            judge = _available_cast(set(out) | authors).contract
-            new = _available_cast(set(out), {"contract": judge.name})
-        if getattr(new, role) is None:
-            raise fit.NoModel(f"no model in service can take the {role} role")
+        # An endpoint's room is read and the new team published in one holding of the queue lock (shared with
+        # queue.fill's admission): models on endpoints other tasks hold to capacity are left out (D-0033).
+        with queue.lock():
+            gone = set(out) | queue.busy_models(t.id)
+            # The whole cast is taken anew, never spliced: fit.team keeps its roles independent of each other (the
+            # reviewer outside the implementer's family, the architect never the contract reviewer). A model that
+            # has amended this task's spec never becomes the contract reviewer that judges the amendment.
+            new = _available_cast(gone)
+            authors = set(t.context.get("amended_by", []))
+            if new.contract.name in authors:
+                judge = _available_cast(gone | authors).contract
+                new = _available_cast(gone, {"contract": judge.name})
+            if getattr(new, role) is None:
+                raise fit.NoModel(f"no model in service can take the {role} role")
+            changed = {f: (getattr(new, f).name if getattr(new, f) else None) for f in ROLE_FIELDS
+                       if _name(getattr(new, f)) != _name(getattr(cast, f))}
+            for f in ROLE_FIELDS:
+                setattr(cast, f, getattr(new, f))
+            if "implementer" in changed:
+                t.implementer = cast.implementer.name
+                t.implementer_session = None  # a session of another model cannot be resumed
+            t.team = _cast_names(cast)
+            t.save()
     except fit.NoModel as e:
         events.append(t.id, "model_unavailable", role=role, model=failed.name, kind=err.kind, replaced=False,
                       reason=str(e))
         return False
-    changed = {f: (getattr(new, f).name if getattr(new, f) else None) for f in ROLE_FIELDS
-               if _name(getattr(new, f)) != _name(getattr(cast, f))}
-    for f in ROLE_FIELDS:
-        setattr(cast, f, getattr(new, f))
-    if "implementer" in changed:
-        t.implementer = cast.implementer.name
-        t.implementer_session = None  # a session of another model cannot be resumed
-    t.team = {f: (getattr(cast, f).name if getattr(cast, f) else None) for f in ROLE_FIELDS}
-    t.save()
     events.append(t.id, "model_unavailable", role=role, model=failed.name, kind=err.kind, replaced=True,
                   cast=changed, until=until)
     _say(f"{failed.name} is out of service ({err.kind}): {', '.join(f'{k} -> {v}' for k, v in changed.items())}")
@@ -433,10 +463,11 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
         over_budget: str = "") -> int:
     """resume_from: a stopped task whose work continues here, carried onto the base as it is now.
     over_budget: chief's stated reason to run a step whose redesign budget is spent."""
+    entry = os.environ.pop(queue.ENTRY_ENV, None)  # a queued entry's run (queue.launch); never inherited further
     repo = gitutil.toplevel(repo_dir)
     spent = check_budget(repo, spec, resume_from, over_budget)
     models = registry.load()
-    cast = _available_cast()
+    cast = _queued_cast(entry) if entry else _available_cast()
     base = base or (resume_from.base if resume_from else None) or gitutil.current_branch(repo)
     if not base:
         raise SystemExit("agent-task: repository is on a detached HEAD; pass --base")
@@ -455,7 +486,13 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     scratch.mkdir(exist_ok=True)
     if resume_from:
         t.resumed_from = resume_from.id
+    t.team = _cast_names(cast)  # a running task holds its cast's endpoints from its first record (queue.fill)
     t.save()
+    if entry:
+        try:
+            queue.attach(entry, t.id)
+        except Exception as e:  # the task runs whatever the queue's record says
+            print(f"[agent-task] could not attach task {t.id} to queue entry {entry}: {e}", file=sys.stderr)
     start = base_sha
     events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
                   spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start)
@@ -1293,4 +1330,8 @@ def _report(t: Task, notify: bool = True, report: bool = True) -> int:
     if report:
         print(text)
     rexui.write_report(t.status.value, EXIT[t.status], text)
+    try:
+        queue.fill()  # a slot is free: the next queued spec starts (roadmap process/S10)
+    except Exception as e:  # never changes the task's outcome
+        print(f"[agent-task] queue: could not start the next queued spec: {e}", file=sys.stderr)
     return EXIT[t.status]
