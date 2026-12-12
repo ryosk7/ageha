@@ -8,13 +8,16 @@ Role comes from FAKE_ROLE (implement|claude). Script dir FAKE_DIR holds, per cal
   intent-<n>.json        structured output for an intent review (default: proceed)
   architect-<n>.json     structured output for a spec amendment (default: an invalid one, which is refused)
   review-<n>.sh          optional shell run by the reviewer (e.g. to dirty the worktree)
+  stream-wait            if present: print one assistant event, flush, then wait for stream-go (the test's signal)
 Missing files: implement does nothing; contract agrees; review approves.
+Output is Claude Code's `-p --output-format stream-json --verbose`: one JSON event per line, the result last.
 """
 
 import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 d = Path(os.environ["FAKE_DIR"])
@@ -58,6 +61,13 @@ prompt = sys.stdin.read()
 (d / f"traceparent-{kind}-{n}").write_text(os.environ.get("TRACEPARENT", ""))
 (d / f"prompt-{kind}-{n}.txt").write_text(prompt)
 
+print(json.dumps({"type": "system", "subtype": "init", "session_id": f"{kind}-session"}), flush=True)
+if (d / "stream-wait").exists():
+    print(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Read", "input": {"file_path": "/w/a.txt", "limit": 5}}]}}), flush=True)
+    deadline = time.monotonic() + 30
+    while not (d / "stream-go").exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
 structured = None
 script = d / f"{kind}-{n}.sh"
 if script.exists():
