@@ -4,6 +4,7 @@
   ageha run SPEC.md [-C DIR] [--base BRANCH] [--mode local|remote]
                                delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
+  ageha team [--json]          every agent's state (working, waiting, owes, resting, idle)
   ageha watch [ID [--feed]] [--once]  the agents at work (keys: Enter details, t tab, p pane, i instruct the
                                implementer), one task, or its agents' live actions
   ageha approve [ID]           review and approve waiting tasks: a summary, then y / N / q
@@ -70,6 +71,21 @@ def cmd_status(task_id: str | None) -> int:
         print("\n" + say("Waiting for approval: {n}. Review them with `ageha approve`.", n=len(waiting)))
     return 0
 
+
+
+def cmd_team(argv: list[str]) -> int:
+    from dataclasses import asdict
+    from . import team
+    ap = argparse.ArgumentParser(prog="ageha team")
+    ap.add_argument("--json", action="store_true", dest="as_json")
+    args = ap.parse_args(argv)
+    rows = team.rows()
+    if args.as_json:
+        print(json.dumps([asdict(r) for r in rows], indent=2))
+        return 0
+    for line in team.lines(rows):
+        print(line)
+    return 0
 
 
 def cmd_approve(task_id: str | None, ask=input) -> int:
@@ -184,6 +200,8 @@ def main(argv: list[str] | None = None) -> int:
         return agentkit_cli.main([cmd, *rest])
     if cmd == "status":
         return cmd_status(rest[0] if rest else None)
+    if cmd == "team":
+        return cmd_team(rest)
     if cmd == "watch":
         from . import tui
         ids = [a for a in rest if not a.startswith("-")]

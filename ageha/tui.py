@@ -20,9 +20,11 @@ import sys
 import termios
 import time
 import tty
+from collections.abc import Sequence
 from pathlib import Path
 
 from rich import box
+from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.layout import Layout
 from rich.live import Live
@@ -35,8 +37,9 @@ from agentkit import events, registry, rexui, store
 from agentkit.store import Task
 from agentkit.text import say
 
-from . import approval, board, fleet
+from . import approval, board, fleet, team
 from .board import ACTIVE, DONE, FAILED, PENDING, WARN
+from .team import Row
 
 ICON = {DONE: ("✓", "green"), ACTIVE: ("●", "cyan"), FAILED: ("✗", "red"), WARN: ("!", "yellow"),
         PENDING: ("○", "grey50")}
@@ -327,8 +330,45 @@ def detail_lines(e: fleet.Entry, width: int, height: int, console: Console) -> l
     return lines[-max(1, height):]
 
 
+def _team_section(rows: Sequence[Row], width: int, avail: int) -> Layout | None:
+    """Fixed-height layout part for the team section, sized to fit within half of `avail`."""
+    half = max(0, avail) // 2
+    if half == 0:
+        return None
+    ls = team.lines(rows)
+    wide = any(cell_len(line) > width for line in ls)
+    full = 2 + len(ls) + (1 if wide else 0)
+    if full <= half:
+        body = [_line(""), _line(say("Team"), "bold"), *(_line(line) for line in ls)]
+        if wide:
+            body.append(_line(say("Rows cut at the right: ageha team or /team in the chat"), "grey50"))
+        return Layout(Group(*body), name="team", size=full)
+    if half >= 4:
+        shown = half - 3
+        body = [
+            _line(""),
+            _line(say("Team"), "bold"),
+            *(_line(line) for line in ls[:shown]),
+            _line(say("{n} more: ageha team or /team in the chat", n=len(ls) - shown), "grey50"),
+        ]
+        return Layout(Group(*body), name="team", size=half)
+    body = [_line(say("Team: {n} rows: ageha team or /team in the chat", n=len(rows)), "grey50")]
+    return Layout(Group(*body), name="team", size=1)
+
+
+def _team_rows() -> list[Row]:
+    try:
+        return team.rows()
+    except Exception:
+        return []
+
+
+def _refresh() -> tuple[list[fleet.Entry], list[Task], list[Row]]:
+    return fleet.entries(), _tasks(), _team_rows()
+
+
 def screen(items: list[fleet.Entry], tasks: list[Task], state: fleet.State, console: Console,
-           now: float | None = None) -> Layout:
+           now: float | None = None, team: Sequence[Row] = ()) -> Layout:
     now = now or time.time()
     cur = fleet.current(state, items)
     top: list = []
@@ -355,14 +395,18 @@ def screen(items: list[fleet.Entry], tasks: list[Task], state: fleet.State, cons
     else:
         foot = _line(state.note, "yellow") if state.note else Text()
         foot_help = _line(say("↑↓ select  Enter details  t tab  p pane  i instruct  q quit"), "grey50")
+    detail_h = max(6, console.height * 55 // 100) if (state.open and cur is not None) else 0
     layout = Layout()
     parts = [Layout(Group(*top), name="list")]
+    if team:
+        section = _team_section(team, console.width, console.height - 2 - detail_h)
+        if section is not None:
+            parts.append(section)
     if state.open and cur is not None:
-        h = max(6, console.height * 55 // 100)
-        body = Group(*detail_lines(cur, console.width - 2, h - 2, console))
+        body = Group(*detail_lines(cur, console.width - 2, detail_h - 2, console))
         parts.append(Layout(Panel(body, title=Text(cur.title, style="bold"), title_align="left",
                                   border_style="magenta" if cur.kind == "subagent" else "cyan", box=box.ROUNDED),
-                            name="detail", size=h))
+                            name="detail", size=detail_h))
     parts.append(Layout(Group(foot, foot_help), name="footer", size=2))
     layout.split_column(*parts)
     return layout
@@ -374,14 +418,15 @@ def interactive() -> int:
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
-    state, items, tasks, loaded = fleet.State(), [], [], 0.0
+    state, items, tasks, team_rows, loaded = fleet.State(), [], [], [], 0.0
     try:
         tty.setcbreak(fd)
         with Live(console=console, screen=True, auto_refresh=False) as live:
             while True:
                 if time.time() - loaded >= REFRESH_S:
-                    items, tasks, loaded = fleet.entries(), _tasks(), time.time()
-                live.update(screen(items, tasks, state, console), refresh=True)
+                    items, tasks, team_rows = _refresh()
+                    loaded = time.time()
+                live.update(screen(items, tasks, state, console, team=team_rows), refresh=True)
                 ready, _, _ = select.select([fd], [], [], TICK_S)
                 if not ready:
                     continue

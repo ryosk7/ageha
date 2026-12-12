@@ -1,6 +1,6 @@
 """Minimal line-based chat screen over the shared chat log (roadmap chat/S2).
 
-Reads and writes messages in `ageha/chatlog.py`, handles slash commands (`/help`, `/tasks`, `/approve`,
+Reads and writes messages in `ageha/chatlog.py`, handles slash commands (`/help`, `/tasks`, `/team`, `/approve`,
 `/quit`) itself without ever storing them in the log, and shares the `/approve` loop with `ageha approve`.
 """
 
@@ -21,7 +21,7 @@ from pathlib import Path
 from agentkit import spec
 from agentkit.text import say
 
-from . import approval, chatlog, chief, views
+from . import approval, chatlog, chief, team, views
 
 ROOT = Path(__file__).resolve().parent.parent
 AGEHA_BIN = ROOT / "bin" / "ageha"
@@ -33,6 +33,7 @@ HELP_TEXT = (
     "Commands:\n"
     "  /help          show this help\n"
     "  /tasks         list tasks waiting for approval\n"
+    "  /team          every agent's state (working, waiting, owes, resting, idle)\n"
     "  /approve [ID]  review and approve waiting changes\n"
     "  /run ID        start the pipeline on a spec chief saved\n"
     "  /quit          exit the chat"
@@ -240,6 +241,22 @@ def _handle_command(cmd: str, args: list[str], *, log: chatlog.ChatLog, start_di
             return
         for t in items:
             print(f"{t.id}  {views.status_label(t)}  {t.title}", file=stream, flush=True)
+        return
+    if cmd == "/team":
+        if args:
+            print(say("Usage: /team"), file=stream, flush=True)
+            return
+        try:
+            rows = team.rows()
+        except KeyboardInterrupt:
+            _flush_input(tty_fd)
+            print(say("Cancelled."), file=stream, flush=True)
+            return
+        except Exception as exc:
+            print(say("Could not read the team: {error}", error=exc), file=stream, flush=True)
+            return
+        for line in team.lines(rows):
+            print(line, file=stream, flush=True)
         return
     if cmd == "/approve":
         if len(args) > 1:
