@@ -16,6 +16,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+from collections.abc import Iterable
 from pathlib import PurePosixPath
 
 from . import tunables
@@ -143,8 +144,8 @@ def weakened_tests(diff_text: str) -> dict[str, list[str]]:
             lost = sum(bool(pat.match(r)) for r in removed) - sum(bool(pat.match(a)) for a in added)
             if lost > 0:
                 why.append(f"{lost} {name}(s) removed")
-        why += [f"trivially true: {a.strip()[:80]}" for a in added if TRIVIAL.search(a)]
-        why += [f"import replaced: {r.strip()[:80]}" for r in removed
+        why += [f"trivially true: {redact(a.strip())[:80]}" for a in added if TRIVIAL.search(a)]
+        why += [f"import replaced: {redact(r.strip())[:80]}" for r in removed
                 if IMPORT_LINE.match(r) and not any(_widens(a, r) for a in added)]
         if why:
             out[path] = why
@@ -157,8 +158,122 @@ def added_skip_markers(diff_text: str) -> list[str]:
         if line.startswith("+++ "):
             current = line[6:] if line.startswith("+++ b/") else None
         elif current and SKIP_MARKER.search(line) and not line.startswith("+++"):
-            hits.append(f"{current}: {line[1:].strip()[:120]}")
+            hits.append(f"{current}: {redact(line[1:].strip())[:120]}")
     return hits
+
+
+# Shapes of secrets (kind, pattern). For `assigned-secret` group 2 is the quoted literal; it counts only when the
+# literal mixes at least 3 of the 4 character classes (_mixed).
+SECRET_SHAPES: tuple[tuple[str, re.Pattern], ...] = (
+    ("aws-access-key", re.compile(r"(?:AKIA|ASIA)[A-Z0-9]{16}")),
+    ("github-token", re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}")),
+    ("api-key", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{32,}")),
+    ("private-key", re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----")),
+    # \b: a name starts at a word start only, so a long run of word characters is scanned once, not per position
+    ("assigned-secret", re.compile(r"\b\w*(?:key|token|secret|password)[\"']?\s*[:=]\s*([\"'])([^\s\"']{20,})\1",
+                                   re.IGNORECASE)),
+)
+
+
+def _mixed(literal: str) -> bool:
+    classes = (any(c.islower() for c in literal), any(c.isupper() for c in literal),
+               any(c.isdigit() for c in literal), any(not c.isalnum() for c in literal))
+    return sum(classes) >= 3
+
+
+def _shape_values(line: str) -> list[tuple[str, str]]:
+    """Every secret shape on a line, in the order of SECRET_SHAPES: (kind, matched text; for assigned-secret the
+    literal without quotes, and only when it passes the class test)."""
+    out = []
+    for kind, pat in SECRET_SHAPES:
+        for m in pat.finditer(line):
+            if kind != "assigned-secret":
+                out.append((kind, m.group(0)))
+            elif _mixed(m.group(2)):
+                out.append((kind, m.group(2)))
+    return out
+
+
+_ESCAPES = {"\\": "\\", '"': '"', "a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r"}
+
+
+def _header_path(line: str) -> str | None:
+    """The path of a `+++ ` file header line, unquoting Git's quoted form; None for /dev/null."""
+    rest = line[4:]
+    if rest == "/dev/null":
+        return None
+    if not rest.startswith('"'):
+        rest = rest[:-1] if rest.endswith("\t") else rest
+        return rest[2:] if rest.startswith("b/") else rest
+    inner = rest[1:rest.rindex('"')] if rest.count('"') > 1 else rest[1:]
+    inner = inner[2:] if inner.startswith("b/") else inner
+    out, i = bytearray(), 0
+    while i < len(inner):
+        c = inner[i]
+        if c == "\\" and i + 1 < len(inner):
+            nxt = inner[i + 1]
+            if nxt in "01234567" and re.fullmatch(r"[0-7]{3}", inner[i + 1:i + 4]):
+                out.append(int(inner[i + 1:i + 4], 8) & 0xFF)
+                i += 4
+                continue
+            out += _ESCAPES.get(nxt, nxt).encode()
+            i += 2
+            continue
+        out += c.encode()
+        i += 1
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return inner  # Git's escaping is reversible: keep the name exactly as Git wrote it
+
+
+def _secret_lines(diff_text: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    """(path, every (kind, matched text) on the line) for each added line holding a secret shape. Added lines are
+    found by position, as in _diff_line_count: the +++ header precedes the first @@ of its file section."""
+    hits, path, in_hunk = [], None, False
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            path, in_hunk = None, False
+        elif line.startswith("@@"):
+            in_hunk = True
+        elif not in_hunk:
+            if line.startswith("+++ "):
+                path = _header_path(line)
+        elif path is not None and line.startswith("+"):
+            found = _shape_values(line[1:])
+            if found:
+                hits.append((path, found))
+    return hits
+
+
+def added_secrets(diff_text: str) -> list[str]:
+    """`<path>: <kind>` for each added line that looks like it holds a secret (the kind of the first shape that
+    matches); never the matched text. The path is the original one, for policy matching: it is redacted where a
+    reason is built from it (human_review_reasons, risk_reasons, the merge gate)."""
+    return [f"{path}: {found[0][0]}" for path, found in _secret_lines(diff_text)]
+
+
+def added_secret_values(diff_text: str) -> list[tuple[str, str]]:
+    """(kind, matched text) of every match on the lines added_secrets reports, only for redacting gate output in
+    memory (agentkit/task.py _prepare). Never save, log, emit or return it."""
+    return [v for _, found in _secret_lines(diff_text) for v in found]
+
+
+def redact(text: str, literals: Iterable[tuple[str, str]] = ()) -> str:
+    """`text` with each given literal value, then each secret shape, replaced by `<redacted:<kind>>`."""
+    for kind, value in sorted(literals, key=lambda kv: len(kv[1]), reverse=True):
+        text = text.replace(value, f"<redacted:{kind}>")
+    for kind, pat in SECRET_SHAPES:
+        if kind == "assigned-secret":
+            def sub(m: re.Match) -> str:
+                if not _mixed(m.group(2)):
+                    return m.group(0)
+                s, e = m.span(2)
+                return m.string[m.start():s] + "<redacted:assigned-secret>" + m.string[e:m.end()]
+            text = pat.sub(sub, text)
+        else:
+            text = pat.sub(f"<redacted:{kind}>", text)
+    return text
 
 
 def human_review_reasons(changes: list[Change], diff_text: str, allowed_paths: tuple[str, ...],
@@ -188,7 +303,9 @@ def human_review_reasons(changes: list[Change], diff_text: str, allowed_paths: t
         reasons.append(f"tests weakened: {path}: {'; '.join(why)}")
     for hit in added_skip_markers(diff_text):
         reasons.append(f"tests skipped?: {hit}")
-    return list(dict.fromkeys(reasons))
+    for hit in added_secrets(diff_text):
+        reasons.append(f"secret?: {hit}")
+    return list(dict.fromkeys(redact(r) for r in reasons))
 
 
 def _diff_line_count(diff_text: str) -> int:
@@ -219,4 +336,4 @@ def risk_reasons(changes: list[Change], diff_text: str, allowed_paths: tuple[str
         for p in [c.path] + ([c.old_path] if c.old_path else []):
             if match(p, SENSITIVE_GLOBS):
                 reasons.append(f"sensitive path: {p}")
-    return list(dict.fromkeys(reasons))
+    return list(dict.fromkeys(redact(r) for r in reasons))

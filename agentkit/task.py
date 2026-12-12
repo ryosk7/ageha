@@ -60,7 +60,7 @@ def _step(t: Task, kind: str, msg: str, **detail) -> None:
 def _gh(*args: str, cwd: Path, check: bool = True) -> subprocess.CompletedProcess:
     p = subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True)
     if check and p.returncode != 0:
-        raise GateFailure(f"gh {' '.join(args[:2])} failed: {p.stderr.strip()[:500]}")
+        raise GateFailure(f"gh {' '.join(args[:2])} failed: {policy.redact(p.stderr.strip())[:500]}")
     return p
 
 
@@ -94,9 +94,10 @@ def _squash_message(t: Task, spec: Spec) -> str:
     last = t.rounds[-1] if t.rounds else {}
     who = ", ".join((last.get("review") or {}).get("reviewers", [t.team.get("reviewer", "?")]))
     head = "".join(line + "\n" for line in prrecord.head_lines(t))
-    return (f"{spec.title}\n\n" + (head + "\n" if head else "") + f"Implemented by {t.implementer}, adversarially reviewed by {who} "
-            f"({len(t.rounds)} round(s)), verified with {last.get('verify_label', '?')}.\n\n"
-            f"Agent-Task: {t.id}\n{settings.get('extra_trailer', Path(t.repo))}").rstrip()
+    return _gate_redact(t, (f"{spec.title}\n\n" + (head + "\n" if head else "") + f"Implemented by {t.implementer}, "
+                            f"adversarially reviewed by {who} ({len(t.rounds)} round(s)), verified with "
+                            f"{last.get('verify_label', '?')}.\n\n"
+                            f"Agent-Task: {t.id}\n{settings.get('extra_trailer', Path(t.repo))}").rstrip())
 
 
 def _unavailable_reasons(t: Task) -> list[str]:
@@ -128,7 +129,7 @@ def _carry(t: Task, wt: Path, old: Task) -> list[str]:
                        capture_output=True, text=True)
     conflicts = gitutil.git(wt, "diff", "--name-only", "--diff-filter=U").splitlines()
     if p.returncode != 0 and not conflicts:
-        raise GateFailure(f"could not carry the work of {old.id} onto {t.base}: {p.stderr.strip()[:300]}")
+        raise GateFailure(f"could not carry the work of {old.id} onto {t.base}: {policy.redact(p.stderr.strip())[:300]}")
     gitutil.commit_all(wt, f"agent-task {t.id}: carry the work of {old.id}"
                        + (f" (conflicts: {', '.join(conflicts)})" if conflicts else ""))
     events.append(t.id, "carried", source=old.id, conflicts=conflicts)
@@ -557,6 +558,12 @@ def _rounds_phase(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[s
             base_prompt += ("\nThe earlier work was stopped as not the right change for the step; redo it for the spec "
                             "above where these reasons apply:\n" + "\n".join(
                                 f"- {r['kind']}: {r['detail']} ({r['evidence']})" for r in stopped_intent["reasons"]))
+        secrets = [r[len(SECRET_PREFIX):] for r in resume_from.human_reasons if r.startswith(SECRET_PREFIX)]
+        if secrets:  # already redacted: path and kind only, never the matched text
+            base_prompt += ("\n\nThe merge gate found what may be a secret in the added lines. The person resumed the task "
+                            "instead of approving it, so treat it as a real secret: remove the value from the change "
+                            "(read it at run time instead, e.g. from the environment) and do not write it anywhere else "
+                            "in the repository.\n" + "\n".join(f"- {s}" for s in secrets))
         open_ = decide.open_blocking(resume_from.rounds[-1]) if resume_from.rounds else []
         if open_:
             base_prompt += "\nOpen blocking findings from the earlier run:\n" + "\n".join(
@@ -1023,27 +1030,62 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
     return review
 
 
-
 # ---------------------------------------------------------------- merge gate
+
+SECRET_PREFIX = "secret?: "
+
+# The merge gate's in-memory redaction state: task id -> (kind, value) the scanner found in the task's added lines.
+# Set by _prepare; never saved, logged, emitted or returned outside this module.
+_GATE_LITERALS: dict[str, list[tuple[str, str]]] = {}
+
+
+def _gate_redact(t: Task, text: str) -> str:
+    """Key shapes and every value the gate's scan found for this task (shapes only where no scan ran here)."""
+    return policy.redact(text, _GATE_LITERALS.get(t.id, ()))
+
+
+def _has_secret(reasons: list[str]) -> bool:
+    return any(r.startswith(SECRET_PREFIX) for r in reasons)
+
+
+def _secret_message(t: Task) -> str:
+    return (f"a possible secret is in the diff (see the reasons); nothing was published. If it is not a secret, "
+            f"`ageha approve {t.id}`; if it is, `ageha resume {t.id}` to have the implementer remove it "
+            f"(or `ageha discard {t.id}`)")
+
 
 def _prepare(t: Task, spec: Spec, onto: str) -> list[str]:
     """Rebase onto `onto`, re-verify, squash. Returns the policy reasons (empty = may auto-merge)."""
     wt = Path(t.worktree)
+    # what the task adds that looks like a secret: `values` only redacts gate output here, in memory
+    d = gitutil.diff(wt, onto)
+    values, hits = policy.added_secret_values(d), policy.added_secrets(d)
+    _GATE_LITERALS[t.id] = values
     if subprocess.run(["git", "-C", str(wt), "merge-base", "--is-ancestor", onto, "HEAD"]).returncode != 0:
         p = subprocess.run(["git", "-C", str(wt), *gitutil.identity_args(wt), "rebase", "-q", onto],
                            capture_output=True, text=True)
         if p.returncode != 0:
             subprocess.run(["git", "-C", str(wt), "rebase", "--abort"], capture_output=True)
-            raise RebaseConflict(f"rebase onto {onto[:8]} conflicts: {p.stderr.strip()[:300]}")
+            raise RebaseConflict(f"rebase onto {onto[:8]} conflicts: {policy.redact(p.stderr.strip(), values)[:300]}")
+        d = gitutil.diff(wt, onto)  # the rebased code: its paths are the ones that exist now
+        values, hits = values + policy.added_secret_values(d), policy.added_secrets(d)
+        _GATE_LITERALS[t.id] = values
     v = verify.run(wt)
     if not v.ok:
-        raise GateFailure(f"{v.label} fails on the rebased code ({v.summary}):\n{v.tail[-2000:]}")
+        msg = (f"{v.label} fails on the rebased code ({policy.redact(v.summary, values)}):\n"
+               f"{policy.redact(v.tail, values)[-2000:]}")
+        if hits:
+            t.human_reasons = [policy.redact(SECRET_PREFIX + h, values) for h in hits]
+            msg += (f"\nA possible secret is also in the diff (see the task's reasons): `ageha resume {t.id}` has the "
+                    "implementer remove it as well as fix the failure.")
+        raise GateFailure(msg)
     gitutil.git(wt, "reset", "-q", "--soft", onto)
     gitutil.git(wt, *gitutil.identity_args(wt), "commit", "-q", "--no-verify", "-m",
                 gitutil.with_trailer(_squash_message(t, spec)))
     ch = gitutil.changes(wt, onto)
     extra = policy.parse_extra_globs(_base_policy_text(Path(t.repo), onto))
-    return policy.human_review_reasons(ch, gitutil.diff(wt, onto), spec.allowed_paths, extra)
+    reasons = policy.human_review_reasons(ch, gitutil.diff(wt, onto), spec.allowed_paths, extra)
+    return list(dict.fromkeys(policy.redact(r, values) for r in reasons))
 
 
 def _finalize(t: Task, spec: Spec, approved_by_human: bool, report: bool = True, on_resume=None) -> int:
@@ -1053,10 +1095,11 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool, report: bool = True,
         if t.mode == "remote":
             return _finalize_remote(t, spec, approved_by_human, report=report)
         onto = gitutil.rev(repo, t.base)
-        reasons = _prepare(t, spec, onto) + _unavailable_reasons(t)
+        reasons = list(dict.fromkeys(_gate_redact(t, r) for r in _prepare(t, spec, onto) + _unavailable_reasons(t)))
         t.human_reasons = reasons
         if reasons and not approved_by_human:
-            t.status, t.message = Status.NEEDS_HUMAN, "verified and approved by the reviewer; policy requires a human"
+            t.status, t.message = Status.NEEDS_HUMAN, (_secret_message(t) if _has_secret(reasons) else
+                                                       "verified and approved by the reviewer; policy requires a human")
             t.save()
             events.append(t.id, "needs_human", reasons=reasons)
             return _report(t, report=report)
@@ -1073,6 +1116,8 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool, report: bool = True,
         _cleanup(t, delete_branch=True)
         t.finish(Status.MERGED, f"fast-forwarded {t.base} to {head[:8]}" + (" (human-approved)" if approved_by_human else ""))
         events.append(t.id, "merged", commit=head, human=approved_by_human)
+    except gitutil.GitError as e:  # a Git command's output (e.g. a remote hook's stderr) can echo the diff
+        raise gitutil.GitError(_gate_redact(t, str(e))) from None
     except RebaseConflict as e:
         t.stop_reason = "rebase_conflict"
         if approved_by_human:  # a person's approval returns at once: the conflict is handed back, not chased in-process
@@ -1094,9 +1139,9 @@ def _finalize(t: Task, spec: Spec, approved_by_human: bool, report: bool = True,
             return on_resume(t.id)
         return resume(t.id, None)
     except GateFailure as e:
-        t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, str(e), "gate_failure"
+        t.status, t.message, t.stop_reason = Status.NEEDS_HUMAN, _gate_redact(t, str(e)), "gate_failure"
         t.save()
-        events.append(t.id, "needs_human", reasons=[str(e)], gate_failure=True)
+        events.append(t.id, "needs_human", reasons=[t.message], gate_failure=True)
     return _report(t, report=report)
 
 
@@ -1109,7 +1154,12 @@ def _finalize_remote(t: Task, spec: Spec, approved_by_human: bool, report: bool 
     wt, repo = Path(t.worktree), Path(t.repo)
     gitutil.git(wt, "fetch", "-q", "origin", t.base)
     onto = gitutil.rev(wt, "FETCH_HEAD")
-    t.human_reasons = _prepare(t, spec, onto) + _unavailable_reasons(t)
+    t.human_reasons = list(dict.fromkeys(_gate_redact(t, r) for r in _prepare(t, spec, onto) + _unavailable_reasons(t)))
+    if _has_secret(t.human_reasons) and not approved_by_human:  # before anything is published
+        t.status, t.message = Status.NEEDS_HUMAN, _secret_message(t)
+        t.save()
+        events.append(t.id, "needs_human", reasons=t.human_reasons)
+        return _report(t, report=report)
     head = gitutil.rev(wt, "HEAD")
     gitutil.git(wt, "push", "-q", "--force-with-lease", "origin", f"HEAD:refs/heads/{t.branch}")
     if not t.pr_url:
@@ -1125,7 +1175,7 @@ def _finalize_remote(t: Task, spec: Spec, approved_by_human: bool, report: bool 
     _step(t, "ci", f"waiting for CI on {t.pr_url} ...", pr=t.pr_url)
     checks = _gh("pr", "checks", t.pr_url, "--watch", "--interval", "20", cwd=wt, check=False)
     if checks.returncode != 0 and "no checks reported" not in (checks.stderr + checks.stdout):
-        raise GateFailure(f"CI failed on {t.pr_url}:\n{(checks.stdout + checks.stderr)[-1500:]}")
+        raise GateFailure(f"CI failed on {t.pr_url}:\n{policy.redact(checks.stdout + checks.stderr)[-1500:]}")
     _gh("pr", "merge", t.pr_url, "--squash", "--match-head-commit", head, cwd=wt)
     view = json.loads(_gh("pr", "view", t.pr_url, "--json", "mergeCommit", cwd=wt).stdout)
     t.merge_commit = (view.get("mergeCommit") or {}).get("oid")
@@ -1151,14 +1201,14 @@ def _sync_local(t: Task) -> None:
             gitutil.git(checkout, "pull", "-q", "--ff-only", "origin", t.base)
             outcome = f"fast-forwarded {checkout} to {gitutil.rev(checkout, 'HEAD')[:8]}"
         except gitutil.GitError as e:
-            outcome = f"could not fast-forward {checkout}: {e}"
+            outcome = f"could not fast-forward {checkout}: {_gate_redact(t, str(e))}"
     _say(f"local sync: {outcome}")
     events.append(t.id, "synced", outcome=outcome)
 
 
 def _pr_body(t: Task) -> str:
     spec_file = t.dir / "spec.md"
-    return prrecord.render(t, spec_file.read_text() if spec_file.is_file() else "")
+    return _gate_redact(t, prrecord.render(t, spec_file.read_text() if spec_file.is_file() else ""))
 
 
 # ---------------------------------------------------------------- human actions
@@ -1264,7 +1314,7 @@ def _write_record(t: Task) -> None:
     """The internal PR record, for local merges, stops and superseded tasks too (roadmap process/S5)."""
     spec_file = t.dir / "spec.md"
     tmp = t.dir / "record.md.tmp"
-    tmp.write_text(prrecord.render(t, spec_file.read_text() if spec_file.is_file() else "") + "\n")
+    tmp.write_text(_gate_redact(t, prrecord.render(t, spec_file.read_text() if spec_file.is_file() else "")) + "\n")
     tmp.replace(t.dir / "record.md")
 
 

@@ -35,6 +35,21 @@ NO_GUARANTEE_REVIEW = {"verdict": "request_changes", "findings": [
     {**FAIL_REVIEW["findings"][0], "basis": "spec", "guarantee": ""}]}
 
 
+# synthetic secrets, built at run time so no line of this file looks like one (tests/test_policy_secrets.py)
+AWS_KEY = "AKIA" + "Q" * 16
+LITERAL = "Xy7" + "-q" * 10  # an assigned-secret literal that matches no other shape
+PASSWORD_LINE = f"printf 'PASSWORD = \"%s\"\\n' '{LITERAL}'"  # shell: prints the assignment line
+PRINT_LITERAL = "sed -n 's/^PASSWORD = \"\\(.*\\)\"/\\1/p'"  # shell: prints the literal alone
+LITERAL_B = "Pq9" + "_z" * 10  # a second literal: distinct, neither contains the other, no other shape
+NAME_LITERAL = "Zq" + "7" * 4 + "_" + "mK" * 8  # a literal Git never quotes in a file name
+
+
+def task_events(state: Path, task_id: str, kind: str) -> list[str]:
+    con = sqlite3.connect(state / "events.db")
+    return [p for (p,) in con.execute("SELECT payload FROM events WHERE task_id = ? AND type = ? ORDER BY seq",
+                                      (task_id, kind))]
+
+
 class RepoFixture(unittest.TestCase):
     """A git repo with a `make verify`, fake agents on AGENTKIT_*, and isolated state."""
 
@@ -582,6 +597,169 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual(r["status"], "needs_human", r)
         self.assertIn("fails on the rebased code", r["message"])
         self.assertNotIn("x = 1", (self.repo / "calc.py").read_text())
+
+    def test_verify_output_on_the_rebased_code_never_carries_an_added_key(self):  # G11
+        (self.repo / "Makefile").write_text("verify:\n\t@cat calc.py; ! test -e B\n")
+        self.git("commit", "-qam", "printing check")
+        self.script("implement-1.sh", f"echo 'K = \"{AWS_KEY}\"' >> calc.py; touch {self.repo}/B; "
+                                      f"git -C {self.repo} add B; git -C {self.repo} commit -qm concurrent-B\n")
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        result = p.stdout[p.stdout.index("{\n"):]
+        r = json.loads(result)
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertIn("fails on the rebased code", r["message"])
+        self.assertIn("<redacted:aws-access-key>", r["message"])
+        self.assertNotIn(AWS_KEY, result)
+        self.assertEqual(r["human_reasons"], ["secret?: calc.py: aws-access-key"])
+        gate = task_events(self.state, r["task"], "needs_human")
+        self.assertTrue(gate)
+        self.assertFalse(any(AWS_KEY in e for e in gate))
+
+    def test_a_printed_literal_is_redacted_and_resuming_removes_it(self):  # G14, G16
+        (self.repo / "Makefile").write_text(
+            f"verify:\n\t@{PRINT_LITERAL} calc.py; ! (test -e B && grep -q PASSWORD calc.py)\n")
+        self.git("commit", "-qam", "printing check")
+        self.script("implement-1.sh", f"echo 'x = 1' >> calc.py; {PASSWORD_LINE} >> calc.py; touch {self.repo}/B; "
+                                      f"git -C {self.repo} add B; git -C {self.repo} commit -qm concurrent-B\n")
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        result = p.stdout[p.stdout.index("{\n"):]
+        r = json.loads(result)
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertIn("fails on the rebased code", r["message"])
+        self.assertIn("<redacted:assigned-secret>", r["message"])
+        self.assertIn(f"ageha resume {r['task']}", r["message"])
+        self.assertNotIn(LITERAL, result)
+        self.assertEqual(r["human_reasons"], ["secret?: calc.py: assigned-secret"])
+        gate = task_events(self.state, r["task"], "needs_human")
+        self.assertTrue(gate)
+        self.assertFalse(any(LITERAL in e for e in gate))
+        # the person says it is a secret: resume, and the implementer is told to remove it
+        self.script("implement-2.sh", "sed -i '/^PASSWORD/d' calc.py\n")
+        p = subprocess.run([str(AGENT_TASK), "resume", r["task"]], capture_output=True, text=True, env=self.env)
+        r2 = json.loads(p.stdout[p.stdout.index("{\n"):])
+        prompt = (self.fake / "prompt-implement-2.txt").read_text()
+        self.assertIn("remove the value from the change", prompt)
+        self.assertIn("- calc.py: assigned-secret", prompt)
+        self.assertNotIn(LITERAL, prompt)
+        self.assertEqual(r2["status"], "merged", r2)
+        self.assertIn("x = 1", (self.repo / "calc.py").read_text())
+        self.assertNotIn(LITERAL, (self.repo / "calc.py").read_text())
+
+    def test_a_rebase_conflict_never_repeats_a_literal_from_the_diff(self):  # G17
+        self.script("implement-1.sh",
+                    "printf 'def add(a, b):\\n    return a + b  # mine\\n' > calc.py\n"
+                    f"{PASSWORD_LINE} >> calc.py\n"
+                    f"git commit -qam '{LITERAL}'\n"
+                    f"printf 'def add(a, b):\\n    return b + a  # main\\n' > {self.repo}/calc.py\n"
+                    f"git -C {self.repo} commit -qam 'main moved'\n")
+        self.script("implement-2.sh", "grep -q '<<<<<<<' calc.py && "
+                    "printf 'def add(a, b):\\n    return b + a  # main and mine\\n' > calc.py\n")
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        result = p.stdout[p.stdout.index("{\n"):]
+        r = json.loads(result)
+        self.assertEqual(r["status"], "merged", r)
+        self.assertNotIn(LITERAL, result)
+        first_id = self.task_state(r)["resumed_from"]
+        first = json.loads((self.state / "tasks" / first_id / "task.json").read_text())
+        self.assertEqual(first["stop_reason"], "rebase_conflict")
+        self.assertNotIn(LITERAL, json.dumps(first))
+        # once resumed, the first task's message says "superseded by ..."; its stopped event keeps the stop message
+        stopped = task_events(self.state, first_id, "stopped")
+        self.assertTrue(stopped)
+        self.assertTrue(all("rebase onto" in e and "<redacted:assigned-secret>" in e and LITERAL not in e
+                            for e in stopped), stopped)
+
+    def test_a_kept_hit_names_the_path_in_the_rebased_code(self):  # G18
+        (self.repo / "calc.py").write_text("def add(a, b):\n    return a + b\n"
+                                           + "".join(f"\n\ndef f{i}():\n    return {i}\n" for i in range(4)))
+        (self.repo / "Makefile").write_text(
+            f"verify:\n\t@({PRINT_LITERAL} renamed.py 2>/dev/null || true); "
+            "! (test -e B && grep -q PASSWORD renamed.py)\n")
+        self.git("commit", "-qam", "longer calc, printing check")
+        self.script("implement-1.sh", f"{PASSWORD_LINE} >> calc.py; git -C {self.repo} mv calc.py renamed.py; "
+                                      f"touch {self.repo}/B; git -C {self.repo} add B; "
+                                      f"git -C {self.repo} commit -qm 'rename and B'\n")
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        result = p.stdout[p.stdout.index("{\n"):]
+        r = json.loads(result)
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertIn("fails on the rebased code", r["message"])
+        self.assertEqual(r["human_reasons"], ["secret?: renamed.py: assigned-secret"])
+        self.assertNotIn(LITERAL, result)
+        gate = task_events(self.state, r["task"], "needs_human")
+        self.assertTrue(gate)
+        self.assertFalse(any(LITERAL in e for e in gate))
+
+    def test_two_literals_on_one_line_are_both_redacted(self):  # G22
+        (self.repo / "Makefile").write_text(
+            "verify:\n\t@grep PASSWORD calc.py | grep -o '\"[^\"]*\"' | tr -d '\"'; "
+            "! (test -e B && grep -q PASSWORD calc.py)\n")
+        self.git("commit", "-qam", "printing check")
+        line = f"printf 'PASSWORD = \"%s\"; API_TOKEN = \"%s\"\\n' '{LITERAL}' '{LITERAL_B}'"
+        self.script("implement-1.sh", f"{line} >> calc.py; touch {self.repo}/B; "
+                                      f"git -C {self.repo} add B; git -C {self.repo} commit -qm concurrent-B\n")
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "local", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        result = p.stdout[p.stdout.index("{\n"):]
+        r = json.loads(result)
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertIn("fails on the rebased code", r["message"])
+        self.assertIn("<redacted:assigned-secret>", r["message"])
+        self.assertEqual(r["human_reasons"], ["secret?: calc.py: assigned-secret"])
+        gate = task_events(self.state, r["task"], "needs_human")
+        self.assertTrue(gate)
+        for literal in (LITERAL, LITERAL_B):
+            self.assertNotIn(literal, result)
+            self.assertFalse(any(literal in e for e in gate))
+
+    def test_record_and_squash_message_never_hold_a_scanned_literal(self):  # G21
+        # the bare literal also stands in the spec goal, so it reaches prrecord.head_lines and the squash message
+        self.spec.write_text(SPEC + f"\n## Goal\n\nAdd div(a, b); {LITERAL} is retired.\n")
+        self.script("implement-1.sh", f"{PASSWORD_LINE} >> calc.py\n")
+        self.script("intent-1.json", json.dumps({"verdict": "proceed", "reasons": [
+            {"kind": "scope", "detail": "fine", "evidence": LITERAL}]}))
+        self.script("review-1.json", json.dumps({"verdict": "approve", "findings": [
+            {"severity": "minor", "basis": "security", "category": "security", "summary": LITERAL,
+             "evidence": "calc.py", "reproduction": "", "guarantee": ""}]}))
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertEqual(r["human_reasons"], ["secret?: calc.py: assigned-secret"])
+        self.assertIn(LITERAL, Path(r["state"]).read_text())  # the finding quoting the literal was really used
+        record = Path(r["record"]).read_text()
+        self.assertIn("<redacted:assigned-secret>", record)
+        self.assertNotIn(LITERAL, record)
+        msg = self.git("log", "-1", "--format=%B", self.task_state(r)["branch"])
+        self.assertIn("Agent-Task: ", msg)
+        self.assertIn("<redacted:assigned-secret>", msg)
+        self.assertNotIn(LITERAL, msg)
+
+    def test_a_reviewer_failure_detail_is_redacted_at_the_gate(self):  # G23
+        self.script("implement-1.sh", f"{PASSWORD_LINE} >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["human_reasons"], ["secret?: calc.py: assigned-secret"], r)
+        tid = r["task"]
+        from agentkit import store, task
+        from agenttrace import otlp
+        env = {k: v for k, v in self.env.items() if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_"))}
+        detail = "configured reviewer agy could not review: OSError: "
+        with mock.patch.dict(os.environ, env), mock.patch.object(otlp, "load_config", return_value=None), \
+                mock.patch.object(task, "_unavailable_reasons", return_value=[detail + LITERAL]), \
+                redirect_stdout(io.StringIO()):
+            store.ROOT, old_root = self.state, store.ROOT
+            try:
+                task.recheck(tid)
+            finally:
+                store.ROOT = old_root
+        state = json.loads((self.state / "tasks" / tid / "task.json").read_text())
+        self.assertIn(detail + "<redacted:assigned-secret>", state["human_reasons"])
+        self.assertNotIn(LITERAL, json.dumps(state["human_reasons"]) + state["message"])
+        gate = task_events(self.state, tid, "needs_human")
+        self.assertTrue(any(detail + "<redacted:assigned-secret>" in e for e in gate), gate)
+        self.assertFalse(any(LITERAL in e for e in gate))
 
     def test_dirty_main_checkout_is_not_touched(self):
         self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
@@ -1812,6 +1990,145 @@ class GithubModeTest(RepoFixture):
         self.assertEqual(r["pr"], "https://github.com/o/r/pull/1")
         self.assertNotIn("pr merge", self.gh_log())
         self.assertIn("Needs human review", self.gh_log())
+
+    def gh_log_or_empty(self):
+        f = self.fake / "gh.log"
+        return f.read_text() if f.exists() else ""
+
+    def origin_branches(self):
+        return self.git("for-each-ref", "--format=%(refname)", "refs/heads", cwd=self.origin).splitlines()
+
+    def secret_stop(self):
+        """G7: an unapproved diff that adds a key stops before anything is published."""
+        self.script("implement-1.sh", f"echo 'x = 1' >> calc.py; echo 'K = \"{AWS_KEY}\"' >> calc.py\n")
+        self.env["FAKE_GH_CHECKS"] = "pass"
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "remote", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        result = p.stdout[p.stdout.index("{\n"):]
+        r = json.loads(result)
+        self.assertEqual((p.returncode, r["status"]), (3, "needs_human"), r)
+        self.assertEqual(r["human_reasons"], ["secret?: calc.py: aws-access-key"])
+        self.assertNotIn("pr create", self.gh_log_or_empty())
+        self.assertEqual(self.origin_branches(), ["refs/heads/main"])
+        self.assertIn(f"ageha approve {r['task']}", r["message"])
+        self.assertIn(f"ageha resume {r['task']}", r["message"])
+        self.assertIn("nothing was published", r["message"])
+        self.assertNotIn(AWS_KEY, result)
+        gate = task_events(self.state, r["task"], "needs_human")
+        self.assertTrue(gate)
+        self.assertFalse(any(AWS_KEY in e for e in gate))
+        return r["task"]
+
+    def test_an_unapproved_secret_publishes_nothing(self):  # G7
+        self.secret_stop()
+
+    def test_the_persons_approval_says_it_is_not_a_secret_and_merges(self):  # G8
+        tid = self.secret_stop()
+        from agentkit import human, store, task
+        env = {k: v for k, v in self.env.items()
+               if k.startswith(("AGENTKIT_", "AGEHA_", "GIT_", "FAKE_", "AGENTTRACE_")) or k == "PATH"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(human, "human_terminal", return_value=True), \
+                mock.patch("urllib.request.urlopen") as urlopen, redirect_stdout(io.StringIO()):
+            urlopen.return_value.__enter__.return_value.status = 200  # never reaches a real Langfuse
+            store.ROOT, old_root = self.state, store.ROOT
+            try:
+                code = task.approve(tid)
+                t = store.load(tid)
+            finally:
+                store.ROOT = old_root
+        self.assertEqual((code, t.status.value), (0, "merged"), t.message)
+        self.assertIn("pr create", self.gh_log())
+        self.assertIn("pr merge", self.gh_log())
+
+    def test_a_resumed_secret_is_removed_and_merges_without_the_person(self):  # G12
+        tid = self.secret_stop()
+        self.script("implement-2.sh", "sed -i '/^K = /d' calc.py\n")
+        self.script("review-2.json", json.dumps({"verdict": "approve", "findings": [
+            {"severity": "minor", "basis": "security", "category": "security",
+             "summary": f"the key {AWS_KEY} is gone from calc.py", "evidence": "calc.py", "reproduction": "",
+             "guarantee": ""}]}))
+        p = subprocess.run([str(AGENT_TASK), "resume", tid], capture_output=True, text=True, env=self.env)
+        result = p.stdout[p.stdout.index("{\n"):]
+        r = json.loads(result)
+        prompt = (self.fake / "prompt-implement-2.txt").read_text()
+        self.assertIn("remove the value from the change", prompt)
+        self.assertIn("- calc.py: aws-access-key", prompt)
+        self.assertNotIn(AWS_KEY, prompt)
+        self.assertEqual(r["status"], "merged", r)
+        self.assertEqual(self.calls("review"), 2)
+        self.assertIn(AWS_KEY, Path(r["state"]).read_text())  # the finding quoting the key was really used
+        self.assertIn("pr create", self.gh_log())
+        self.assertNotIn(AWS_KEY, self.gh_log())
+        self.assertNotIn(AWS_KEY, Path(r["record"]).read_text())
+        self.assertNotIn(AWS_KEY, result)
+        origin_calc = self.git("show", "main:calc.py", cwd=self.origin)
+        self.assertIn("x = 1", origin_calc)
+        self.assertNotIn(AWS_KEY, origin_calc)
+        self.assertNotIn(AWS_KEY, self.origin_main())
+
+    def test_a_key_in_the_head_lines_never_reaches_the_pushed_commit(self):  # G15
+        # A proceed intent review keeps no reasons (agents.normalize_intent moves them to advice), so the key
+        # reaches prrecord.head_lines, and through it the squash message and the PR body, via the spec goal.
+        self.spec.write_text(SPEC + f"\n## Goal\n\nAdd div(a, b); the old key {AWS_KEY} is retired.\n")
+        self.script("intent-1.json", json.dumps({"verdict": "proceed", "reasons": [
+            {"kind": "scope", "detail": "fine", "evidence": f"saw {AWS_KEY}"}]}))
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_gh("pass")
+        self.assertEqual(r["status"], "merged", r)
+        self.assertNotIn(AWS_KEY, self.gh_log())
+        self.assertNotIn(AWS_KEY, self.origin_main())
+        self.assertIn("<redacted:aws-access-key>", self.origin_main())
+
+    def test_a_literal_in_a_file_name_is_redacted_and_nothing_is_published(self):  # G19, G20
+        self.script("implement-1.sh", f"printf 'PASSWORD = \"%s\"\\n' '{NAME_LITERAL}' > {NAME_LITERAL}.py\n")
+        rc, r = self.run_gh("pass")
+        self.assertEqual(r["status"], "needs_human", r)
+        self.assertIn("secret?: <redacted:assigned-secret>.py: assigned-secret", r["human_reasons"])
+        self.assertIn("scope: <redacted:assigned-secret>.py is outside allowed_paths", r["human_reasons"])
+        self.assertNotIn("pr create", self.gh_log_or_empty())
+        self.assertEqual(self.origin_branches(), ["refs/heads/main"])
+        self.assertNotIn(NAME_LITERAL, json.dumps(r))
+        state = self.task_state(r)  # only the fields the merge gate writes (G20)
+        self.assertNotIn(NAME_LITERAL, json.dumps(state["human_reasons"]) + state["message"])
+        gate = task_events(self.state, r["task"], "needs_human")
+        self.assertTrue(gate)
+        self.assertFalse(any(NAME_LITERAL in e for e in gate))
+
+    def test_a_push_failure_never_repeats_a_key_from_a_hook(self):  # G24
+        hook = self.origin / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\nprintf 'AKIA%s\\n' QQQQQQQQQQQQQQQQ >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        p = subprocess.run([str(AGENT_TASK), "run", "-C", str(self.repo), "--mode", "remote", str(self.spec)],
+                           capture_output=True, text=True, env=self.env)
+        result = p.stdout[p.stdout.index("{\n"):]
+        r = json.loads(result)
+        key = "AKIA" + "Q" * 16
+        self.assertEqual(r["status"], "error", r)
+        self.assertTrue(r["message"].startswith("GitError:"), r["message"])
+        self.assertIn("<redacted:aws-access-key>", r["message"])
+        self.assertNotIn(key, result)
+        stopped = task_events(self.state, r["task"], "stopped")
+        self.assertTrue(stopped)
+        self.assertFalse(any(key in e for e in stopped))
+
+
+class SquashMessageTest(unittest.TestCase):
+    def test_the_squash_message_never_holds_a_key(self):  # G15
+        from types import SimpleNamespace
+
+        from agentkit import settings, task
+        from agentkit.store import Task
+        t = Task(id="t1", repo="/nonexistent", base="main", base_sha="0" * 40, mode="remote", title="x",
+                 implementer="impl", rounds=[{"round": 1, "revision": 1, "verify_label": "make verify",
+                                              "review": {"reviewers": ["rev"]},
+                                              "intent": {"verdict": "proceed", "reasons": [
+                                                  {"kind": "scope", "detail": "d", "evidence": f"saw {AWS_KEY}"}]}}])
+        with mock.patch.object(settings, "get", return_value=""):
+            msg = task._squash_message(t, SimpleNamespace(title="Add div"))
+        self.assertIn("<redacted:aws-access-key>", msg)
+        self.assertNotIn(AWS_KEY, msg)
+        self.assertIn("Agent-Task: t1", msg)
 
 
 if __name__ == "__main__":
