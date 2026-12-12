@@ -53,7 +53,9 @@ purpose: An approval returns at once and the merge runs in the background with i
 status: todo
 purpose: A PdM bot between chief and the roadmaps orders the steps, splits them into small tasks and gives each a
   deadline learned from similar past work; a task past its deadline is reported to the PdM, which splits,
-  narrows or re-plans it (D-0052).
+  narrows or re-plans it (D-0052). It also reviews the order of roadmaps, steps and queued tasks at set moments
+  (a step merges, a task stops twice or times out, the models in service change, a new decision, daily) and
+  records why; built early (D-0058).
 
 ### S9: The improvement bot (SRE)
 status: todo
