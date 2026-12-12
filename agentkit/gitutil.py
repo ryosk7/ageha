@@ -64,8 +64,36 @@ ARTIFACT_EXCLUDES = tuple(f":(exclude,glob){g}" for g in (
     "**/__pycache__/**", "**/*.py[co]", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**"))
 
 
+# Dotfiles and directories the OS sandbox protecting the implementer's working directory creates as empty
+# placeholders (seen 2026-12-12: .bashrc, .mcp.json, .idea, .vscode and the .claude/ entries). `git add -A`
+# staged them in every round, putting 23 files outside allowed_paths in the scope check (PR #50 went to the
+# person over them). Repository-relative.
+SANDBOX_PLACEHOLDERS = (
+    ".bash_profile", ".bashrc", ".profile", ".zshrc", ".zprofile",
+    ".gitconfig", ".gitmodules", ".ripgreprc", ".mcp.json", ".idea", ".vscode",
+    ".claude/agents", ".claude/commands", ".claude/hooks", ".claude/launch.json", ".claude/loop.md",
+    ".claude/output-styles", ".claude/routines", ".claude/scheduled_tasks.json",
+    ".claude/settings.json", ".claude/settings.local.json", ".claude/skills", ".claude/workflows",
+)
+
+
+def _newly_added_empty(cwd: Path, name: str) -> bool:
+    """The index holds `name` as the empty blob and HEAD does not track it (or there is no HEAD yet): this add
+    staged a sandbox placeholder. The criterion is the staged blob, never the file on disk: a placeholder with
+    content is the person's file, and one HEAD already tracks is the repository's own file."""
+    if git(cwd, "rev-parse", "--verify", "-q", f"HEAD:{name}", check=False):
+        return False
+    return git(cwd, "cat-file", "-s", f":{name}", check=False) == "0"
+
+
 def stage_all(cwd: Path) -> None:
     git(cwd, "add", "-A", "--", ".", *ARTIFACT_EXCLUDES)
+    # The add staged the sandbox placeholders (SANDBOX_PLACEHOLDERS) as the empty blob. Take the ones it newly
+    # added back out of the index; a placeholder HEAD tracks, or staged with any content, stays as staged. An
+    # empty directory is never staged by git, so it needs nothing.
+    for name in SANDBOX_PLACEHOLDERS:
+        if _newly_added_empty(cwd, name):
+            git(cwd, "rm", "--cached", "-q", "--ignore-unmatch", "--", name)
 
 
 def commit_all(cwd: Path, message: str) -> bool:
