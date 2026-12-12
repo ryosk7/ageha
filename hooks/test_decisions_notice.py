@@ -84,6 +84,63 @@ class DecisionsNoticeTest(unittest.TestCase):
             labels = [label for label, _, _ in decisions_notice.sources(str(other))]
         self.assertEqual(len(labels), 2, labels)  # personal + the repository once, not once per worktree
 
+    def _ageha(self, entries):
+        """A temp git repository standing in for ageha itself (decisions_notice.HERE), with these entries."""
+        root = Path(self.tmp.name) / "ageha"
+        (root / "docs/decisions").mkdir(parents=True)
+        for id_, built, text in entries:
+            (root / f"docs/decisions/{id_}.md").write_text(
+                f"---\nid: {id_}\ndate: 2026-12-10\narea: process\nstatus: active\nbuilt: {built}\n---\n{text}\n")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        return root
+
+    def _notice(self, here, max_chars=None):
+        sys.path.insert(0, str(HOOK.parent))
+        import decisions_notice
+        from unittest import mock
+        with mock.patch.object(decisions_notice, "HERE", here), mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(decisions_notice, "MAX_CHARS", max_chars or decisions_notice.MAX_CHARS):
+            return decisions_notice.notice(str(self.repo)), decisions_notice
+
+    def test_a_text_that_fits_is_unchanged(self):
+        here = self._ageha([("D-0005", "none", "AGEHA-SMALL one."), ("D-0006", "partial", "AGEHA-PART two.")])
+        text, dn = self._notice(here)
+        self.assertEqual(text, dn.RULES + "\n\n"
+                         "Open questions (ask the person; never settle them yourself):\n"
+                         "- P-0001 [chat] PERSONAL-MARKER which address?\n"
+                         "- D-0002 [chat] REPO-OPEN which way?\n\n"
+                         "Decisions not yet fully built:\n"
+                         "- D-0005 [process] AGEHA-SMALL one.\n"
+                         "- D-0006 [process] AGEHA-PART two. (partly built)\n"
+                         "- D-0001 [chat] PROJECT-MARKER no chat subcommand.")
+
+    def test_a_long_text_gives_only_agehas_unbuilt_decisions_by_id_before_cutting(self):
+        (self.config / "ageha/decisions/P-0002.md").write_text(
+            ENTRY.format(id="P-0002", status="active", text="PRIVATE-MARKER keep this whole."))
+        ours = [(f"D-{n:04d}", "partial" if n == 10 else "none", f"AGEHA-LONG {n} " + "word " * 40)
+                for n in range(10, 50)]
+        here = self._ageha(ours)
+        first, dn = self._notice(here, max_chars=10 ** 6)
+        self.assertGreater(len(first), dn.MAX_CHARS)  # the fixture really needs the reduction
+        private = "- P-0002 [chat] PRIVATE-MARKER keep this whole."
+        at_hand = "- D-0001 [chat] PROJECT-MARKER no chat subcommand."
+        self.assertIn(private, first.splitlines())
+        self.assertIn(at_hand, first.splitlines())
+        text, _ = self._notice(here)
+        lines = text.splitlines()
+        self.assertLessEqual(len(text), dn.MAX_CHARS)
+        self.assertNotIn("[cut at", text)
+        self.assertIn(private, lines)  # the private ledger is never reduced
+        self.assertIn(at_hand, lines)  # nor the repository at hand
+        for line in ("- P-0001 [chat] PERSONAL-MARKER which address?", "- D-0002 [chat] REPO-OPEN which way?"):
+            self.assertIn(line, lines)  # open questions keep their full line
+        expected = first
+        for id_, built, statement in ours:
+            mark = " (partly built)" if built == "partial" else ""
+            self.assertIn(f"- {id_} [process]{mark}", lines)
+            expected = expected.replace(f"- {id_} [process] {statement.strip()}{mark}\n", f"- {id_} [process]{mark}\n")
+        self.assertEqual(text, expected)  # only ageha's unbuilt lines changed, nothing moved
+
 
 if __name__ == "__main__":
     unittest.main()
