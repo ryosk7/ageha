@@ -817,6 +817,10 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         t.save()
         return spec, None
     has_roadmap = bool(spec.roadmap)
+    if not t.context.get("contract_logs"):  # once per task, before its first contract review
+        stop = _precheck(t, spec, wt, scratch, cast, brief, context, decision_ids, has_roadmap)
+        if stop is not None:
+            return spec, stop
     open_: list[dict] = []
     advice: list[str] = []
     follow_up: dict | None = None
@@ -866,6 +870,73 @@ def _contract(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brie
         follow_up = {"n": n + 1, "issues": open_, **amended}
         spec = new
     raise AssertionError("the pass rail always returns")  # pragma: no cover
+
+
+def _identity(m: registry.Model) -> dict:
+    """What a precheck record belongs to: the model behind a profile, not the profile's name alone."""
+    return {"model": m.name, "runtime": m.runtime, "model_id": m.model_id, "endpoint": m.endpoint}
+
+
+def _precheck_trusted(model: registry.Model) -> bool:
+    """Whether `model`'s precheck may stop a task (D-0055): its shadow rejections, each paired with the first
+    contract verdict that followed in the same task, were confirmed by the contract reviewer often enough."""
+    ident = _identity(model)
+    pairs = confirmed = 0
+    for tid in events.task_ids():
+        rejected = False
+        for e in events.for_task(tid):
+            if (e.type == "prechecked" and not rejected and all(e.payload.get(k) == v for k, v in ident.items())
+                    and e.payload.get("blocking") is False and e.payload.get("agree") is False):
+                rejected = True
+            elif rejected and e.type == "contract_reviewed" and e.payload.get("passes") == 1:
+                pairs += 1
+                confirmed += e.payload.get("agree") is False
+                break  # only the first pair of each task counts
+    return (pairs >= tunables.value("precheck_min_pairs")
+            and confirmed / pairs >= tunables.value("precheck_min_precision"))
+
+
+def _precheck(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,
+              decision_ids: tuple[str, ...], has_roadmap: bool) -> tuple[str, Status, str] | None:
+    """A cheaper model checks the spec first (D-0055). Candidates out of service, or that amended this spec, are
+    left out before one is chosen; a transient failure moves on to the next at once, never waits; any other
+    failure ends the precheck. Until its record makes it trusted, its verdict is only recorded beside the
+    contract review's. Returns a stop, or None (the contract review runs)."""
+    gone = _out_of_service(t) | set(t.context.get("amended_by", []))
+    cands = fit.precheck({k: m for k, m in registry.load().items() if k not in gone}, cast.contract)
+    for i, m in enumerate(cands):
+        blocking = _precheck_trusted(m)
+        mode = "" if blocking else ", shadow"
+        _step(t, "precheck", f"precheck of the spec ({m.name}{mode})...", who=[m.name])
+        try:
+            with tracing.phase("spec precheck", "evaluator", **tracing.metadata(reviewer=m.name, blocking=blocking)):
+                result = agents.review_contract(m, wt, spec.visible, t.dir / "logs" / f"precheck-{i + 1}.txt",
+                                                scratch, brief, context, decision_ids, has_roadmap, role="precheck")
+                tracing.annotate(output=result)
+        except agents.AgentError as e:
+            if e.kind not in TRANSIENT:
+                events.append(t.id, "prechecked", **_identity(m), agree=None, issues=0, blocking=blocking,
+                              error=e.kind)
+                _say(f"precheck by {m.name} failed ({e.kind}); the contract review goes on")
+                return None
+            out = t.context.setdefault("unavailable", [])
+            if m.name not in out:
+                out.append(m.name)
+            until = rest(m.name, str(e)) if e.kind == "rate_limited" else None
+            t.save()
+            events.append(t.id, "model_unavailable", role="precheck", model=m.name, kind=e.kind,
+                          replaced=i + 1 < len(cands), until=until)
+            _say(f"{m.name} is out of service ({e.kind}) for the precheck")
+            continue
+        issues = result["issues"]
+        events.append(t.id, "prechecked", **_identity(m), agree=not issues, issues=len(issues), blocking=blocking)
+        if issues and blocking:
+            t.contract = {"agree": False, "issues": issues, "advice": result["advice"], "precheck": m.name}
+            t.save()
+            return ("contract_rejected", Status.ESCALATED,
+                    "precheck: revise the spec (the precheck found blocking issues): " + "; ".join(issues))
+        return None
+    return None
 
 
 def _amend(t: Task, spec: Spec, wt: Path, scratch: Path, cast: fit.Team, brief: str | None, context: str,

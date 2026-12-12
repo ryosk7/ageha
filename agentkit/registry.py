@@ -13,6 +13,8 @@ default), endpoint (an Anthropic-compatible server used through adapters/anthrop
 config_dir (a dedicated Claude Code config dir), egress (false only when the data stays on this machine; the
 default true keeps secrets from being sent), aliases (command names for interactive use), command_env (an env
 var that overrides the command; tests use it for fakes), disabled.
+trial: new and unmeasured: takes no role by traits until a reviewed change of models.json clears it (a pin still
+gives it a role; the precheck gathers its record).
 """
 
 from __future__ import annotations
@@ -65,6 +67,7 @@ class Model:
     config_dir_value: str = ""
     egress: bool = True
     aliases: tuple[str, ...] = ()
+    trial: bool = False
 
     def command(self) -> str:
         if self.command_env and os.environ.get(self.command_env):
@@ -89,7 +92,7 @@ def _model(name: str, d: dict) -> Model:
                  thinking_runaway=bool(d.get("thinking_runaway", False)), command_name=d.get("command", DEFAULT_COMMAND.get(d["runtime"], "")),
                  command_env=d.get("command_env", ""), model_id=d.get("model_id", ""), endpoint=d.get("endpoint", ""),
                  config_dir_value=d.get("config_dir", ""), egress=bool(d.get("egress", True)),
-                 aliases=tuple(d.get("aliases", ())))
+                 aliases=tuple(d.get("aliases", ())), trial=bool(d.get("trial", False)))
 
 
 def load() -> dict[str, Model]:

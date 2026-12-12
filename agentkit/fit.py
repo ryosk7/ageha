@@ -22,6 +22,8 @@ NEEDS = {
     "propose": {"reasoning": 3, "structured": 2},
     "council": {"reasoning": 2, "structured": 2},
     "chief": {"reasoning": 3, "structured": 2},
+    # the first, cheaper check of a spec before the contract reviewer is spent on it (D-0055)
+    "precheck": {"reasoning": 2, "structured": 2},
 }
 
 
@@ -65,10 +67,14 @@ def _resolve_pins(models: dict[str, Model], roles: dict[str, str] | None) -> dic
 
 
 def able(role: str, models: dict[str, Model], *, private: bool = False) -> list[Model]:
-    """Models that meet the role's needs; private=True keeps only models whose data stays on this machine."""
+    """Models that meet the role's needs; private=True keeps only models whose data stays on this machine.
+    A trial model (new and unmeasured) takes no role by traits: adding one never changes the cast."""
+    return [m for m in _meeting(role, models) if not m.trial and (m.egress is False or not private)]
+
+
+def _meeting(role: str, models: dict[str, Model]) -> list[Model]:
     needs = NEEDS[role]
-    return [m for m in models.values()
-            if all(getattr(m, k) >= v for k, v in needs.items()) and (m.egress is False or not private)]
+    return [m for m in models.values() if all(getattr(m, k) >= v for k, v in needs.items())]
 
 
 def _judging(m: Model) -> tuple:
@@ -96,6 +102,14 @@ def judge(role: str, models: dict[str, Model], *, avoid_family: str = "") -> Mod
     if not cands:
         raise NoModel(f"ageha: no model can take the role {role} (needs {NEEDS[role]})")
     return cands[0]
+
+
+def precheck(models: dict[str, Model], contract: Model) -> list[Model]:
+    """Who may pre-check a spec before `contract` reviews it, in the order to try them: models meeting the
+    precheck's needs that cost strictly less than the contract reviewer (one no cheaper saves nothing), the
+    cheapest first, then the best judge. Trial models are included: the precheck is how their record is gathered."""
+    cands = [m for m in _meeting("precheck", models) if m.cost < contract.cost and m.name != contract.name]
+    return sorted(cands, key=lambda m: (m.cost, *_judging(m)))
 
 
 def second_opinions(models: dict[str, Model], primary: Model, implementer_: Model) -> list[Model]:

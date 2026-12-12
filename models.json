@@ -13,6 +13,12 @@
       "max_output_tokens": 32000, "good_diff_lines": 1500, "concurrency": 4, "cost": 2,
       "observed": "reliable schema output and spec reading; same family as the orchestrator"
     },
+    "claude-light": {
+      "runtime": "claude-code", "family": "claude", "model_id": "claude-haiku-5-5",
+      "reasoning": 2, "calibration": 2, "structured": 2, "tool_use": 2,
+      "max_output_tokens": 32000, "good_diff_lines": 1500, "concurrency": 4, "cost": 1, "trial": true,
+      "observed": "2026-12-12: new and unmeasured; pre-checks specs in shadow until its record shows it is enough (D-0055)"
+    },
     "gpt-codex": {
       "runtime": "codex-cli", "command": "codex", "family": "gpt",
       "reasoning": 3, "calibration": 2, "structured": 3, "tool_use": 3,

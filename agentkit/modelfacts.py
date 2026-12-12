@@ -297,7 +297,8 @@ def _file(scope: str) -> Path:
 def record(obs: Observation) -> None:
     """Append one record. Under an exclusive non-blocking lock (retried up to FACTS_LOCK_WAIT_S): a torn
     previous line is closed with a newline, then the record is written as one JSON object plus a newline
-    in a single write, so a torn write can only truncate the last line, never a whole record (G4)."""
+    in a single write, so a torn write can only truncate the last line, never a whole record (G4). The lock
+    covers the write and flush only; fsync runs after the lock is released, still before record() returns."""
     path = _file(obs.scope)
     path.parent.mkdir(parents=True, exist_ok=True)
     # ensure_ascii keeps the line pure ASCII: lone surrogates and Unicode line separators (U+2028 and
@@ -325,9 +326,9 @@ def record(obs: Observation) -> None:
                     f.write(b"\n")  # close a torn earlier line so every line stays one record
             f.write(line)
             f.flush()
-            os.fsync(f.fileno())
         finally:
             fcntl.flock(f, fcntl.LOCK_UN)
+        os.fsync(f.fileno())  # after the unlock: framing needs only the write; holding the lock across it starved writers
 
 
 def scopes() -> list[str]:

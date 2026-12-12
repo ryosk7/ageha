@@ -33,6 +33,10 @@ _ALL = (
     Tunable("round_rail", 8, (2, 40), "rounds of one spec revision until a clean review, per merged task "
             "(a runaway rail: convergence stops a task first)"),
     Tunable("contract_pass_rail", 8, (2, 40), "contract review passes until agreement, per task"),
+    Tunable("precheck_min_pairs", 5, (3, 100), "shadow precheck rejections paired with a first contract verdict "
+            "before the precheck may block"),
+    Tunable("precheck_min_precision", 0.9, (0.8, 1.0), "share of shadow precheck rejections the contract reviewer "
+            "confirmed", integer=False),
     Tunable("redesign_rail", 3, (1, 20), "design stops the architect answered per task before it merged"),
     Tunable("step_redesigns", 1, (1, 10), "tasks of one roadmap step that implemented and did not merge, before the "
             "step merged"),

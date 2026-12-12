@@ -298,8 +298,9 @@ def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dic
 
 def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path, scratch: Path,
                     brief: str | None = None, context: str = "", decision_ids: tuple[str, ...] = (),
-                    has_roadmap: bool = False, follow_up: dict | None = None) -> dict:
-    """`context`: the roadmap step and the decisions (agentkit/roadmap.py, agentkit/decisions.py).
+                    has_roadmap: bool = False, follow_up: dict | None = None, role: str = "contract") -> dict:
+    """`role`: the role the call is made for ("precheck" for the cheaper first check of a spec).
+    `context`: the roadmap step and the decisions (agentkit/roadmap.py, agentkit/decisions.py).
     follow_up (a later pass): {"n", "issues" (the open findings with ids), "answers", "diff", "added"}; the
     reviewer then reports each issue as resolved or not, and may block only on the added text."""
     prompt = CONTRACT_PROMPT.format(brief=brief_section(brief) + context, spec=spec_text)
@@ -310,7 +311,7 @@ def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path
             answers="\n".join(f"{a.get('id')}: {a.get('how')}" for a in follow_up["answers"]) or "(none)",
             diff=follow_up["diff"] or "(no change)")
         schema = CONTRACT_FOLLOW_UP_SCHEMA
-    result = judge_call(model, "contract", worktree, prompt, schema, log_path, scratch)
+    result = judge_call(model, role, worktree, prompt, schema, log_path, scratch)
     # on a follow-up, "purpose" (the Goal, Guarantees and Must not the amendment must keep) can block even when
     # the task has no roadmap step
     out = normalize_contract(result, decision_ids, has_roadmap or bool(follow_up), spec_text,
