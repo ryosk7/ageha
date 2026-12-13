@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from ageha import chatlog  # noqa: E402
+from agentkit import tunables  # noqa: E402
 
 
 def _add_messages(conversation, author, n, start):
@@ -33,20 +34,37 @@ def _claim_and_exit(conversation, message_id, bot):
     # exits without ending the turn: a window that closed or crashed mid-reply
 
 
+def _hold_lock(db_path, ready, hold_s, go=None):
+    """Holds an EXCLUSIVE lock on the database for hold_s seconds. With `go`, the countdown starts only once
+    the test sets it (right before its timed call), so a slow scheduler cannot shorten the observed wait."""
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.execute("BEGIN EXCLUSIVE")
+    ready.set()
+    if go is not None:
+        go.wait(timeout=30)
+    time.sleep(hold_s)
+    conn.execute("COMMIT")
+    conn.close()
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self._prev_state_dir = os.environ.get("AGEHA_STATE_DIR")  # restored, not dropped, in tearDown
+        self.facts = tempfile.TemporaryDirectory()
+        self._prev_env = {k: os.environ.get(k) for k in ("AGEHA_STATE_DIR", "AGEHA_FACTS_DIR")}  # restored
         os.environ["AGEHA_STATE_DIR"] = self.tmp.name  # resolved on the call, after the import
+        os.environ["AGEHA_FACTS_DIR"] = self.facts.name  # _connect reads a tunable: never the real facts dir
         self.log = chatlog.ChatLog()
         self.db = Path(self.tmp.name) / "chat.db"
 
     def tearDown(self):
-        if self._prev_state_dir is None:
-            os.environ.pop("AGEHA_STATE_DIR", None)
-        else:
-            os.environ["AGEHA_STATE_DIR"] = self._prev_state_dir
+        for k, v in self._prev_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
         self.tmp.cleanup()
+        self.facts.cleanup()
 
     def raw(self):
         return sqlite3.connect(str(self.db), timeout=10)
@@ -554,6 +572,70 @@ class ProcessIdentityTest(Base):
         with mock.patch.object(Path, "read_bytes", return_value=zombie):
             self.assertTrue(chatlog._process_is_gone(pid, 12345))  # a readable zombie is still gone
         self.assertEqual(self.log.view().interrupted, frozenset())
+
+
+class LockingTest(Base):
+    def _start_holder(self, hold_s):
+        ready, go = mp.Event(), mp.Event()
+        holder = mp.Process(target=_hold_lock, args=(str(self.db), ready, hold_s, go))
+        holder.start()
+        self.assertTrue(ready.wait(timeout=30))
+        return holder, go
+
+    def test_a_writer_waits_for_a_lock_held_by_another_process(self):
+        self.log.add_message("you", "before the lock")  # an existing version-1 chat.db
+        holder, go = self._start_holder(2)
+        t0 = time.monotonic()
+        go.set()  # the holder's countdown starts after t0: it releases the lock no earlier than t0 + 2 s
+        self.log.add_message("you", "after the lock")
+        elapsed = time.monotonic() - t0
+        holder.join(timeout=30)
+        self.assertGreaterEqual(elapsed, 1.5)  # it waited: the lock blocks even the setup's user_version read
+        self.assertEqual([m["text"] for m in self.log.view().messages], ["before the lock", "after the lock"])
+        self.assertEqual(holder.exitcode, 0)
+
+    def test_the_busy_timeout_is_the_tunable(self):
+        self.log.add_message("you", "before the lock")
+        tunables.learn("chatlog_busy_timeout_s", 1, "test", samples=5)  # in the temp facts dir
+        holder, go = self._start_holder(4)
+        t0 = time.monotonic()
+        go.set()
+        with self.assertRaises(chatlog.ChatLogError):
+            self.log.add_message("you", "during the lock")
+        elapsed = time.monotonic() - t0
+        holder.join(timeout=30)
+        self.assertGreaterEqual(elapsed, 0.5)  # it waited about the learned 1 s: not 0 ...
+        self.assertLessEqual(elapsed, 3.5)  # ... and not the starting 60 s
+        self.assertEqual(holder.exitcode, 0)
+        self.assertEqual(len(self.log.view().messages), 1)
+
+    def test_the_journal_mode_is_not_changed(self):
+        def mode(path):
+            conn = sqlite3.connect(str(path))  # a fresh connection, opened after ChatLog's call returned
+            try:
+                return conn.execute("PRAGMA journal_mode").fetchone()[0]
+            finally:
+                conn.close()
+
+        # (a) a new file is created in SQLite's default rollback-journal mode
+        self.assertFalse(self.db.exists())
+        self.log.add_message("you", "new file")
+        self.assertEqual(mode(self.db), "delete")
+
+        # (b) an existing file keeps its persistent mode (WAL), schema not yet created
+        with tempfile.TemporaryDirectory() as other:
+            db = Path(other) / "chat.db"
+            conn = sqlite3.connect(str(db))
+            self.assertEqual(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            conn.close()
+            with mock.patch.dict(os.environ, {"AGEHA_STATE_DIR": other}):
+                log = chatlog.ChatLog()
+                log.add_message("you", "wal file")
+                self.assertEqual(mode(db), "wal")
+                self.assertEqual([m["text"] for m in log.view().messages], ["wal file"])
+
+        # (c) the module never issues the pragma
+        self.assertNotIn("journal_mode", Path(chatlog.__file__).read_text().lower())
 
 
 if __name__ == "__main__":

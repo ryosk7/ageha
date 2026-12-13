@@ -26,6 +26,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from agentkit import tunables
+
 SCHEMA_VERSION = 1
 RUNNING, DONE, FAILED, CANCELLED = "running", "done", "failed", "cancelled"
 END_STATES = (DONE, FAILED, CANCELLED)
@@ -150,7 +152,9 @@ class ChatLog:
 
     def _connect(self) -> sqlite3.Connection:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._path), timeout=10, isolation_level=None)
+        # read on every connect, so a learned value takes effect on the next connection (D-0044)
+        timeout = tunables.value("chatlog_busy_timeout_s")
+        conn = sqlite3.connect(str(self._path), timeout=timeout, isolation_level=None)
         try:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA synchronous=FULL")
