@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import errno
+import fnmatch
 import itertools
 import json
 import re
@@ -31,7 +32,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import modelfacts, panes, tracing
+from . import langgraph_env, modelfacts, panes, tracing
 from .registry import Model
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -630,21 +631,38 @@ SECRET_PATHS = ("~/.ssh/**", "~/.aws/**", "~/.gnupg/**", "~/.config/**", "~/.net
                 "**/.env.*", "**/*.env")
 
 
+def _venv_read_paths() -> list[str]:
+    """The LangGraph venv (AGEHA_VENV honoured), as the path langgraph_env.venv_dir() returns. Empty when it is
+    home or an ancestor of home, or lies at or under a location in SECRET_PATHS (a `~/` entry, or a path
+    component matching a `**/` glob entry): those are never readable, so such a venv stays unreadable (the
+    implementer then lacks it, as before)."""
+    v = langgraph_env.venv_dir()
+    home = Path.home()
+    if v == home or home.is_relative_to(v):
+        return []
+    globs = [s.removeprefix("**/") for s in SECRET_PATHS if s.startswith("**/")]
+    places = [home / s.removeprefix("~/").removesuffix("/**") for s in SECRET_PATHS if s.startswith("~/")]
+    if any(v.is_relative_to(p) for p in places) or any(fnmatch.fnmatchcase(c, g) for c in v.parts for g in globs):
+        return []
+    return [str(v)]
+
+
 def sandbox_settings(req: Request) -> dict:
     """Claude Code settings that confine an agent that runs commands (the implementer; a reviewer that probes).
 
     Its commands run in an OS sandbox (bubblewrap): no network, writes only in the working directory and the
-    added directories, no reads under $HOME except those and the toolchains. failIfUnavailable: no sandbox,
-    no run (the default would run unconfined). The Read/Edit tools are outside the sandbox: they may read only
-    the working directories (by default they read anywhere, checked 2026-12-10), with deny rules for credentials
-    and config besides. Why: the implementer runs arbitrary commands (python3, make) chosen by a
-    model that reads untrusted text (specs, code, issue content); one injected instruction could otherwise read
-    keys and send them anywhere (2026-12-10 survey: Claude Code, Codex, Copilot all confine their agents)."""
-    allow = [str(req.cwd), *map(str, req.add_dirs), *TOOLCHAIN_READ]
+    added directories, no reads under $HOME except those, the toolchains and the LangGraph venv (read only, so
+    `make verify` runs its python). failIfUnavailable: no sandbox, no run (the default would run unconfined).
+    The Read/Edit tools are outside the sandbox: they may read only the working directories (by default they
+    read anywhere, checked 2026-12-10), with deny rules for credentials and config besides. Why: the
+    implementer runs arbitrary commands (python3, make) chosen by a model that reads untrusted text (specs,
+    code, issue content); one injected instruction could otherwise read keys and send them anywhere
+    (2026-12-10 survey: Claude Code, Codex, Copilot all confine their agents)."""
+    allow = [str(req.cwd), *map(str, req.add_dirs), *TOOLCHAIN_READ, *_venv_read_paths()]
     return {
         "sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                     "network": {"allowedDomains": []},
-                    "filesystem": {"denyRead": ["~/"], "allowRead": allow}},
+                    "filesystem": {"denyRead": ["~/"], "allowRead": list(dict.fromkeys(allow))}},
         "permissions": {"blockReadsOutsideWorkingDirectories": True,
                         "deny": [f"{tool}({p})" for p in SECRET_PATHS for tool in ("Read", "Edit")]},
     }
