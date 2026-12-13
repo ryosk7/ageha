@@ -52,10 +52,6 @@ def _pinned(role: str, models: dict[str, Model], roles: dict[str, str] | None) -
     if m is None:
         raise NoModel(f"ageha: role {role!r} is pinned to {name!r}, which is unknown or disabled "
                       f"(available: {', '.join(sorted(models)) or 'none'})")
-    missing = {k: (getattr(m, k), v) for k, v in NEEDS[role].items() if getattr(m, k) < v}
-    if missing:
-        why = ", ".join(f"{k}={got} < {need}" for k, (got, need) in missing.items())
-        raise NoModel(f"ageha: role {role!r} is pinned to {name!r}, which does not meet its needs ({why})")
     return m
 
 
@@ -125,8 +121,8 @@ def _merged_needs(role: str, extra: dict[str, int] | None) -> dict[str, int]:
 
 def chief(models: dict[str, Model], roles: dict[str, str] | None = None,
           bot_needs: dict[str, int] | None = None) -> Model:
-    """The chat's chief bot: a pinned roles.chief model (may have egress; must be READ_ONLY and meet both role
-    and bot needs), or else the best local (egress=False) READ_ONLY judge meeting both needs."""
+    """The chat's chief bot: a pinned roles.chief model (may have egress; must be READ_ONLY, whatever its scores:
+    the needs are a prior only, D-0057), or else the best local (egress=False) READ_ONLY judge meeting both needs."""
     _check_roles(roles)
     needs = _merged_needs("chief", bot_needs)
     if roles and "chief" in roles:
@@ -140,10 +136,6 @@ def chief(models: dict[str, Model], roles: dict[str, str] | None = None,
         if m.runtime not in runtimes.READ_ONLY:
             raise NoModel(f"ageha: role 'chief' is pinned to {name!r}: "
                           f"runtime {m.runtime} cannot confine chief to reading the repository")
-        missing = {k: (getattr(m, k), v) for k, v in needs.items() if getattr(m, k) < v}
-        if missing:
-            why = ", ".join(f"{k}={got} < {need}" for k, (got, need) in missing.items())
-            raise NoModel(f"ageha: role 'chief' is pinned to {name!r}, which does not meet its needs ({why})")
         return m
     cands = sorted(
         (m for m in able("chief", models, private=True)
@@ -219,10 +211,10 @@ def team(models: dict[str, Model], roles: dict[str, str] | None = None) -> Team:
         raise NoModel(f"ageha: role 'review' is pinned to {reviewer.name!r}, which is the same model as the "
                       f"implementer {impl.name!r}; a model never reviews its own work")
     architect = pinned["architect"]
-    if architect is not None and architect.name == contract.name:
+    if architect is not None and _same_model(architect, contract):
         raise NoModel(f"ageha: role 'architect' is pinned to {architect.name!r}, which also reviews the spec; "
                       "a model never reviews its own amendment")
-    others = {k: m for k, m in models.items() if k != contract.name}
+    others = {k: m for k, m in models.items() if not _same_model(m, contract)}
     if architect is None and able("architect", others):
         # the architect answers the contract reviewer's findings: another model, of another family if one can,
         # judges its amendments
