@@ -68,7 +68,8 @@
       "trace",
       "hygiene",
       "optimize",
-      "queue"
+      "queue",
+      "priority"
     ]
   },
   "retired": {
