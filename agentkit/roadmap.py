@@ -131,4 +131,5 @@ def prompt_section(r: Roadmap, step_id: str) -> str:
     return (f"ROADMAP {r.name}: {r.goal}\n"
             f"THIS TASK IS STEP {s.id}: {s.title}\nPURPOSE OF THIS STEP: {s.purpose}\n"
             f"Other steps: {others}\n"
-            "Judge the work by this purpose and the goal, not only by the letter of the spec.\n\n")
+            "Judge the work by this purpose and the goal, not only by the letter of the spec: a task serves the "
+            "step when it moves the step forward; it need not complete the step.\n\n")

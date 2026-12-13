@@ -259,7 +259,8 @@ class TaskLoopTest(RepoFixture):
 
     def test_contract_blocking_issue_still_rejects_and_advice_stays_out_of_message(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": [
-            {"kind": "untestable", "criterion": "AC1", "quote": "Add div(a, b).", "detail": "no command verifies it"},
+            {"kind": "untestable", "criterion": "AC1", "quote": "Add div(a, b).", "detail": "no command verifies it",
+             "scenario": "a caller runs the spec's checks and none calls div"},
             {"kind": "advice", "criterion": "AC2", "quote": "", "detail": "ADVICE-ONLY"}]}))
         rc, r = self.run_task()
         self.assertEqual((rc, r["status"]), (4, "escalated"))
@@ -275,7 +276,7 @@ class TaskLoopTest(RepoFixture):
         self.assertEqual(schema["required"], ["agree", "issues"])
         self.assertFalse(schema["additionalProperties"])
         item = schema["properties"]["issues"]["items"]
-        self.assertEqual(item["required"], ["kind", "criterion", "quote", "detail"])
+        self.assertEqual(item["required"], ["kind", "criterion", "quote", "detail", "scenario"])
         self.assertFalse(item["additionalProperties"])
         self.assertEqual(item["properties"]["kind"]["enum"],
                          ["untestable", "contradictory", "missing_for_goal", "unsafe", "decision_conflict", "advice"])
@@ -889,7 +890,8 @@ class DecideConsultTest(unittest.TestCase):
 class SpecRepairTest(RepoFixture):
     """Roadmap lifecycle/S1: the architect amends the spec inside the task; the review converges."""
 
-    ISSUE = {"kind": "untestable", "criterion": "AC1", "quote": "Add div(a, b).", "detail": "no command verifies it"}
+    ISSUE = {"kind": "untestable", "criterion": "AC1", "quote": "Add div(a, b).", "detail": "no command verifies it",
+             "scenario": "a caller runs the spec's checks and none calls div"}
     BODY = "Add div(a, b).\n\n## Acceptance\n- `python3 -c 'import calc; assert calc.div(4, 2) == 2'`\n"
 
     def amend(self, n, body=None, paths=("calc.py", "test_calc.py")):
@@ -1400,10 +1402,17 @@ class ContractNormalizationTest(unittest.TestCase):
 
     def test_untestable_with_criterion_blocks(self):
         r = normalize_contract({"agree": True, "issues": [
-            {"kind": "untestable", "criterion": "AC1", "detail": "no command verifies it"}]})
+            {"kind": "untestable", "criterion": "AC1", "detail": "no command verifies it",
+             "scenario": "a caller runs the checks and none calls div"}]})
         self.assertEqual(r["agree"], False)
         self.assertEqual(r["issues"], ["untestable: AC1: no command verifies it"])
         self.assertEqual(r["advice"], [])
+
+    def test_untestable_with_criterion_but_no_scenario_moves_to_advice(self):
+        r = normalize_contract({"agree": False, "issues": [
+            {"kind": "untestable", "criterion": "AC1", "detail": "no command verifies it"}]})
+        self.assertEqual(r, {"agree": True, "issues": [], "advice": ["untestable: AC1: no command verifies it"],
+                             "findings": []})
 
     def test_untestable_with_whitespace_criterion_moves_to_advice(self):
         r = normalize_contract({"agree": False, "issues": [
@@ -1421,15 +1430,22 @@ class ContractNormalizationTest(unittest.TestCase):
     def test_legacy_string_issue_blocks(self):
         r = normalize_contract({"agree": True, "issues": ["no acceptance criteria"]})
         self.assertEqual(r, {"agree": False, "issues": ["no acceptance criteria"], "advice": [], "findings": [
-            {"kind": "legacy", "criterion": "", "quote": "", "detail": "no acceptance criteria"}]})
+            {"kind": "legacy", "criterion": "", "quote": "", "detail": "no acceptance criteria", "scenario": ""}]})
 
     def test_null_field_renders_as_none_and_blocks(self):
         # a present key with a null value is read with str(x).strip() -> "None" (spec-literal)
         r = normalize_contract({"agree": False, "issues": [
-            {"kind": "untestable", "criterion": None, "detail": None}]})
+            {"kind": "untestable", "criterion": None, "detail": None, "scenario": "a caller sends div(1, 0)"}]})
         self.assertEqual(r["agree"], False)
         self.assertEqual(r["issues"], ["untestable: None: None"])
         self.assertEqual(r["advice"], [])
+
+    def test_null_fields_without_scenario_move_to_advice(self):
+        r = normalize_contract({"agree": False, "issues": [
+            {"kind": "untestable", "criterion": None, "detail": None}]})
+        self.assertEqual(r["agree"], True)
+        self.assertEqual(r["issues"], [])
+        self.assertEqual(r["advice"], ["untestable: None: None"])
 
     def test_absent_fields_render_as_empty_strings(self):
         r = normalize_contract({"agree": True, "issues": [{"kind": "advice"}]})
@@ -1452,8 +1468,10 @@ class ContractNormalizationTest(unittest.TestCase):
 
     def test_a_blocking_issue_must_quote_the_spec_when_the_spec_is_given(self):
         spec = "Add div(a, b) for integers."
-        quoted = {"kind": "untestable", "criterion": "AC1", "quote": "Add  div(a, b)", "detail": "d"}
-        invented = {"kind": "untestable", "criterion": "AC1", "quote": "div handles floats", "detail": "e"}
+        quoted = {"kind": "untestable", "criterion": "AC1", "quote": "Add  div(a, b)", "detail": "d",
+                  "scenario": "s"}
+        invented = {"kind": "untestable", "criterion": "AC1", "quote": "div handles floats", "detail": "e",
+                    "scenario": "s"}
         r = normalize_contract({"issues": [quoted, invented]}, spec_text=spec)
         self.assertEqual(r["issues"], ["untestable: AC1: d"])
         self.assertEqual(r["advice"], ["untestable: AC1: e"])
@@ -1461,9 +1479,10 @@ class ContractNormalizationTest(unittest.TestCase):
 
     def test_a_follow_up_blocks_only_on_text_the_amendment_added(self):
         spec = "Add div(a, b) for integers.\nDivision by zero raises ValueError."
-        old = {"kind": "untestable", "criterion": "AC1", "quote": "Add div(a, b) for integers", "detail": "old"}
+        old = {"kind": "untestable", "criterion": "AC1", "quote": "Add div(a, b) for integers", "detail": "old",
+               "scenario": "s"}
         new = {"kind": "contradictory", "criterion": "AC2", "quote": "Division by zero raises ValueError",
-               "detail": "new"}
+               "detail": "new", "scenario": "s"}
         r = normalize_contract({"issues": [old, new]}, spec_text=spec,
                                added="Division by zero raises ValueError.")
         self.assertEqual(r["issues"], ["contradictory: AC2: new"])

@@ -85,6 +85,10 @@ Use a blocking kind only when a named acceptance criterion or required behaviour
 ("missing_for_goal"), the spec asks for something unsafe ("unsafe"), or the spec contradicts one of the person's
 DECISIONS or does not serve the PURPOSE OF THIS STEP given above ("decision_conflict": "criterion" names the
 decision id or "purpose"); "criterion" quotes or names it.
+For untestable, contradictory and missing_for_goal, "scenario" states a concrete case inside the spec's Goal
+and input domain that a real caller produces (the call or the state, and what goes wrong); a case you have to
+construct (an injected fault, an unusual file layout, a value no caller sends) is advice. Without a scenario
+the issue is advice.
 Everything else, including extra edge cases and wording, is "advice" (non-blocking; it is passed to the
 implementer, which may ignore it).
 A scenario that rests on inputs, sizes or timings the spec lists under "Out of scope", or that falls outside its
@@ -193,8 +197,9 @@ CONTRACT_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
                                                                         "unsafe", "decision_conflict", "advice"]},
                                                       "criterion": {"type": "string"},
                                                       "quote": {"type": "string"},
-                                                      "detail": {"type": "string"}}}}}}
-CONTRACT_SCHEMA["properties"]["issues"]["items"]["required"] = ["kind", "criterion", "quote", "detail"]
+                                                      "detail": {"type": "string"},
+                                                      "scenario": {"type": "string"}}}}}}
+CONTRACT_SCHEMA["properties"]["issues"]["items"]["required"] = ["kind", "criterion", "quote", "detail", "scenario"]
 CONTRACT_PREVIOUS = {"type": "object", "additionalProperties": False, "required": ["id", "status", "evidence"],
                      "properties": {"id": {"type": "string"}, "status": {"enum": ["resolved", "unresolved"]},
                                     "evidence": {"type": "string"}}}
@@ -339,7 +344,9 @@ def review_contract(model: Model, worktree: Path, spec_text: str, log_path: Path
 
 
 def render_issues(findings: list[dict]) -> str:
+    # findings saved by a task from before scenarios existed have no "scenario" key
     return "\n".join(f"{f['id']}. {f['kind']}: {f['criterion']}: {f['detail']} (quote: {f['quote']!r})"
+                     + (f" (scenario: {f['scenario']!r})" if f.get("scenario") else "")
                      for f in findings)
 
 
@@ -426,7 +433,8 @@ def normalize_contract(result: dict, decision_ids: tuple[str, ...] = (), has_roa
     A blocking kind without a named criterion, or an advice kind, becomes non-blocking advice; a bare
     string (legacy shape) still blocks. A decision_conflict blocks only when it names a decision the reviewer
     was given, or "purpose" when the task has a roadmap step. When `spec_text` is given, a blocking issue must
-    quote it verbatim (spec.grounded); on a follow-up pass (`added` is the text the amendment added) it must
+    quote it verbatim (spec.grounded); untestable, contradictory and missing_for_goal also need a
+    non-empty "scenario" (D-0060). On a follow-up pass (`added` is the text the amendment added) it must
     quote that added text. The model's own `agree` is ignored. `findings` holds the blocking issues as dicts."""
     from .spec import grounded
     blocking, advice, findings = [], [], []
@@ -434,19 +442,23 @@ def normalize_contract(result: dict, decision_ids: tuple[str, ...] = (), has_roa
     for item in issues if isinstance(issues, list) else []:
         if isinstance(item, str):
             blocking.append(item)
-            findings.append({"kind": "legacy", "criterion": "", "quote": "", "detail": item})
+            findings.append({"kind": "legacy", "criterion": "", "quote": "", "detail": item, "scenario": ""})
         elif isinstance(item, dict):
             kind, criterion = _issue_field(item, "kind"), _issue_field(item, "criterion")
             detail, quote = _issue_field(item, "detail"), _issue_field(item, "quote")
+            scenario = _issue_field(item, "scenario")
             rendered = f"{kind}: {criterion}: {detail}"
             named = bool(criterion)
             if kind == "decision_conflict":
                 named = criterion in decision_ids or (criterion.lower() == "purpose" and has_roadmap)
+            elif kind in ("untestable", "contradictory", "missing_for_goal"):
+                named = named and bool(scenario)  # D-0060: blocking needs a case a real caller produces
             if spec_text and named and kind != "advice":
                 named = grounded(quote, spec_text if added is None else added)
             if kind != "advice" and named:
                 blocking.append(rendered)
-                findings.append({"kind": kind, "criterion": criterion, "quote": quote, "detail": detail})
+                findings.append({"kind": kind, "criterion": criterion, "quote": quote, "detail": detail,
+                                 "scenario": scenario})
             else:
                 advice.append(rendered)
     return {"agree": not blocking, "issues": blocking, "advice": advice, "findings": findings}
