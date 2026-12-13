@@ -33,7 +33,7 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-from agentkit import events, registry, rexui, store
+from agentkit import events, rexui, store
 from agentkit.store import Task
 from agentkit.text import say
 
@@ -92,20 +92,8 @@ def stepper(steps: list[board.Step], ahead: list[board.Step]) -> Text:
 
 
 def activity(t: Task, since: float | None = None) -> list[board.Action]:
-    """Live actions of every Claude Code model working in the task's worktree, oldest first."""
-    if not t.worktree:
-        return []
-    seen, out = set(), []
-    for m in registry.load().values():
-        cfg = m.config_dir()
-        if not cfg or cfg in seen:
-            continue
-        seen.add(cfg)
-        proj = board.project_dir(cfg, t.worktree)
-        for f in sorted(proj.glob("*.jsonl")) if proj.is_dir() else []:
-            if f.stat().st_mtime >= (since or t.created):
-                out += board.transcript_actions(f, m.family or m.name, t.worktree)
-    return sorted(out, key=lambda a: a.ts)
+    """Live actions of every model working on the task, oldest first (fleet.task_actions)."""
+    return fleet.task_actions(t, since)
 
 
 # ---------------------------------------------------------------- dashboard
@@ -126,7 +114,7 @@ def _running_card(t: Task, now: float) -> Panel:
         if cur.who:
             line.append(say(" ({names})", names=", ".join(cur.who)))
         line.append(f"  {dur(now - cur.start)}", style="grey62")
-        acts = activity(t, since=cur.start)
+        acts = activity(t)  # the task's most recent action across its models, also right after a step starts
         if acts:
             line.append(f"   {acts[-1].who}: {acts[-1].text[:70]}", style="grey70")
         rows.append(Group(Spinner("dots", text=line, style="cyan")))
@@ -205,7 +193,7 @@ def side(tasks: list[Task], now: float | None = None) -> Group:
         parts.append(_line(f"● {t.title}", "bold cyan"))
         cur = steps[-1] if steps else None
         if cur and cur.state == ACTIVE:
-            acts = activity(t, since=cur.start)
+            acts = activity(t)  # the task's most recent action across its models
             doing = f"{cur.name} {dur(now - cur.start)}" + (f"  {acts[-1].who}: {acts[-1].text}" if acts else "")
             parts.append(_line(doing, "grey70", 2))
         parts.append(Text("  ", no_wrap=True, overflow="ellipsis").append_text(stepper(steps, ahead)))
@@ -306,9 +294,9 @@ def _entry_rows(e: fleet.Entry, selected: bool, now: float) -> list[Text]:
     else:
         head = _line(f"{mark}◆ {e.title}", style or "bold magenta")
         doing = e.who
-    acts = fleet.detail(e, rows=1)
-    if acts:
-        doing += f"  {acts[-1].who}: {acts[-1].text}"
+    last = fleet.latest(e)
+    if last:
+        doing += f"  {last.who}: {last.text}"
     return [head, _line(doing, "grey70", 4)]
 
 

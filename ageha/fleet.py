@@ -75,6 +75,36 @@ def _task_transcripts(t: Task, since: float) -> list[Path]:
     return out
 
 
+def _stream_actions(t: Task, since: float) -> list[board.Action]:
+    """The actions in every runtime stream file of the task (logs/*.stream) modified at or after `since`. A file
+    that vanishes between listing and reading (a retry recreates it) is skipped for this read."""
+    logs = t.dir / "logs"
+    out: list[board.Action] = []
+    for f in sorted(logs.glob("*.stream")) if logs.is_dir() else []:
+        try:
+            moved = f.stat().st_mtime
+        except OSError:
+            continue
+        if moved >= since:
+            out += board.stream_actions(f, t.worktree)
+    return out
+
+
+def task_actions(t: Task, since: float | None = None) -> list[board.Action]:
+    """Live actions of every model working on the task, oldest first: its Claude Code transcripts (when it has a
+    worktree) and its runtime stream files, ordered by (ts, seq), stably."""
+    since = since or t.created
+    out: list[board.Action] = []
+    if t.worktree:
+        for who, cfg in _config_dirs():
+            proj = board.project_dir(cfg, t.worktree)
+            for f in sorted(proj.glob("*.jsonl")) if proj.is_dir() else []:
+                if f.stat().st_mtime >= since:
+                    out += board.transcript_actions(f, who, t.worktree)
+    out += _stream_actions(t, since)
+    return sorted(out, key=lambda a: (a.ts, a.seq))
+
+
 def subagents(config_dirs: list[Path], now: float | None = None) -> list[Entry]:
     """Claude Code subagents still working: a meta file not marked finished, a transcript that moved lately."""
     now = now or time.time()
@@ -143,11 +173,21 @@ def entries() -> list[Entry]:
 
 
 def detail(e: Entry, rows: int = 60) -> list[board.Action]:
-    """What the agent did, thought and said lately, oldest first."""
+    """What the agent did, thought and said lately, oldest first. For a task: every model working on it (its
+    transcripts labelled by their config dir, its stream files by their header), from `e.since` on."""
+    if e.kind == "task" and e.task is not None:
+        return [a for a in task_actions(e.task, e.since) if a.ts >= e.since][-rows:]
     acts: list[board.Action] = []
     for f in e.transcripts:
         acts += [a for a in board.transcript_actions(f, e.who, e.worktree) if a.ts >= e.since]
-    return sorted(acts, key=lambda a: a.ts)[-rows:]
+    return sorted(acts, key=lambda a: (a.ts, a.seq))[-rows:]
+
+
+def latest(e: Entry) -> board.Action | None:
+    """The one action a dashboard row shows: for a task, its most recent action across all its models (from the
+    task's start, so a step that has just begun still shows what was done last); otherwise the detail's last."""
+    acts = task_actions(e.task) if e.kind == "task" and e.task is not None else detail(e, rows=1)
+    return acts[-1] if acts else None
 
 
 # ---------------------------------------------------------------- keys
