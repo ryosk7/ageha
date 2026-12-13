@@ -890,19 +890,6 @@ def _round_decide(state: RoundState) -> RoundEnd:
     return RoundEnd(None)
 
 
-def _rounds_phase(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[str, registry.Model],
-                  cast: fit.Team, resume_from: Task | None, budget: int | None, brief: str | None,
-                  context: str, conflicts: list[str]) -> dict:
-    """Graph `rounds` node: implement -> verify -> intent review -> code review -> decide."""
-    state = _round_start(t, spec, repo, scratch, models, cast, resume_from, budget, brief, context, conflicts)
-    while True:
-        # the first part that returns a RoundEnd ends the round; the later parts are not called
-        ended = (_round_implement(state) or _round_verify(state) or _round_intent(state) or _round_review(state)
-                 or _round_decide(state))
-        if ended.result is not None:
-            return ended.result
-
-
 def _finish_phase(t: Task, spec: Spec, outcome: str, stop_reason: str | None, stop_status: str | None,
                   stop_message: str | None) -> dict:
     """Graph `finish` node: merge gate (_finalize), hold, or typed stop (_stop).

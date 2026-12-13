@@ -1,8 +1,11 @@
 """The task pipeline as a LangGraph StateGraph with a per-task SQLite checkpointer (D-0043).
 
-Step S1 (roadmap pipeline-graph/S1): the outer phases of a task run as three nodes in one graph:
-  START -> prepare -> rounds -> finish -> END
-  (on contract rejection: prepare -> END)
+Step S1 (roadmap pipeline-graph/S1): the outer phases of a task run as nodes in one graph.
+Step S2 (roadmap pipeline-graph/S2): one round is split into the nodes implement, verify, intent, review and
+decide; the edges, not a loop, say what follows what:
+  START -> prepare -> implement -> verify -> intent -> review -> decide -> finish -> END
+  (on contract rejection: prepare -> END; a round that goes on to the next one: -> implement; a round that
+  ends the task's rounds: -> finish)
 
 The graph state holds only plain JSON-serialisable data; non-serialisable runtime objects (paths,
 models, cast, live Task reference) travel through `config["configurable"]["runtime"]` and never enter
@@ -17,18 +20,23 @@ import sys
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 if TYPE_CHECKING:
     from langchain_core.runnables import RunnableConfig
 
-from . import fit, langgraph_env, registry, spec as specmod, store, task as taskmod
+from . import fit, langgraph_env, registry, spec as specmod, store, task as taskmod, tunables
 from .store import Task
 
 langgraph_env.disable_langsmith()
 
 from langgraph.checkpoint.sqlite import SqliteSaver  # noqa: E402
 from langgraph.graph import END, START, StateGraph  # noqa: E402
+
+
+# What a round node's part returned: None (on to the round's next part), RoundEnd(result=None) (the next
+# round) or RoundEnd(result=r) (the rounds end with r).
+Step = Literal["next_part", "next_round", "end"]
 
 
 class TaskState(TypedDict, total=False):
@@ -41,6 +49,7 @@ class TaskState(TypedDict, total=False):
     stop_message: str | None
     exit_code: int | None
     resume_task_id: str | None
+    step: Step
 
 
 @dataclass
@@ -57,6 +66,7 @@ class Runtime:
     brief: str | None = None
     context: str = ""
     on_start: Callable[[], None] | None = None
+    round: taskmod.RoundState | None = None
 
 
 class TolerantSaver(SqliteSaver):
@@ -128,15 +138,31 @@ def _node_prepare(state: TaskState, config: RunnableConfig) -> dict:
     return {"outcome": "ready", "conflicts": conflicts}
 
 
-def _node_rounds(state: TaskState, config: RunnableConfig) -> dict:
+def _step_update(ended: taskmod.RoundEnd | None) -> dict:
+    if ended is None:
+        return {"step": "next_part"}
+    if ended.result is None:
+        return {"step": "next_round"}
+    return {"step": "end", **ended.result}
+
+
+def _node_implement(state: TaskState, config: RunnableConfig) -> dict:
     rt = _runtime(config)
-    t = store.load(state["task_id"])
-    rt.task = t
-    spec = specmod.parse((t.dir / "spec.md").read_text())
-    return taskmod._rounds_phase(
-        t, spec, rt.repo, rt.scratch, rt.models, rt.cast, rt.resume_from,
-        rt.budget, rt.brief, rt.context, list(state.get("conflicts") or ()),
-    )
+    if rt.round is None:
+        t = store.load(state["task_id"])
+        rt.task = t
+        spec = specmod.parse((t.dir / "spec.md").read_text())
+        rt.round = taskmod._round_start(
+            t, spec, rt.repo, rt.scratch, rt.models, rt.cast, rt.resume_from,
+            rt.budget, rt.brief, rt.context, list(state.get("conflicts") or ()),
+        )
+    return _step_update(taskmod._round_implement(rt.round))
+
+
+def _round_node(part: Callable[[taskmod.RoundState], taskmod.RoundEnd | None]) -> Callable[..., dict]:
+    def node(state: TaskState, config: RunnableConfig) -> dict:
+        return _step_update(part(_runtime(config).round))
+    return node
 
 
 def _node_finish(state: TaskState, config: RunnableConfig) -> dict:
@@ -153,16 +179,44 @@ def _node_finish(state: TaskState, config: RunnableConfig) -> dict:
 def _route_after_prepare(state: TaskState) -> str:
     outcome = state.get("outcome")
     if outcome == "ready":
-        return "rounds"
+        return "implement"
     if outcome == "contract_rejected":
         return END
     raise ValueError(f"unexpected prepare outcome: {outcome!r}")
 
 
-def _route_after_rounds(state: TaskState) -> str:
-    if state.get("outcome") in ("merge", "hold", "stop"):
-        return "finish"
-    raise ValueError(f"unexpected rounds outcome: {state.get('outcome')!r}")
+# Each round node's edges: the steps its `_round_*` function can return, and the node each leads to. A step
+# the function cannot return has no edge (`_round_review` only returns None; `_round_decide` always ends the
+# round).
+ROUND_EDGES: dict[str, dict[str, str]] = {
+    "implement": {"next_part": "verify", "next_round": "implement", "end": "finish"},
+    "verify": {"next_part": "intent", "next_round": "implement", "end": "finish"},
+    "intent": {"next_part": "review", "next_round": "implement", "end": "finish"},
+    "review": {"next_part": "decide"},
+    "decide": {"next_round": "implement", "end": "finish"},
+}
+
+ROUND_NODES: dict[str, Callable[..., dict]] = {
+    "implement": _node_implement,
+    "verify": _round_node(taskmod._round_verify),
+    "intent": _round_node(taskmod._round_intent),
+    "review": _round_node(taskmod._round_review),
+    "decide": _round_node(taskmod._round_decide),
+}
+
+
+def _step_router(node: str) -> Callable[[TaskState], str]:
+    row = ROUND_EDGES[node]
+
+    def route(state: TaskState) -> str:
+        step = state.get("step")
+        if step in row:
+            return step
+        raise ValueError(f"unexpected step after {node}: {step!r}")
+    return route
+
+
+ROUND_ROUTES: dict[str, Callable[[TaskState], str]] = {node: _step_router(node) for node in ROUND_EDGES}
 
 
 def build(checkpointer):
@@ -170,11 +224,13 @@ def build(checkpointer):
     langgraph_env.disable_langsmith()
     g = StateGraph(TaskState)
     g.add_node("prepare", _node_prepare)
-    g.add_node("rounds", _node_rounds)
+    for name, node in ROUND_NODES.items():
+        g.add_node(name, node)
     g.add_node("finish", _node_finish)
     g.add_edge(START, "prepare")
-    g.add_conditional_edges("prepare", _route_after_prepare, {"rounds": "rounds", END: END})
-    g.add_conditional_edges("rounds", _route_after_rounds, {"finish": "finish"})
+    g.add_conditional_edges("prepare", _route_after_prepare, {"implement": "implement", END: END})
+    for name, row in ROUND_EDGES.items():
+        g.add_conditional_edges(name, ROUND_ROUTES[name], row)
     g.add_edge("finish", END)
     return g.compile(checkpointer=checkpointer)
 
@@ -186,5 +242,9 @@ def run_task(rt: Runtime, db_path: Path) -> dict:
             rt.on_start = saver.mark_started
         app = build(saver)
         initial: TaskState = {"task_id": rt.task.id, "resumed_from": rt.task.resumed_from}
-        config = {"configurable": {"thread_id": rt.task.id, "runtime": rt}}
+        # every legitimate run fits: each round node once a round, up to the round rail's top value of rounds per
+        # spec revision and the redesign rail's top value of redesigns, plus prepare, finish and one spare
+        rounds = tunables.REGISTRY["round_rail"].rail[1] * (tunables.REGISTRY["redesign_rail"].rail[1] + 1)
+        config = {"configurable": {"thread_id": rt.task.id, "runtime": rt},
+                  "recursion_limit": len(ROUND_NODES) * rounds + 3}
         return app.invoke(initial, config, durability="sync")

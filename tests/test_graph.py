@@ -120,7 +120,8 @@ class GraphCheckpointTest(RepoFixture):
             self.assertEqual(cp.config["configurable"]["thread_id"], tid)
             _assert_plain_json_data(self, cp.checkpoint["channel_values"])
             json.dumps(cp.checkpoint["channel_values"])
-        self.assertEqual(_executed_nodes(checkpoints), ["prepare", "rounds", "finish"])
+        self.assertEqual(_executed_nodes(checkpoints),
+                         ["prepare", "implement", "verify", "intent", "review", "decide", "finish"])
 
     def test_contract_rejection_ends_after_prepare(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": ["no acceptance criteria"]}))
@@ -136,6 +137,51 @@ class GraphCheckpointTest(RepoFixture):
             _assert_plain_json_data(self, cp.checkpoint["channel_values"])
             json.dumps(cp.checkpoint["channel_values"])
         self.assertEqual(_executed_nodes(checkpoints), ["prepare"])
+
+
+class RoundGraphShapeTest(unittest.TestCase):
+    """pipeline-graph/S2: the round's parts are nodes; the edges are exactly the results each part can return."""
+
+    def test_compiled_graph_has_exactly_the_round_nodes_and_edges(self):
+        g = graph.build(None).get_graph()
+        self.assertEqual({n for n in g.nodes if n not in ("__start__", "__end__")},
+                         {"prepare", "implement", "verify", "intent", "review", "decide", "finish"})
+        self.assertEqual({(e.source, e.target) for e in g.edges}, {
+            ("__start__", "prepare"), ("prepare", "implement"), ("prepare", "__end__"),
+            ("implement", "verify"), ("implement", "implement"), ("implement", "finish"),
+            ("verify", "intent"), ("verify", "implement"), ("verify", "finish"),
+            ("intent", "review"), ("intent", "implement"), ("intent", "finish"),
+            ("review", "decide"),
+            ("decide", "implement"), ("decide", "finish"),
+            ("finish", "__end__"),
+        })
+
+    def test_round_routes_reject_a_step_outside_their_row(self):
+        outside = {
+            "implement": ["bogus"],
+            "verify": ["bogus"],
+            "intent": ["bogus"],
+            "review": ["bogus", "next_round", "end"],
+            "decide": ["bogus", "next_part"],
+        }
+        self.assertEqual(set(graph.ROUND_ROUTES), set(outside))
+        for node, steps in outside.items():
+            for step in [*steps, None]:
+                with self.subTest(node=node, step=step), self.assertRaises(ValueError):
+                    graph.ROUND_ROUTES[node]({"step": step} if step is not None else {})
+
+    def test_round_routes_pass_the_steps_of_their_row(self):
+        rows = {
+            "implement": {"next_part", "next_round", "end"},
+            "verify": {"next_part", "next_round", "end"},
+            "intent": {"next_part", "next_round", "end"},
+            "review": {"next_part"},
+            "decide": {"next_round", "end"},
+        }
+        for node, steps in rows.items():
+            for step in steps:
+                with self.subTest(node=node, step=step):
+                    self.assertEqual(graph.ROUND_ROUTES[node]({"step": step}), step)
 
 
 class EventSequenceParityTest(RepoFixture):
@@ -335,11 +381,13 @@ class CheckpointFailureTest(RepoFixture):
     def test_checkpoint_write_failure_after_prepare_still_merges_with_one_stderr_line(self):
         self._assert_mid_run_write_failure_tolerated(1, sqlite3.OperationalError("disk full after prepare"))
 
+    # checkpoint steps of a one-round merge: 1 prepare, 2 implement, 3 verify, 4 intent, 5 review, 6 decide,
+    # 7 finish; "after rounds" is after the round's last node
     def test_checkpoint_write_failure_after_rounds_still_merges_with_one_stderr_line(self):
-        self._assert_mid_run_write_failure_tolerated(2, sqlite3.OperationalError("disk full after rounds"))
+        self._assert_mid_run_write_failure_tolerated(6, sqlite3.OperationalError("disk full after rounds"))
 
     def test_checkpoint_write_failure_after_finish_leaves_merged_outcome_with_one_stderr_line(self):
-        self._assert_mid_run_write_failure_tolerated(3, sqlite3.OperationalError("disk full after finish"))
+        self._assert_mid_run_write_failure_tolerated(7, sqlite3.OperationalError("disk full after finish"))
 
     def test_checkpoint_oserror_after_prepare_is_also_tolerated(self):
         self._assert_mid_run_write_failure_tolerated(1, OSError("read-only filesystem"))
