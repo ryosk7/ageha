@@ -386,6 +386,13 @@ def _cast_names(cast: fit.Team) -> dict[str, str | None]:
     return {f: _name(getattr(cast, f)) for f in ROLE_FIELDS}
 
 
+def _below_prior(cast: fit.Team) -> list[str]:
+    """The roles (PIN_KEY order) whose cast model scores below the role's needs on some trait. Unpinned roles of a
+    fit.team cast are chosen among models meeting the needs, so such a role can only be there by a pin (D-0057)."""
+    return [role for f, role in PIN_KEY.items() if (m := getattr(cast, f)) is not None
+            and any(getattr(m, k) < v for k, v in fit.NEEDS[role].items())]
+
+
 def _queued_cast(entry: str) -> fit.Team:
     """The cast a queued entry was admitted with (queue.fill), taken as pins. When it cannot be had any more (a
     reserved model went to rest), the entry fails with `cast_changed` before any task record is written."""
@@ -512,7 +519,8 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
             print(f"[agent-task] could not attach task {t.id} to queue entry {entry}: {e}", file=sys.stderr)
     start = base_sha
     events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
-                  spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start)
+                  spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start,
+                  cast=t.team, below_prior=_below_prior(cast))
     if spent or size:
         events.append(t.id, "budget_override", spent="; ".join(filter(None, [spent, *size])),
                       reason=over_budget.strip())

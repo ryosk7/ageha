@@ -366,8 +366,7 @@ class ChiefAnswerTest(ChiefFixture):
         self.assertEqual(_flag_values(self._argv(1), "--tools"), ["Read,Grep,Glob"])
 
         _write_chief_bot(self.settings_dir, needs={"tool_use": 3})
-        with self.assertRaises(chief.Unavailable):
-            chief.resolve()
+        self.assertEqual(chief.resolve().model.name, "local_alt")  # a pin takes its model whatever its scores
 
         _write_chief_bot(self.settings_dir)
         self.ov_path.unlink(missing_ok=True)
