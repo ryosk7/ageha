@@ -128,8 +128,11 @@ def _write_state(path: Path, scope: str, limit: int, successes: int) -> None:
         raise
 
 
-def _append_audit(path: Path, scope: str, old: int, new: int, reason: str) -> None:
-    rec = {"time": _now_wall(), "scope": scope, "old": old, "new": new, "reason": reason}
+def _append_audit(
+    path: Path, scope: str, old: int, new: int, reason: str, successes: int, growth_successes: int, decrease: float
+) -> None:
+    rec = {"time": _now_wall(), "scope": scope, "old": old, "new": new, "reason": reason, "successes": successes,
+           "growth_successes": growth_successes, "decrease": decrease}
     line = (json.dumps(rec, ensure_ascii=True) + "\n").encode("ascii")
     with path.open("ab+") as f:
         size = f.seek(0, os.SEEK_END)
@@ -308,7 +311,9 @@ def _acquire_slot(scope: str, start_limit: int, timeout_s: float) -> tuple[Grant
                     if limit > max_limit:
                         old, limit = limit, max_limit
                         _write_state(state_path, scope, limit, successes)
-                        _append_audit(audit_path, scope, old, limit, "max_lowered")
+                        _append_audit(audit_path, scope, old, limit, "max_lowered", successes,
+                                      int(tunables.value("admission_growth_successes")),
+                                      float(tunables.value("admission_decrease")))
 
                 holders = _count_holders(d, digest, cleanup=True)
                 last_limit, last_holders = limit, holders
@@ -373,6 +378,7 @@ def report(scope: str, overflowed_under_load: bool, ok: bool) -> int | None:
 
     lock_f = _acquire_state_lock(scope, lock_path, "ab", modelfacts.FACTS_LOCK_WAIT_S)
     assert lock_f is not None
+    changed = False  # a growth or overflow_under_load row was appended: the learner has something new
     try:
         state = _read_state(state_path, scope)
         if state is None:
@@ -382,31 +388,169 @@ def report(scope: str, overflowed_under_load: bool, ok: bool) -> int | None:
         decrease = float(tunables.value("admission_decrease"))
         growth_successes = int(tunables.value("admission_growth_successes"))
 
+        def audit(old: int, new: int, reason: str, count: int) -> None:
+            _append_audit(audit_path, scope, old, new, reason, count, growth_successes, decrease)
+
         if limit > max_limit:
             old, limit = limit, max_limit
             _write_state(state_path, scope, limit, successes)
-            _append_audit(audit_path, scope, old, limit, "max_lowered")
+            audit(old, limit, "max_lowered", successes)
 
         if overflowed_under_load:
-            old = limit
+            old, counted = limit, successes
             limit = min(max(1, math.floor(limit * decrease)), max_limit)
             successes = 0
             _write_state(state_path, scope, limit, successes)
             if limit != old:
-                _append_audit(audit_path, scope, old, limit, "overflow_under_load")
+                audit(old, limit, "overflow_under_load", counted)
+                changed = True
         elif ok:
             successes += 1
             if limit < max_limit and successes >= growth_successes * limit:
-                old, limit, successes = limit, min(limit + 1, max_limit), 0
+                old, counted = limit, successes
+                limit, successes = min(limit + 1, max_limit), 0
                 _write_state(state_path, scope, limit, successes)
                 if limit != old:
-                    _append_audit(audit_path, scope, old, limit, "growth")
+                    audit(old, limit, "growth", counted)
+                    changed = True
             else:
                 _write_state(state_path, scope, limit, successes)
-
-        return limit
     finally:
         _unlock_and_close(lock_f)
+    if changed:
+        tune()
+    return limit
+
+
+# The learner's step sizes (not tunables): how far one round of evidence moves `admission_decrease` down (the drop
+# was too small) or up (the drop was too large), and how many times `admission_growth_successes` ok reports after a
+# growth count as stable.
+DECREASE_TOO_SMALL_STEP = 0.8
+DECREASE_TOO_LARGE_STEP = 1.1
+STABLE_GROWTH_FACTOR = 2
+
+
+def _audit_rows(text: str) -> list[dict]:
+    rows = []
+    for line in text.split("\n"):
+        try:
+            obj = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if (isinstance(obj, dict) and isinstance(obj.get("reason"), str) and isinstance(obj.get("scope"), str)
+                and _number(obj.get("time")) and type(obj.get("old")) is int and type(obj.get("new")) is int):
+            rows.append(obj)
+    return rows
+
+
+def _number(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _observations(rows: list[dict]) -> dict[str, list[tuple[str, float]]]:
+    """(direction, closing row's time) per tunable from one scope's audit rows in file order. Directions are
+    "down" and "up": the way the evidence says the tunable should move."""
+    obs: dict[str, list[tuple[str, float]]] = {"admission_decrease": [], "admission_growth_successes": []}
+    for i, row in enumerate(rows):
+        if row["reason"] == "overflow_under_load":
+            start = row["old"]
+            for j in range(i + 1, len(rows)):
+                nxt = rows[j]
+                if nxt["reason"] == "overflow_under_load" and j == i + 1:
+                    obs["admission_decrease"].append(("down", nxt["time"]))
+                elif nxt["reason"] == "growth":
+                    if nxt["new"] < start:
+                        continue
+                    obs["admission_decrease"].append(("up", nxt["time"]))
+                break
+        elif row["reason"] == "growth" and i + 1 < len(rows):
+            nxt = rows[i + 1]
+            wanted, seen = row.get("growth_successes"), nxt.get("successes")
+            if type(wanted) is not int or type(seen) is not int:
+                continue
+            if nxt["reason"] == "overflow_under_load" and seen < wanted:
+                obs["admission_growth_successes"].append(("up", nxt["time"]))
+            elif seen >= STABLE_GROWTH_FACTOR * wanted:
+                obs["admission_growth_successes"].append(("down", nxt["time"]))
+    return obs
+
+
+def _watermark(name: str) -> float:
+    entries = tunables.audit(name)
+    at = entries[-1].get("at") if entries else None
+    return float(at) if _number(at) else -math.inf
+
+
+def _clamped(name: str, v: float) -> float:
+    t = tunables.REGISTRY[name]
+    v = min(max(v, t.rail[0]), t.rail[1])
+    return float(round(v)) if t.integer else v
+
+
+def tune() -> None:
+    """Learn `admission_decrease` and `admission_growth_successes` from every scope's audit (D-0044).
+
+    Each observation is consumed by exactly one `tunables.learn` call: only rows closing at or after the tunable's
+    last learned change and before this scan's start count, and every learn is stamped with that start. Learns
+    nothing when its lock or a scope's state lock stays busy, or a scope's audit cannot be read.
+    """
+    d = _dir()
+    if not d.is_dir():
+        return
+    try:
+        tune_f = _acquire_state_lock("tune", d / "tune.lock", "ab", modelfacts.FACTS_LOCK_WAIT_S)
+    except Timeout:
+        return
+    assert tune_f is not None
+    try:
+        t0 = _now_wall()
+        found: dict[str, list[tuple[str, float]]] = {"admission_decrease": [], "admission_growth_successes": []}
+        for audit_path in sorted(d.glob("*.jsonl")):
+            stem = audit_path.stem
+            try:
+                lock_f = _acquire_state_lock(stem, d / f"{stem}.lock", "ab", modelfacts.FACTS_LOCK_WAIT_S)
+            except Timeout:
+                return
+            assert lock_f is not None
+            try:
+                text = audit_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                # An unread scope would leave its observations out of the counts while the learn moves the
+                # watermark past them: learn nothing, so no evidence is lost (as on a lock timeout).
+                return
+            finally:
+                _unlock_and_close(lock_f)
+            by_scope: dict[str, list[dict]] = {}
+            for row in _audit_rows(text):
+                by_scope.setdefault(row["scope"], []).append(row)
+            for rows in by_scope.values():
+                for name, obs in _observations(rows).items():
+                    found[name].extend(obs)
+
+        for name, obs in found.items():
+            mark = _watermark(name)
+            # Half-open [watermark, T0): a row stamped T0 may be appended after its scope was read, so it waits
+            # for the next scan, whose lower bound is this T0.
+            counted = [direction for direction, closed in obs if mark <= closed < t0]
+            down, up = counted.count("down"), counted.count("up")
+            if down == up:
+                continue
+            current = tunables.value(name)
+            if name == "admission_decrease":
+                proposal = current * (DECREASE_TOO_SMALL_STEP if down > up else DECREASE_TOO_LARGE_STEP)
+                evidence = (f"admission audit: {down} drops followed straight by another overflow (drop too small) "
+                            f"vs {up} drops grown back to the limit before them (drop too large)")
+            else:
+                proposal = current + (-1 if down > up else 1)
+                evidence = (f"admission audit: {up} growths followed by an overflow within the growth window "
+                            f"(grew too early) vs {down} growths that stayed stable for "
+                            f"{STABLE_GROWTH_FACTOR}x the window (grew too late)")
+            samples = max(down, up)
+            if samples < tunables.REGISTRY[name].min_samples or _clamped(name, proposal) == current:
+                continue
+            tunables.learn(name, _clamped(name, proposal), evidence, samples, now=t0)
+    finally:
+        _unlock_and_close(tune_f)
 
 
 def holders(scope: str) -> int:
