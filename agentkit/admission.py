@@ -409,6 +409,19 @@ def report(scope: str, overflowed_under_load: bool, ok: bool) -> int | None:
         _unlock_and_close(lock_f)
 
 
+def holders(scope: str) -> int:
+    """Live holders of `scope` now (a caller inside its own `slot` block counts itself); 0 without state."""
+    d = _dir()
+    digest = _digest(scope)
+    lock_f = _acquire_state_lock(scope, d / f"{digest}.lock", "rb", modelfacts.FACTS_LOCK_WAIT_S, missing_ok=True)
+    if lock_f is None:  # no admission dir or no lock file for the scope
+        return 0
+    try:
+        return _count_holders(d, digest, cleanup=False)
+    finally:
+        _unlock_and_close(lock_f)
+
+
 def status() -> list[dict]:
     """Per scope with state: scope, effective limit (<= admission_max), live holders, and last_change."""
     d = _dir()

@@ -170,7 +170,32 @@ def cmd_models(argv: list[str]) -> int:
             if s.median_elapsed_s is not None:
                 parts.append(f"median {s.median_elapsed_s:.2f}s")
             print(f"  {sc}: " + ", ".join(parts))
+    _print_admission()
     return 0
+
+
+def _print_admission() -> None:
+    """Per scope with admission state: its limit, live holders and last limit change (agentkit/admission.py)."""
+    import time
+
+    from agentkit import admission
+    try:
+        rows = admission.status()
+    except (admission.Timeout, OSError) as e:
+        print(f"\nAdmission: unavailable ({e})")
+        return
+    if not rows:
+        return
+    print("\nAdmission:")
+    for r in rows:
+        c = r["last_change"]
+        if c is None:
+            change = "none yet"
+        else:
+            at = c.get("time")
+            ago = f", {_age(max(0.0, time.time() - at))} ago" if isinstance(at, (int, float)) else ""
+            change = f"{c.get('old')} → {c.get('new')} ({c.get('reason')}{ago})"
+        print(f"  {r['scope']}: limit {r['limit']}, {r['holders']} holding, last change {change}")
 
 
 def _age(seconds: float) -> str:

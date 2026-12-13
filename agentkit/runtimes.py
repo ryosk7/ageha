@@ -13,6 +13,7 @@ Prompts go on stdin (or, for agy, as the attached -p= value), never as a separat
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import dataclasses
 import errno
 import itertools
@@ -31,7 +32,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import modelfacts, panes, tracing
+from . import admission, modelfacts, panes, tracing
 from .registry import Model
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -336,20 +337,30 @@ def _exec(cmd: list[str], req: Request, env: dict, argv_prompt: list[str] | None
           who: str = "", done: Callable[[], None] | None = None) -> subprocess.CompletedProcess:
     """Runs cmd with the prompt on stdin, or cmd + argv_prompt, streaming its stdout events to the stream file.
     done() is called once, when the child and the reading of its pipes are over (or the spawn failed), before the
-    stream writer is drained: what the call measures ends there."""
+    stream writer is drained: what the call measures ends there. Inside an admitted call (_ADMITTED) the child
+    gets the call's Popen arguments and the drain is left to the call, which drains after releasing its slot."""
     done = done or (lambda: None)
+    admitted = _ADMITTED.get()
     stream = _Stream(req.log.with_suffix(".stream"), who, env)
+
+    def finish() -> None:
+        if admitted is None:
+            stream.finish()
+        else:
+            admitted.drains.append(stream.finish)
+
     args = cmd + (argv_prompt or [])
     try:
         p = subprocess.Popen(args, cwd=req.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, env=env)
+                             stderr=subprocess.PIPE, text=True, env=env,
+                             **(admitted.popen_kwargs if admitted is not None else {}))
     except FileNotFoundError as e:
         done()
-        stream.finish()
+        finish()
         raise AgentError(f"{cmd[0]} is not installed", "unavailable") from e
     except BaseException:  # a Popen failure other than a missing binary (e.g. not executable) still ends the
-        done()  # call's measurement: release the in-flight slot and drain the stream writer before re-raising
-        stream.finish()
+        done()  # call's measurement and drains the stream writer before re-raising
+        finish()
         raise
     out: list[str] = []
     err: list[str] = []
@@ -406,7 +417,7 @@ def _exec(cmd: list[str], req: Request, env: dict, argv_prompt: list[str] | None
         raise
     finally:
         done()
-        stream.finish()
+        finish()
         for t, pipe in zip(threads, (p.stdin, p.stdout, p.stderr)):
             if not t.is_alive():  # a pipe still read by a thread is left to it (closing could block on its lock)
                 with contextlib.suppress(OSError):
@@ -416,42 +427,67 @@ def _exec(cmd: list[str], req: Request, env: dict, argv_prompt: list[str] | None
     return subprocess.CompletedProcess(args, p.returncode, "".join(out), "".join(err))
 
 
-_IN_FLIGHT_LOCK = threading.Lock()
-_IN_FLIGHT: dict[str, int] = {}
+_WARN_LOCK = threading.Lock()
 _RECORD_WARNED = False
 
 
-def _enter_in_flight(scope: str) -> int:
-    """Count this call in flight for `scope`; returns how many other calls to it were in flight."""
-    with _IN_FLIGHT_LOCK:
-        concurrent = _IN_FLIGHT.get(scope, 0)
-        _IN_FLIGHT[scope] = concurrent + 1
-    return concurrent
+@dataclass
+class _Admitted:
+    """What an admitted headless call adds to its _exec: the child's Popen arguments (they keep the slot live in
+    the child) and the stream drains, run by the call after its slot is released. Passed through a context
+    variable so _exec keeps its signature."""
+    popen_kwargs: dict
+    drains: list[Callable[[], None]] = field(default_factory=list)
 
 
-def _leave_in_flight(scope: str) -> None:
-    with _IN_FLIGHT_LOCK:
-        left = _IN_FLIGHT.get(scope, 1) - 1
-        if left <= 0:
-            _IN_FLIGHT.pop(scope, None)
-        else:
-            _IN_FLIGHT[scope] = left
+_ADMITTED: contextvars.ContextVar[_Admitted | None] = contextvars.ContextVar("_ADMITTED", default=None)
 
 
 @contextlib.contextmanager
-def _track_in_flight(scope: str):
-    """Count other in-flight calls to `scope` in this process when a call starts."""
-    concurrent = _enter_in_flight(scope)
+def _admission_slot(scope: str, start_limit: int, timeout_s: float):
+    """Wait for an admission slot in `scope` and yield its Grant, or None when the admission bookkeeping failed
+    and the call goes ahead without a slot. A wait past timeout_s is an AgentError of kind "timeout". An error
+    while releasing the slot is warned about, never raised: it does not replace the call's own outcome."""
+    slots = contextlib.ExitStack()
     try:
-        yield concurrent
+        grant = slots.enter_context(admission.slot(scope, start_limit=start_limit, timeout_s=timeout_s))
+    except admission.Timeout as e:
+        raise AgentError(str(e), "timeout") from e
+    except OSError as e:
+        _warn_record_error(e)
+        grant = None
+    try:
+        yield grant
     finally:
-        _leave_in_flight(scope)
+        try:
+            slots.close()
+        except Exception as e:
+            _warn_record_error(e)
+
+
+def _report(scope: str, grant: admission.Grant | None, obs: modelfacts.Observation | None, ok: bool) -> None:
+    """Report a call's outcome to its admission scope while its slot is still held; never raises. An overflow or
+    rate limit counts as under load when another holder was live at grant time or is live now."""
+    if grant is None:
+        return
+    try:
+        under_load = False
+        if obs is not None and (obs.overflow or obs.rate_limited):
+            under_load = grant.others > 0
+            if not under_load:
+                try:
+                    under_load = admission.holders(scope) - 1 > 0
+                except Exception as e:
+                    _warn_record_error(e)
+        admission.report(scope, overflowed_under_load=under_load, ok=ok)
+    except Exception as e:
+        _warn_record_error(e)
 
 
 def _warn_record_error(err: Exception) -> None:
     global _RECORD_WARNED
     warn = False
-    with _IN_FLIGHT_LOCK:
+    with _WARN_LOCK:
         if not _RECORD_WARNED:
             _RECORD_WARNED = True
             warn = True
@@ -470,15 +506,17 @@ def _record_fact(obs: modelfacts.Observation) -> None:
 
 
 def _parse_and_record(parser_name: str, scope: str, model_id: str, outcome: modelfacts.Outcome,
-                      stdout: str, concurrent: int, *, ok: bool) -> None:
+                      stdout: str, concurrent: int, *, ok: bool) -> modelfacts.Observation | None:
+    """Parse and record one observation; returns it, or None when parsing failed."""
     try:
         parser = getattr(modelfacts, parser_name)
         obs = parser(scope, model_id, outcome, stdout, at=time.time(), concurrent=concurrent)
         obs = dataclasses.replace(obs, ok=ok)
     except Exception as e:
         _warn_record_error(e)
-        return
+        return None
     _record_fact(obs)
+    return obs
 
 
 def _as_text(v: str | bytes | None) -> str:
@@ -557,14 +595,48 @@ def _private_in_place(path: Path, err: PermissionError) -> int:
     return fd
 
 
+def _spawnable(command: str, cwd: Path, env: dict) -> bool:
+    """Whether Popen(cwd=cwd, env=env) could execute `command`: a path is taken relative to cwd, a bare name is
+    looked up on env's PATH, whose relative entries are relative to cwd too (the child resolves after chdir)."""
+    def executable(p: str) -> bool:
+        return os.path.isfile(p) and os.access(p, os.X_OK)
+
+    if os.sep in command:
+        return executable(os.path.join(cwd, command))
+    # each entry is checked on its own: joining them into one PATH string would split a cwd that has a colon
+    return any(executable(os.path.join(cwd, d, command)) for d in os.get_exec_path(env))
+
+
 def _run_cli(model: Model, cmd: list[str], req: Request, env: dict, parser_name: str,
              parse_reply: Callable[[subprocess.CompletedProcess], Reply],
              argv_prompt: list[str] | None = None) -> Reply:
-    """Run a headless CLI adapter and record one observation if the process started."""
+    """Run a headless CLI adapter in an admission slot of its scope and record one observation if the process
+    started. The call reports to its scope before releasing the slot, and drains its stream writer after. A CLI
+    that cannot be found or executed reaches no endpoint: its spawn fails as before, without taking a slot."""
     sc = modelfacts.scope(model)
+    admitted = _Admitted({})
+    runnable = _spawnable(cmd[0], req.cwd, env)
+    try:
+        with (_admission_slot(sc, model.concurrency, req.timeout_s) if runnable
+              else contextlib.nullcontext()) as grant:
+            if grant is not None:
+                admitted.popen_kwargs = admission.child_kwargs(grant)
+            token = _ADMITTED.set(admitted)
+            try:
+                return _run_admitted(model, cmd, req, env, parser_name, parse_reply, argv_prompt, sc, grant)
+            finally:
+                _ADMITTED.reset(token)
+    finally:
+        for drain in admitted.drains:
+            drain()
+
+
+def _run_admitted(model: Model, cmd: list[str], req: Request, env: dict, parser_name: str,
+                  parse_reply: Callable[[subprocess.CompletedProcess], Reply], argv_prompt: list[str] | None,
+                  sc: str, grant: admission.Grant | None) -> Reply:
     model_id = model.model_id or ""
+    concurrent = grant.others if grant is not None else 0
     timed_out_err: AgentError | None = None
-    concurrent = _enter_in_flight(sc)
     t0 = time.monotonic()
     ended: list[float] = []
 
@@ -572,35 +644,40 @@ def _run_cli(model: Model, cmd: list[str], req: Request, env: dict, parser_name:
         """The end of what this call measures (before its stream writer drains); later calls do nothing."""
         if not ended:
             ended.append(time.monotonic() - t0)
-            _leave_in_flight(sc)
 
-    try:
-        p = _exec(cmd, req, env, argv_prompt=argv_prompt, who=model.name, done=done)
-    except AgentError as err:
-        if err.kind != "timeout":
-            raise
-        timed_out_err = err
-    finally:
-        done()  # only if _exec did not call it
-    elapsed = ended[0]
-    if timed_out_err is not None:
-        cause = timed_out_err.__cause__
-        stdout = _as_text(cause.stdout) if isinstance(cause, subprocess.TimeoutExpired) else ""
-        stderr = _as_text(cause.stderr) if isinstance(cause, subprocess.TimeoutExpired) else ""
-        outcome = modelfacts.Outcome(exit_code=None, timed_out=True, elapsed_s=elapsed, stderr=stderr)
-        _parse_and_record(parser_name, sc, model_id, outcome, _facts_stdout(parser_name, stdout), concurrent, ok=False)
-        raise timed_out_err
-    outcome = modelfacts.Outcome(exit_code=p.returncode, timed_out=False, elapsed_s=elapsed, stderr=p.stderr)
+    obs: modelfacts.Observation | None = None
     ok = False
     try:
-        # Written here (not in _exec) so a log-write error still records the started CLI call; cmd omits argv_prompt.
-        req.log.parent.mkdir(parents=True, exist_ok=True)
-        _write_log(req.log, f"$ {' '.join(cmd)}\n--- prompt\n{req.prompt}\n--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}")
-        reply = parse_reply(p)
-        ok = True
-        return reply
+        try:
+            p = _exec(cmd, req, env, argv_prompt=argv_prompt, who=model.name, done=done)
+        except AgentError as err:
+            if err.kind != "timeout":
+                raise
+            timed_out_err = err
+        finally:
+            done()  # only if _exec did not call it
+        elapsed = ended[0]
+        if timed_out_err is not None:
+            cause = timed_out_err.__cause__
+            stdout = _as_text(cause.stdout) if isinstance(cause, subprocess.TimeoutExpired) else ""
+            stderr = _as_text(cause.stderr) if isinstance(cause, subprocess.TimeoutExpired) else ""
+            outcome = modelfacts.Outcome(exit_code=None, timed_out=True, elapsed_s=elapsed, stderr=stderr)
+            obs = _parse_and_record(parser_name, sc, model_id, outcome, _facts_stdout(parser_name, stdout),
+                                    concurrent, ok=False)
+            raise timed_out_err
+        outcome = modelfacts.Outcome(exit_code=p.returncode, timed_out=False, elapsed_s=elapsed, stderr=p.stderr)
+        try:
+            # Written here (not in _exec) so a log-write error still records the started CLI call; cmd omits argv_prompt.
+            req.log.parent.mkdir(parents=True, exist_ok=True)
+            _write_log(req.log, f"$ {' '.join(cmd)}\n--- prompt\n{req.prompt}\n--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}")
+            reply = parse_reply(p)
+            ok = True
+            return reply
+        finally:
+            obs = _parse_and_record(parser_name, sc, model_id, outcome, _facts_stdout(parser_name, p.stdout),
+                                    concurrent, ok=ok)
     finally:
-        _parse_and_record(parser_name, sc, model_id, outcome, _facts_stdout(parser_name, p.stdout), concurrent, ok=ok)
+        _report(sc, grant, obs, ok)
 
 
 # ---------------------------------------------------------------- claude-code
@@ -794,15 +871,15 @@ def claude_code_pane(model: Model, req: Request) -> Reply:
         return block
 
     host = panes.Host(open=_open, alive=orig_pane.alive)
-    started = time.time()
-    handed = False
-    ok = False
-    in_tok: int | None = None
-    out_tok: int | None = None
-    elapsed = 0.0
-    concurrent = 0
-    try:
-        with _track_in_flight(sc) as concurrent:
+    with _admission_slot(sc, model.concurrency, req.timeout_s) as grant:
+        started = time.time()
+        handed = False
+        ok = False
+        in_tok: int | None = None
+        out_tok: int | None = None
+        elapsed = 0.0
+        concurrent = grant.others if grant is not None else 0
+        try:
             t0 = time.monotonic()
             try:
                 record = panes.run(cmd, env, req.cwd, done, host, req.timeout_s,
@@ -818,27 +895,28 @@ def claude_code_pane(model: Model, req: Request) -> Reply:
                 raise
             finally:
                 elapsed = time.monotonic() - t0
-        handed = True
-        with req.log.open("a") as f:
-            f.write(json.dumps(record, ensure_ascii=False) + "\n")
-        usage = panes.usage(Path(record.get("transcript_path") or "/nonexistent"), since=started)
-        toks = usage.get("usage") if isinstance(usage, dict) else None
-        if isinstance(toks, dict):
-            if type(toks.get("input_tokens")) is int:
-                in_tok = toks["input_tokens"]
-            if type(toks.get("output_tokens")) is int:
-                out_tok = toks["output_tokens"]
-        tracing.annotate(**tracing.usage_attrs(usage), **tracing.metadata(agent_session=record.get("session_id")))
-        reply = Reply(record.get("session_id"), record.get("last_assistant_message") or "", None, str(req.log), usage)
-        ok = True
-        return reply
-    finally:
-        if handed:
-            _record_fact(modelfacts.Observation(
-                scope=sc, at=time.time(), ok=ok, input_tokens=in_tok, output_tokens=out_tok,
-                elapsed_s=elapsed, stated_context_window=None, stated_max_output_tokens=None,
-                overflow=False, error_n_ctx=None, error_prompt_tokens=None, rate_limited=False,
-                concurrent=concurrent))
+            handed = True
+            with req.log.open("a") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+            usage = panes.usage(Path(record.get("transcript_path") or "/nonexistent"), since=started)
+            toks = usage.get("usage") if isinstance(usage, dict) else None
+            if isinstance(toks, dict):
+                if type(toks.get("input_tokens")) is int:
+                    in_tok = toks["input_tokens"]
+                if type(toks.get("output_tokens")) is int:
+                    out_tok = toks["output_tokens"]
+            tracing.annotate(**tracing.usage_attrs(usage), **tracing.metadata(agent_session=record.get("session_id")))
+            reply = Reply(record.get("session_id"), record.get("last_assistant_message") or "", None, str(req.log), usage)
+            ok = True
+            return reply
+        finally:
+            if handed:
+                _record_fact(modelfacts.Observation(
+                    scope=sc, at=time.time(), ok=ok, input_tokens=in_tok, output_tokens=out_tok,
+                    elapsed_s=elapsed, stated_context_window=None, stated_max_output_tokens=None,
+                    overflow=False, error_n_ctx=None, error_prompt_tokens=None, rate_limited=False,
+                    concurrent=concurrent))
+                _report(sc, grant, None, ok)  # a pane shows no overflow or rate limit
 
 
 # ---------------------------------------------------------------- codex-cli
