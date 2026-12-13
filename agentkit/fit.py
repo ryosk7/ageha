@@ -189,13 +189,35 @@ class Team:  # mutable: a task re-casts a role in place when its model becomes u
     architect: Model | None = None  # amends the spec inside the task (lifecycle/S1); None: no model can
 
 
+def _same_model(a: Model, b: Model) -> bool:
+    """One model behind two profiles counts once: same name, or the same explicit model on the same runtime and
+    endpoint (an unset model_id is the runtime's default, which ageha cannot see: the name alone decides)."""
+    return a.name == b.name or (bool(a.model_id)
+                                and (a.runtime, a.endpoint, a.model_id) == (b.runtime, b.endpoint, b.model_id))
+
+
 def team(models: dict[str, Model], roles: dict[str, str] | None = None) -> Team:
     """The pipeline's cast for one task. Explicit role pins win; unpinned roles are derived from traits
     (the reviewer avoids the implementer's family: shared blind spots)."""
     pinned = _resolve_pins(models, roles)
-    impl = pinned["implement"] or implementer(models)
+    impl = pinned["implement"]
+    if impl is None:
+        # a model never reviews its own work: take the first implementer that leaves another model able to review
+        pool = {k: m for k, m in models.items() if pinned["review"] is None or not _same_model(m, pinned["review"])}
+        impl = implementer(pool)
+        while pinned["review"] is None and not able("review", {k: m for k, m in models.items()
+                                                              if not _same_model(m, impl)}):
+            del pool[impl.name]
+            if not able("implement", pool):
+                raise NoModel(f"ageha: no model can take the role review (needs {NEEDS['review']}) besides the "
+                              "implementer; a model never reviews its own work")
+            impl = implementer(pool)
     contract = pinned["contract"] or judge("contract", models)
-    reviewer = pinned["review"] or judge("review", models, avoid_family=impl.family)
+    reviewer = pinned["review"] or judge("review", {k: m for k, m in models.items() if not _same_model(m, impl)},
+                                            avoid_family=impl.family)
+    if _same_model(reviewer, impl):
+        raise NoModel(f"ageha: role 'review' is pinned to {reviewer.name!r}, which is the same model as the "
+                      f"implementer {impl.name!r}; a model never reviews its own work")
     architect = pinned["architect"]
     if architect is not None and architect.name == contract.name:
         raise NoModel(f"ageha: role 'architect' is pinned to {architect.name!r}, which also reviews the spec; "
