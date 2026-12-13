@@ -42,6 +42,8 @@ _ALL = (
     Tunable("max_running_tasks", 8, (1, 64), "tasks running at once that the queue keeps (agentkit/queue.py), "
             "against the machine's load and the tasks' outcomes"),
     Tunable("agent_timeout_s", 3600, (300, 6 * 3600), "wall time of agent calls that finished"),
+    Tunable("priority_daily_s", 86400, (3600, 7 * 86400), "a priority review is due when the last one is older "
+            "than this"),
     # the size of one task's spec (agentkit/spec.py size_problems; roadmap team/S5)
     Tunable("spec_max_guarantees", 12, (3, 60), "guarantees of the specs whose contract review converged"),
     Tunable("spec_max_lines", 160, (40, 1000), "body lines of the specs whose contract review converged"),
