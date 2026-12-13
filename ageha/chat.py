@@ -1,6 +1,6 @@
 """Minimal line-based chat screen over the shared chat log (roadmap chat/S2).
 
-Reads and writes messages in `ageha/chatlog.py`, handles slash commands (`/help`, `/tasks`, `/team`, `/approve`,
+Reads and writes messages in `ageha/chatlog.py`, handles slash commands (`/help`, `/tasks`, `/team`, `/doing`, `/approve`,
 `/quit`) itself without ever storing them in the log, and shares the `/approve` loop with `ageha approve`.
 """
 
@@ -18,10 +18,10 @@ import termios
 import threading
 from pathlib import Path
 
-from agentkit import spec
+from agentkit import spec, store
 from agentkit.text import say
 
-from . import approval, chatlog, chief, team, views
+from . import approval, chatlog, chief, fleet, team, views
 
 ROOT = Path(__file__).resolve().parent.parent
 AGEHA_BIN = ROOT / "bin" / "ageha"
@@ -34,6 +34,7 @@ HELP_TEXT = (
     "  /help          show this help\n"
     "  /tasks         list tasks waiting for approval\n"
     "  /team          every agent's state (working, waiting, owes, resting, idle)\n"
+    "  /doing         show what each running task's models are doing\n"
     "  /approve [ID]  review and approve waiting changes\n"
     "  /run ID        start the pipeline on a spec chief saved\n"
     "  /quit          exit the chat"
@@ -215,6 +216,28 @@ def _handle_run(args: list[str], *, log: chatlog.ChatLog, start_dir: Path, strea
               file=stream, flush=True)
 
 
+def _printable(value: object) -> str:
+    """Text safe to print to a terminal: each non-printable character (controls such as ESC, format characters)
+    becomes `?`; every other character, non-ASCII included, is kept."""
+    return "".join(c if c.isprintable() else "?" for c in str(value))
+
+
+def _doing_lines() -> list[str]:
+    """What each running task's models are doing: per task (oldest first) its title, then each model's latest
+    action, ordered by that action's (ts, seq). Raises what the readers raise."""
+    running = [t for t in sorted(store.all_tasks(), key=lambda t: t.created)
+               if t.status.value == "running" and store.pid_alive(t.pid)]
+    if not running:
+        return [say("No tasks are running.")]
+    lines: list[str] = []
+    for t in running:
+        lines.append(f"{_printable(t.id)}  {_printable(t.title)}")
+        latest = {a.who: a for a in fleet.task_actions(t)}
+        acts = sorted(latest.values(), key=lambda a: (a.ts, a.seq))
+        lines += [f"  {_printable(a.who)}: {_printable(a.text)}" for a in acts] or ["  " + say("No activity yet.")]
+    return lines
+
+
 def _handle_command(cmd: str, args: list[str], *, log: chatlog.ChatLog, start_dir: Path,
                     input_fn, stream, tty_fd: int | None = None) -> None:
     if cmd == "/help":
@@ -256,6 +279,22 @@ def _handle_command(cmd: str, args: list[str], *, log: chatlog.ChatLog, start_di
             print(say("Could not read the team: {error}", error=exc), file=stream, flush=True)
             return
         for line in team.lines(rows):
+            print(line, file=stream, flush=True)
+        return
+    if cmd == "/doing":
+        if args:
+            print(say("Usage: /doing"), file=stream, flush=True)
+            return
+        try:
+            lines = _doing_lines()
+        except KeyboardInterrupt:
+            _flush_input(tty_fd)
+            print(say("Cancelled."), file=stream, flush=True)
+            return
+        except Exception as exc:
+            print(say("Could not read activity: {error}", error=_printable(exc)), file=stream, flush=True)
+            return
+        for line in lines:
             print(line, file=stream, flush=True)
         return
     if cmd == "/approve":
