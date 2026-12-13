@@ -1298,5 +1298,314 @@ class ModelsAdmissionSectionTest(unittest.TestCase):
             self.assertIn(f"Admission: unavailable ({failure})", out)
 
 
+class TuneTest(unittest.TestCase):
+    """The admission tunables are learned from each scope's audit (models/S3, D-0044)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.clock = [1000.0]
+
+        def tick() -> float:
+            self.clock[0] += 1.0
+            return self.clock[0]
+
+        wall = mock.patch.object(admission, "_now_wall", side_effect=tick)
+        wall.start()
+        self.addCleanup(wall.stop)
+
+    def _dir(self) -> Path:
+        return Path(self.tmp.name) / "admission"
+
+    def _audit_lines(self, scope: str) -> list[dict]:
+        p = self._dir() / f"{admission._digest(scope)}.jsonl"
+        return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line]
+
+    def _write(self, scope: str, rows: list[tuple]) -> None:
+        """Append audit rows (reason, old, new[, successes, growth_successes]) with increasing times."""
+        self._dir().mkdir(parents=True, exist_ok=True)
+        with (self._dir() / f"{admission._digest(scope)}.jsonl").open("a", encoding="utf-8") as f:
+            for reason, old, new, *rest in rows:
+                self.clock[0] += 1.0
+                rec = {"time": self.clock[0], "scope": scope, "old": old, "new": new, "reason": reason}
+                if rest:
+                    rec.update(successes=rest[0], growth_successes=rest[1], decrease=0.5)
+                f.write(json.dumps(rec) + "\n")
+
+    @staticmethod
+    def _too_small(n: int) -> list[tuple]:
+        """n observations of a drop that was too small: a drop followed straight by another one, n times."""
+        rows: list[tuple] = []
+        for _ in range(n):
+            rows += [("overflow_under_load", 8, 4), ("overflow_under_load", 4, 2), ("max_lowered", 2, 1)]
+        return rows
+
+    # ------------------------------------------------------------ the audit rows
+
+    def test_audit_rows_carry_successes_and_the_tunables_in_force(self):
+        scope = "t:rows"
+        with admission.slot(scope, 1, 1.0):
+            pass
+        for _ in range(5):
+            admission.report(scope, False, True)  # 5 ok reports at limit 1: growth to 2
+        admission.report(scope, False, True)
+        admission.report(scope, False, True)
+        tunables.learn("admission_max", 1, "test", samples=5)
+        with admission.slot(scope, 1, 1.0):  # max_lowered 2 -> 1 keeps the counter
+            pass
+        tunables.learn("admission_max", 16, "test", samples=5)
+        admission.report(scope, False, True)
+        admission.report(scope, True, False)  # overflow: 1 -> 1 is no change, so no row
+        rows = self._audit_lines(scope)
+        self.assertEqual([r["reason"] for r in rows], ["growth", "max_lowered"])
+        self.assertEqual((rows[0]["successes"], rows[0]["growth_successes"], rows[0]["decrease"]), (5, 5, 0.5))
+        self.assertEqual(rows[1]["successes"], 2)
+        self.assertTrue({"time", "scope", "old", "new", "reason"} <= set(rows[0]))
+
+        scope = "t:rows2"
+        with admission.slot(scope, 2, 1.0):
+            pass
+        for _ in range(10):
+            admission.report(scope, False, True)  # growth 2 -> 3 after 5 x 2 ok reports
+        admission.report(scope, False, True)
+        admission.report(scope, False, True)
+        tunables.learn("admission_max", 2, "test", samples=5)
+        with admission.slot(scope, 1, 1.0):  # max_lowered 3 -> 2 between the growth and the overflow
+            pass
+        tunables.learn("admission_max", 16, "test", samples=5)
+        admission.report(scope, False, True)
+        tunables.learn("admission_decrease", 0.6, "test", samples=5)
+        admission.report(scope, True, False)  # 2 -> 1
+        rows = self._audit_lines(scope)
+        self.assertEqual([(r["reason"], r["old"], r["new"]) for r in rows],
+                         [("growth", 2, 3), ("max_lowered", 3, 2), ("overflow_under_load", 2, 1)])
+        self.assertEqual([r["successes"] for r in rows], [10, 2, 3])  # max_lowered keeps the counter
+        self.assertEqual(rows[2]["decrease"], 0.6)
+
+    def test_report_tunes_only_after_a_growth_or_overflow_row(self):
+        scope = "t:calls"
+        with admission.slot(scope, 2, 1.0):
+            pass
+        with mock.patch.object(admission, "tune") as tune:
+            admission.report(scope, False, True)
+            admission.report(scope, False, False)
+            self.assertEqual(tune.call_count, 0)
+            admission.report(scope, True, False)  # 2 -> 1
+            self.assertEqual(tune.call_count, 1)
+            admission.report(scope, True, False)  # stays 1: no row
+            self.assertEqual(tune.call_count, 1)
+            for _ in range(5):
+                admission.report(scope, False, True)  # growth 1 -> 2 on the 5th
+            self.assertEqual(tune.call_count, 2)
+
+    # ------------------------------------------------------------ G1, G3, G4
+
+    def test_g1_repeated_drop_then_overflow_moves_decrease_down_within_its_rail(self):
+        self._write("t:g1", self._too_small(5))
+        admission.tune()
+        self.assertAlmostEqual(tunables.value("admission_decrease"), 0.4)
+        (entry,) = tunables.audit("admission_decrease")
+        self.assertEqual(entry["samples"], 5)
+        self.assertIn("5 drops followed straight by another overflow", entry["evidence"])
+        self.assertIn("vs 0 drops grown back", entry["evidence"])
+
+        for _ in range(10):
+            self._write("t:g1", self._too_small(5))
+            admission.tune()
+        lo = tunables.REGISTRY["admission_decrease"].rail[0]
+        self.assertEqual(tunables.value("admission_decrease"), lo)
+        values = [e["new"] for e in tunables.audit("admission_decrease")]
+        self.assertTrue(all(v >= lo for v in values))
+        self.assertEqual(values.count(lo), 1)  # at the rail a clamped proposal equal to the value learns nothing
+
+    def test_a_drop_grown_back_to_the_limit_before_it_moves_decrease_up(self):
+        rows: list[tuple] = []
+        for _ in range(5):
+            rows += [("overflow_under_load", 4, 2), ("growth", 2, 3), ("growth", 3, 4)]
+        self._write("t:up", rows)
+        admission.tune()
+        self.assertAlmostEqual(tunables.value("admission_decrease"), 0.55)
+
+    def test_a_drop_closed_otherwise_is_no_evidence(self):
+        rows: list[tuple] = []
+        for _ in range(5):
+            rows += [("overflow_under_load", 4, 2), ("growth", 2, 3), ("overflow_under_load", 3, 1),
+                     ("max_lowered", 1, 1)]
+        rows += [("overflow_under_load", 8, 4), ("max_lowered", 4, 2)] * 5
+        rows += [("overflow_under_load", 8, 4)]  # still open at the end of the file
+        self._write("t:none", rows)
+        admission.tune()
+        self.assertEqual(tunables.audit("admission_decrease"), [])
+
+    def test_g3_fewer_observations_than_min_samples_learn_nothing_until_they_accumulate(self):
+        self._write("t:g3a", self._too_small(2))
+        self._write("t:g3b", self._too_small(2))  # observations of all scopes count together
+        admission.tune()
+        self.assertEqual(tunables.audit(), [])
+        self.assertEqual(tunables.value("admission_decrease"), 0.5)
+        self._write("t:g3a", self._too_small(1))  # the 4 earlier ones still count: the watermark did not move
+        admission.tune()
+        (entry,) = tunables.audit("admission_decrease")
+        self.assertEqual(entry["samples"], 5)
+
+    def test_a_tie_learns_nothing(self):
+        rows = self._too_small(5)
+        for _ in range(5):
+            rows += [("overflow_under_load", 4, 2), ("growth", 2, 4)]
+        self._write("t:tie", rows)
+        admission.tune()
+        self.assertEqual(tunables.audit(), [])
+
+    def test_g4_the_losing_direction_is_named_and_consumed_with_the_winner(self):
+        rows = self._too_small(6)
+        for _ in range(2):
+            rows += [("overflow_under_load", 4, 2), ("growth", 2, 4)]
+        self._write("t:g4", rows)
+        admission.tune()
+        (entry,) = tunables.audit("admission_decrease")
+        self.assertEqual(entry["samples"], 6)
+        self.assertAlmostEqual(entry["new"], 0.4)
+        self.assertIn("6 drops followed straight", entry["evidence"])
+        self.assertIn("vs 2 drops grown back", entry["evidence"])
+        self.assertEqual(tunables.value("admission_decrease"), entry["new"])
+
+        for _ in range(4):  # 4 new "up" observations: the 2 consumed ones do not make them 6
+            self._write("t:g4", [("overflow_under_load", 4, 2), ("growth", 2, 4)])
+        admission.tune()
+        self.assertEqual(len(tunables.audit("admission_decrease")), 1)
+
+    def test_evidence_is_used_once_and_rows_after_the_scan_start_wait_for_the_next_scan(self):
+        self._write("t:once", self._too_small(5))
+        admission.tune()
+        admission.tune()  # the same observations again: already consumed
+        self.assertEqual(len(tunables.audit("admission_decrease")), 1)
+        t0 = tunables.audit("admission_decrease")[0]["at"]
+
+        # Rows closing after T0 (the scan's start) are left for the next scan.
+        self.clock[0] = t0 + 100.0
+        self._write("t:once", self._too_small(5))
+        self.clock[0] = t0 + 50.0  # the next scan starts before those rows closed
+        admission.tune()
+        self.assertEqual(len(tunables.audit("admission_decrease")), 1)
+        self.clock[0] = t0 + 1000.0
+        admission.tune()
+        entries = tunables.audit("admission_decrease")
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[1]["samples"], 5)
+        self.assertEqual(entries[1]["at"], t0 + 1001.0)
+
+    def test_a_row_stamped_t0_and_appended_after_its_scope_was_read_counts_in_the_next_scan(self):
+        late = "t:late"
+        with admission.slot(late, 8, 1.0):
+            pass
+        admission.report(late, True, False)  # 8 -> 4: an open drop observation
+        self._write("t:early", self._too_small(5))
+        held = self.clock[0] + 10.0
+        orig_rows, appended = admission._audit_rows, []
+
+        def rows_then_close(text: str) -> list[dict]:
+            out = orig_rows(text)
+            if f'"{late}"' in text and not appended:  # right after `late`'s read, its lock already released
+                with mock.patch.object(admission, "tune"):
+                    admission.report(late, True, False)  # 4 -> 2, stamped `held` = this scan's T0
+                appended.append(True)
+            return out
+
+        with mock.patch.object(admission, "_now_wall", return_value=held), \
+                mock.patch.object(admission, "_audit_rows", side_effect=rows_then_close):
+            admission.tune()
+        self.assertEqual(appended, [True])
+        self.assertEqual(self._audit_lines(late)[-1]["time"], held)
+        (first,) = tunables.audit("admission_decrease")
+        self.assertEqual((first["at"], first["samples"]), (held, 5))  # the 5 of t:early, not the late one
+
+        self.clock[0] = held
+        self._write("t:early", self._too_small(4))  # 4 new + the late one at T0 = 5
+        admission.tune()
+        entries = tunables.audit("admission_decrease")
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[1]["samples"], 5)
+
+    def test_busy_locks_learn_nothing_and_lose_nothing(self):
+        self._write("t:busy", self._too_small(5))
+        for lock in ("tune.lock", f"{admission._digest('t:busy')}.lock"):
+            with self.subTest(lock=lock), open(self._dir() / lock, "ab") as f, \
+                    mock.patch.object(modelfacts, "FACTS_LOCK_WAIT_S", 0.05):
+                fcntl.flock(f, fcntl.LOCK_EX)
+                admission.tune()
+                self.assertEqual(tunables.audit(), [])
+        admission.tune()
+        self.assertEqual(len(tunables.audit("admission_decrease")), 1)
+
+    def test_an_unreadable_scope_audit_learns_nothing_and_loses_nothing(self):
+        # Read in full, the "up" scope outweighs the "down" one; read without it, "down" would win and the
+        # watermark would move past the unread observations.
+        self._write("t:down", self._too_small(5))
+        up_rows: list[tuple] = []
+        for _ in range(6):
+            up_rows += [("overflow_under_load", 4, 2), ("growth", 2, 4)]
+        self._write("t:up", up_rows)
+        unreadable = self._dir() / f"{admission._digest('t:up')}.jsonl"
+        orig_read = Path.read_text
+
+        def read_text(path: Path, *args, **kwargs) -> str:
+            if path == unreadable:
+                raise PermissionError("unreadable")
+            return orig_read(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", read_text):
+            admission.tune()
+        self.assertEqual(tunables.audit(), [])
+        admission.tune()  # readable again: every observation counts, and "up" wins
+        (entry,) = tunables.audit("admission_decrease")
+        self.assertEqual(entry["samples"], 6)
+        self.assertAlmostEqual(entry["new"], 0.55)
+        self.assertIn("vs 6 drops grown back", entry["evidence"])
+
+    def test_unparsable_lines_are_skipped(self):
+        self._dir().mkdir(parents=True)
+        (self._dir() / f"{admission._digest('t:junk')}.jsonl").write_text('{broken\n[1]\n{"reason": 3}\n')
+        self._write("t:junk", self._too_small(5))
+        admission.tune()
+        self.assertEqual(len(tunables.audit("admission_decrease")), 1)
+
+    # ------------------------------------------------------------ G2
+
+    def test_g2_growth_then_overflow_within_the_window_moves_growth_successes_up(self):
+        scope = "t:g2"
+        with admission.slot(scope, 1, 1.0):
+            pass
+        for _ in range(5):
+            for _ in range(5):
+                admission.report(scope, False, True)  # growth 1 -> 2 after 5 ok reports
+            admission.report(scope, False, True)  # one ok report, then overflow: grew too early
+            admission.report(scope, True, False)  # 2 -> 1; report tunes on its own
+        self.assertEqual(tunables.value("admission_growth_successes"), 6)
+        (entry,) = tunables.audit("admission_growth_successes")
+        self.assertEqual(entry["samples"], 5)
+        self.assertIn("5 growths followed by an overflow", entry["evidence"])
+        self.assertIn("vs 0 growths that stayed stable", entry["evidence"])
+
+    def test_stable_growth_moves_growth_successes_down(self):
+        rows: list[tuple] = []
+        for _ in range(5):
+            rows += [("growth", 1, 2, 5, 5), ("overflow_under_load", 2, 1, 10, 5)]
+        self._write("t:stable", rows)
+        admission.tune()
+        self.assertEqual(tunables.value("admission_growth_successes"), 4)
+
+    def test_growth_rows_without_counters_or_overflow_in_between_are_no_evidence(self):
+        rows: list[tuple] = []
+        for _ in range(5):
+            rows += [("growth", 1, 2), ("overflow_under_load", 2, 1)]  # rows from before this task
+            rows += [("growth", 1, 2, 5, 5), ("overflow_under_load", 2, 1, 7, 5)]  # between the window and 2x
+        self._write("t:old", rows)
+        admission.tune()
+        self.assertEqual(tunables.audit("admission_growth_successes"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
