@@ -127,7 +127,12 @@ def _probe_repo(path: Path) -> Path:
     (path / "test_calc.py").write_text("import unittest\n\nfrom calc import add\n\n\nclass AddTest(unittest.TestCase):\n"
                                        "    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n")
     (path / "Makefile").write_text("verify:\n\tpython3 -m unittest -q\n")
-    for cmd in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "init"]):
+    # The commit carries its own identity and is never signed: the host may have no git user set (CI,
+    # sandboxes, fresh accounts) or a signing policy whose key is out of reach, and the probe repository must
+    # be built the same way everywhere.
+    for cmd in (["init", "-q", "-b", "main"], ["add", "-A"],
+                ["-c", "user.name=ageha-eval", "-c", "user.email=eval@ageha.invalid", "-c", "commit.gpgsign=false",
+                 "commit", "-qm", "init"]):
         subprocess.run(["git", "-C", str(path), *cmd], check=True, capture_output=True)
     return path
 

@@ -45,6 +45,37 @@ class EvalRunnerTest(unittest.TestCase):
             acceptance = spec.split("acceptance:\n  - ", 1)[1].split("\n", 1)[0]
             self.assertNotEqual(subprocess.run(acceptance, shell=True, cwd=repo, capture_output=True).returncode, 0)
 
+    def test_probe_repo_commits_with_no_host_identity(self):
+        # G5: the commit carries its own identity, so the probe repository builds with HOME at an empty
+        # temp dir and no GIT_* identity variables; and it is never signed, so an inherited signing policy whose
+        # key cannot be used does not stop it either.
+        sys.path.insert(0, str(ROOT))
+        from unittest import mock
+        from agentkit import evals
+        for signing in (False, True):
+            with self.subTest(signing=signing), tempfile.TemporaryDirectory() as home, \
+                    tempfile.TemporaryDirectory() as tmp:
+                env = {k: v for k, v in os.environ.items()
+                       if not k.startswith("GIT_") and k not in ("EMAIL", "XDG_CONFIG_HOME")}
+                env.update({"HOME": home, "GIT_CONFIG_NOSYSTEM": "1"})
+                if signing:
+                    (Path(home) / ".gitconfig").write_text("[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n")
+                with mock.patch.dict(os.environ, env, clear=True):
+                    repo = evals._probe_repo(Path(tmp) / "probe")
+                head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True,
+                                      text=True, env=env)
+                self.assertEqual(head.returncode, 0, head.stderr)
+
+    def test_verify_recipe_unsets_the_caller_variables_first(self):
+        # G4: the calling pipeline's report file and tab never reach the tests that spawn bin/ageha.
+        recipe = (ROOT / "Makefile").read_text().split("\nverify:\n", 1)[1].split("\n", 1)[0]
+        self.assertTrue(recipe.lstrip("\t").startswith("set -eu; unset AGEHA_REPORT AGEHA_IN_TAB AGEHA_CALLER_PID;"),
+                        recipe)
+        dry = subprocess.run(["make", "--no-print-directory", "-n", "verify"], cwd=ROOT, capture_output=True,
+                             text=True, env={**os.environ, "AGEHA_REPORT": "/nonexistent/x.json"})
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("set -eu; unset AGEHA_REPORT AGEHA_IN_TAB AGEHA_CALLER_PID;", dry.stdout)
+
     def history_output(self, history: Path, content: str | None) -> tuple[int, list[str]]:
         """Run evals.main(["--history"]) with HISTORY patched to `history`; return (rc, printed lines)."""
         sys.path.insert(0, str(ROOT))
