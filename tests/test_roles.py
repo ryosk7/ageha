@@ -83,9 +83,19 @@ class RolePinsFitTest(unittest.TestCase):
         self.assertEqual(cast.reviewer.name, "strong_b")
         self.assertNotEqual(cast.reviewer.family, cast.implementer.family)
 
+    def test_pinning_one_model_to_implement_and_review_raises(self):
+        with self.assertRaises(fit.NoModel) as ctx:
+            fit.team(self.ms, {"implement": "strong_a", "review": "strong_a"})
+        msg = str(ctx.exception)
+        for part in ("review", "strong_a", "own work"):
+            self.assertIn(part, msg)
+
     def test_pinning_same_family_for_implement_and_review_is_honored(self):
-        cast = fit.team(self.ms, {"implement": "strong_a", "review": "strong_a"})
-        self.assertEqual((cast.implementer.name, cast.reviewer.name), ("strong_a", "strong_a"))
+        self.ms["strong_a2"] = registry._model("strong_a2", {"runtime": "claude-code", "family": "f2", "reasoning": 3,
+                                                             "calibration": 3, "structured": 3, "tool_use": 3,
+                                                             "cost": 2, "concurrency": 4})
+        cast = fit.team(self.ms, {"implement": "strong_a", "review": "strong_a2"})
+        self.assertEqual((cast.implementer.name, cast.reviewer.name), ("strong_a", "strong_a2"))
 
     def test_unknown_model_raises_nomodel_naming_role_model_and_reason(self):
         for role in ("implement", "review", "contract"):
