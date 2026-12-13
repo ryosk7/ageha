@@ -101,10 +101,19 @@ def _squash_message(t: Task, spec: Spec) -> str:
             f"Agent-Task: {t.id}\n{settings.get('extra_trailer', Path(t.repo))}").rstrip()
 
 
+RESTING = "out of service (resting or unavailable in this task)"
+
+
 def _unavailable_reasons(t: Task) -> list[str]:
-    """A configured reviewer that could not review the final round: merged must mean all of them approved."""
+    """A configured reviewer that could not review the final round: merged must mean all of them approved,
+    except a resting one when a reviewer of another family than the implementer's reviewed (D-0061)."""
     last = (t.rounds[-1].get("review") or {}) if t.rounds else {}
-    return [f"configured reviewer {name} could not review: {why}" for name, why in last.get("unavailable", {}).items()]
+    models = registry.load()
+    impl = models.get(t.team.get("implementer", ""))
+    other_family = impl is not None and any(
+        n in models and models[n].family != impl.family for n in last.get("reviewers", []))
+    return [f"configured reviewer {name} could not review: {why}" for name, why in last.get("unavailable", {}).items()
+            if not (why == RESTING and other_family)]
 
 
 def _base_policy_text(repo: Path, sha: str) -> str | None:
@@ -1130,7 +1139,7 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
     # reviewer that could not review (lifecycle/S5).
     gone = _out_of_service(t)
     missing = {m.name: ("took the primary review after a re-cast" if m.name == cast.reviewer.name
-                        else "out of service (resting or unavailable in this task)")
+                        else RESTING)
                for m in extra if m.name in gone or m.name == cast.reviewer.name}
     ask = [m for m in extra if m.name not in missing]
     names = [m.name for m in ask]

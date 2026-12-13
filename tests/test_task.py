@@ -1251,7 +1251,7 @@ class ModelOutOfServiceTest(RepoFixture):
         kinds = [k for (k,) in con.execute("SELECT payload FROM events WHERE type = 'model_unavailable'")]
         self.assertTrue(kinds and '"rate_limited"' in kinds[0], kinds)
 
-    def test_a_resting_model_is_left_out_of_the_next_task(self):
+    def test_a_resting_model_is_left_out_of_the_next_task_and_its_absence_does_not_hold_the_merge(self):
         self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "always"  # not asked as an extra reviewer either
         self.env.pop("AGENTKIT_REVIEWERS", None)
         (self.state).mkdir(parents=True, exist_ok=True)
@@ -1263,18 +1263,18 @@ class ModelOutOfServiceTest(RepoFixture):
         st = self.task_state(r)
         self.assertNotEqual(st["team"]["reviewer"], "codex")
         self.assertFalse((self.fake / "codex-prompt-1.txt").exists())  # never asked, as primary or extra
-        # a second opinion that could not be asked is not dropped: the change waits for the person
-        self.assertEqual(r["status"], "needs_human", r)
+        # a resting second opinion stays recorded, but a reviewer of another family approved: it merges (D-0061)
+        self.assertEqual(r["status"], "merged", r)
         self.assertIn("codex", st["rounds"][0]["review"]["unavailable"])
 
-    def test_a_configured_extra_reviewer_that_rests_sends_the_change_to_a_human_not_to_an_error(self):
+    def test_a_configured_extra_reviewer_that_rests_does_not_hold_a_change_another_family_approved(self):
         self.env["AGENTKIT_EXTRA_REVIEW_WHEN"] = "always"
         self.env["AGENTKIT_REVIEWERS"] = "codex"
         self.state.mkdir(parents=True, exist_ok=True)
         (self.state / "resting.json").write_text(json.dumps({"codex": time.time() + 3600}))
         self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         rc, r = self.run_task()
-        self.assertEqual((rc, r["status"]), (3, "needs_human"), r)
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
         self.assertEqual(self.calls("codex"), 0)
         self.assertIn("codex", self.task_state(r)["rounds"][0]["review"]["unavailable"])
 
