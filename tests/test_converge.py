@@ -188,7 +188,8 @@ class RefusedBeforeStartTest(RepoFixture, Events):
 
     def test_resume_with_a_too_big_spec_is_refused_before_anything_changes(self):
         self.script("contract-1.json", json.dumps({"agree": False, "issues": [
-            {"kind": "untestable", "criterion": "AC1", "quote": "Callers can divide.", "detail": "no command"}]}))
+            {"kind": "untestable", "criterion": "AC1", "quote": "Callers can divide.", "detail": "no command",
+             "scenario": "a caller runs the spec's checks and none divides"}]}))
         self.spec.write_text(HEAD + body(6, 40))  # holds the quoted text, so the issue blocks
         rc, first = self.run_task()
         self.assertEqual(first["status"], "escalated", first)
@@ -207,7 +208,8 @@ class RefusedBeforeStartTest(RepoFixture, Events):
         # task.resume exempts a spec identical to the saved one (task._same_spec); the CLI pre-check must
         # mirror that, or a resume with its own spec is refused for a size the run already accepted
         self.script("contract-1.json", json.dumps({"agree": False, "issues": [
-            {"kind": "untestable", "criterion": "AC1", "quote": "Callers can divide.", "detail": "no command"}]}))
+            {"kind": "untestable", "criterion": "AC1", "quote": "Callers can divide.", "detail": "no command",
+             "scenario": "a caller runs the spec's checks and none divides"}]}))
         self.spec.write_text(HEAD + body(13, 40))  # over the guarantee limit on purpose
         rc, first = self.run_task("--over-budget", "chief: one task on purpose")
         self.assertEqual(first["status"], "escalated", first)
@@ -221,7 +223,8 @@ class RefusedBeforeStartTest(RepoFixture, Events):
 
 
 class AmendmentSizeTest(RepoFixture, Events):
-    ISSUE = {"kind": "untestable", "criterion": "AC1", "quote": "Callers can divide.", "detail": "no command"}
+    ISSUE = {"kind": "untestable", "criterion": "AC1", "quote": "Callers can divide.", "detail": "no command",
+             "scenario": "a caller runs the spec's checks and none divides"}
 
     def setUp(self):
         super().setUp()
