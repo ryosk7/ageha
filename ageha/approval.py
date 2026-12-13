@@ -33,6 +33,12 @@ def candidates(task_id: str | None = None) -> list[Task]:
     still exists (approving one overrides the reviewers).
     """
     if task_id:
+        try:
+            task_id = store.resolve(task_id)
+        except store.AmbiguousId:
+            raise
+        except KeyError:
+            pass  # no match: loaded as typed, as before (e.g. `./<long id>`)
         return [store.load(task_id)]
     tasks = store.all_tasks()
     superseded = task.successors(tasks)
