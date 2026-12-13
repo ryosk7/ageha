@@ -14,7 +14,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import events, store
+from . import events, store, tunables
 
 DECISION_FILE = re.compile(r"^[DP]-[0-9]{4}\.md$")
 
@@ -92,6 +92,12 @@ def due(now: float, decision_dirs: list[Path]) -> tuple[list[str], float, dict[s
         lines += [f"new decision: {stem}" for _, stem in files]
         decisions_until[str(d.resolve())] = max([start, *(m for m, _ in files)])
     return lines, max(used), decisions_until
+
+
+def daily(now: float) -> list[str]:
+    """The daily moment: due when no review is recorded or the last one is older than `priority_daily_s`."""
+    past = reviews()
+    return ["daily"] if not past or now - past[-1]["at"] > tunables.value("priority_daily_s") else []
 
 
 def record(reason: str, moments: list[str], covered_until: float, decisions_until: dict[str, float],
