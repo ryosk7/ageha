@@ -546,6 +546,15 @@ def _claude_result(stdout: str) -> tuple[str, dict] | None:
     return found
 
 
+def _only_auto_mode_unchecked(d: dict) -> bool:
+    """A finished run with its structured answer whose only errors are tool calls auto mode could not check
+    (they did not run; the model saw them refused and finished): not an error of the run."""
+    errors = d.get("errors")
+    return (d.get("subtype") == "success" and d.get("structured_output") is not None
+            and isinstance(errors, list) and bool(errors)
+            and all(isinstance(e, str) and "[auto_mode_unchecked]" in e for e in errors))
+
+
 def _agy_result(stdout: str) -> dict | None:
     """The inner result object of the last `stream-json` line {"event": "result", "result": {...}}."""
     found = None
@@ -845,7 +854,7 @@ def claude_code(model: Model, req: Request) -> Reply:
                              + (f": {out[-300:]}" if limited(out) else ""),  # the limit's own words say when it is back
                              "rate_limited" if limited(out) else "agent_error")
         d = found[1]
-        if d.get("is_error"):
+        if d.get("is_error") and not _only_auto_mode_unchecked(d):
             text = str(d.get("result"))
             errors = d.get("errors")
             extra = "\n".join(e for e in errors if isinstance(e, str)) if isinstance(errors, list) else ""
