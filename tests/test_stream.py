@@ -533,7 +533,7 @@ class DecoupledWriterTest(StreamTestBase):
         fake, calls, state = self._blocking_at(2, release)
         m = self.claude("model-a", [{"type": "system", "subtype": "init"}] + CLAUDE_OK)
         req = self.req()
-        drain_s = 0.2
+        drain_s = 1.0  # large next to scheduler delays under a parallel `make verify`
         with mock.patch.object(runtimes, "_stream_write", fake), mock.patch.object(runtimes, "_DRAIN_S", drain_s):
             start = time.monotonic()
             reply = runtimes.call(m, req)
@@ -548,11 +548,12 @@ class DecoupledWriterTest(StreamTestBase):
         # The drain is bounded by the configured limit, measured on the drain itself: obs.elapsed_s is what the
         # call measured before it drained the writer (t0 -> done, runtimes.py:408), so subtracting it from the
         # whole call isolates the drain and cancels the fake child's spawn. The writer is still blocked at return,
-        # so the join waited the full window (>= the limit) and no longer: a join ten times the limit would push
-        # this past the bound below, which a spawn-overhead allowance on the whole call could not catch.
+        # so the join waited the full window (>= the limit) and no longer: a join of twice the limit or more (let
+        # alone ten times) fails the bound below, which a spawn-overhead allowance on the whole call could not
+        # catch. The bound is proportional to the limit so that load-induced scheduler delays stay well inside it.
         drain = elapsed - obs.elapsed_s
         self.assertGreaterEqual(drain, drain_s)
-        self.assertLess(drain, drain_s + 0.2)
+        self.assertLess(drain, 2 * drain_s)
         self.assertEqual((reply.session_id, reply.text), ("s1", "ok"))
         self.assertTrue(state["released"])
         self.assertEqual(len(calls), 2)  # nothing written after the failure
@@ -714,7 +715,11 @@ class PrivateFilesTest(StreamTestBase):
                 finally:
                     req.log.parent.chmod(0o755)
                 text = req.log.read_text()
-                self.assertTrue(text.startswith("$ ") and "--- stdout" in text and "old" not in text)
+                # The recorded paths lie under $TMPDIR, which may hold "old"; a correct log ends at the fake's empty
+                # stderr, so any stale tail of the old content, down to one byte, fails the endswith check.
+                body = text.replace(str(self.base), "")
+                self.assertTrue(text.startswith("$ ") and "--- stdout" in text
+                                and text.endswith("\n--- stderr\n") and "old old" not in body)
                 self.assertEqual(stat.S_IMODE(req.log.stat().st_mode), 0o600)
 
     @unittest.skipIf(os.geteuid() == 0, "root may write a 0444 file")
