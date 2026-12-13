@@ -18,6 +18,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
@@ -591,10 +592,44 @@ def _stop_result(t: Task, reason: str, status: Status, message: str) -> dict:
     return {"outcome": "stop", "stop_reason": reason, "stop_status": status.value, "stop_message": message}
 
 
-def _rounds_phase(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[str, registry.Model],
-                  cast: fit.Team, resume_from: Task | None, budget: int | None, brief: str | None,
-                  context: str, conflicts: list[str]) -> dict:
-    """Graph `rounds` node: implement -> verify -> intent review -> code review -> decide."""
+@dataclass
+class RoundState:
+    """The state shared between the parts of a round (pipeline-graph/S2): the `_rounds_phase` parameters,
+    the first prompt, and the per-round values one part passes on to the next."""
+    t: Task
+    spec: Spec
+    repo: Path
+    scratch: Path
+    models: dict[str, registry.Model]
+    cast: fit.Team
+    resume_from: Task | None
+    budget: int | None
+    brief: str | None
+    context: str
+    conflicts: list[str]
+    wt: Path
+    decision_ids: tuple[str, ...]
+    base_prompt: str
+    prompt: str
+    n: int
+    rnd: dict | None = None
+    rev_rounds: list[dict] | None = None
+    v: verify.Result | None = None
+    d: decide.Decision | None = None
+    review: dict | None = None
+
+
+@dataclass
+class RoundEnd:
+    """How a round ends (pipeline-graph/S2). `result` set: the dict `_rounds_phase` returns (stop, merge or
+    hold). `result` None: the round goes on to the next one; the next `prompt` is already in the state."""
+    result: dict | None
+
+
+def _round_start(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[str, registry.Model],
+                 cast: fit.Team, resume_from: Task | None, budget: int | None, brief: str | None,
+                 context: str, conflicts: list[str]) -> RoundState:
+    """The round loop's pre-loop setup (pipeline-graph/S2): the first prompt and the round counter."""
     wt = Path(t.worktree)
     decision_ids = tuple(t.context["decisions"])
     base_prompt = agents.brief_section(brief) + context + spec.visible
@@ -617,213 +652,255 @@ def _rounds_phase(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[s
                 f"- {f.get('summary', '')}" for f in open_)
     if t.contract["advice"]:
         base_prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
-    def resumable() -> bool:
-        return _resumable(t, cast)
-
     prompt = base_prompt
     n = 0
+    return RoundState(t=t, spec=spec, repo=repo, scratch=scratch, models=models, cast=cast,
+                      resume_from=resume_from, budget=budget, brief=brief, context=context,
+                      conflicts=conflicts, wt=wt, decision_ids=decision_ids,
+                      base_prompt=base_prompt, prompt=prompt, n=n)
 
-    def redesigned(reason: str, issues: list[dict], stop: tuple[str, str]) -> tuple[Spec | None, tuple[str, Status, str] | None]:
-        """Hand a design stop to the architect (lifecycle/S2); on success the implementer continues on the new
-        revision in this worktree. Without an architect (or at the rail) the task stops as `stop` says."""
-        new, stop_info = _redesign(t, spec, wt, scratch, cast, brief, context, decision_ids, reason, issues, stop[1])
+
+def _round_resumable(state: RoundState) -> bool:
+    return _resumable(state.t, state.cast)
+
+
+def _round_redesigned(state: RoundState, reason: str, issues: list[dict],
+                      stop: tuple[str, str]) -> tuple[Spec | None, tuple[str, Status, str] | None]:
+    """Hand a design stop to the architect (lifecycle/S2); on success the implementer continues on the new
+    revision in this worktree. Without an architect (or at the rail) the task stops as `stop` says."""
+    new, stop_info = _redesign(state.t, state.spec, state.wt, state.scratch, state.cast, state.brief, state.context, state.decision_ids, reason, issues, stop[1])
+    if stop_info is not None:
+        return None, stop_info
+    if new is None:
+        return None, (stop[0], Status.ESCALATED, stop[1])
+    _say(f"round {state.n}: {reason} answered by the architect: the spec is now revision {state.t.context['revision']}")
+    return new, None
+
+
+def _round_continue_on(state: RoundState, new: Spec, reason: str) -> str:
+    state.base_prompt = agents.brief_section(state.brief) + state.context + new.visible + (
+        "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in state.t.contract["advice"])
+        if state.t.contract["advice"] else "")
+    note = (f"THE SPEC WAS AMENDED (revision {state.t.context['revision']}) to answer the {reason} stop. The repository "
+            "holds your work so far: continue from it under the amended spec, which replaces the earlier one.")
+    return f"{state.base_prompt}\n\n{note}" if not _round_resumable(state) else f"{note}\n\nAMENDED SPEC:\n{new.visible}"
+
+
+def _round_implement(state: RoundState) -> RoundEnd | None:
+    """The round's implementation (pipeline-graph/S2); ends the round on a consult or the budget."""
+    state.n += 1
+    revision = state.t.context.get("revision", 1)
+    state.rnd = {"round": state.n, "revision": revision}
+    state.t.rounds.append(state.rnd)
+    _step(state.t, "implement", f"round {state.n}: implementing ({state.cast.implementer.name})...", round=state.n,
+          who=[state.cast.implementer.name])
+    with tracing.phase(f"round {state.n}: implement", "agent", input=state.prompt,
+                       **tracing.metadata(agent=state.cast.implementer.name, round=state.n)):
+        try:
+            first = state.cast.implementer
+
+            def implement(m: registry.Model):
+                # a model that took over mid-task starts afresh: the whole brief, and the work so far is in
+                # the repository
+                fresh = m is not first
+                p = (f"{state.base_prompt}\n\nThe work so far is in the repository; continue it.\n\n{state.prompt}"
+                     if fresh and not state.prompt.startswith(state.base_prompt) else state.prompt)
+                log = f"implement-{state.n}.txt" if not fresh else f"implement-{state.n}-{m.name}.txt"  # keep the failed one's
+                return agents.implement(m, state.wt, p, state.t.dir / "logs" / log,
+                                        resume=state.t.implementer_session if _round_resumable(state) else None,
+                                        pane=rexui.agent_host(state.t))
+
+            reply = _call(state.t, state.cast, "implementer", implement)
+        finally:
+            gitutil.commit_all(state.wt, f"agent-task {state.t.id} round {state.n}")  # keep partial work even when the agent fails
+        tracing.annotate(output=reply.text[-4000:])
+    state.t.implementer_session = reply.session_id or state.t.implementer_session
+    state.rnd["implementer_report"] = reply.text[-4000:]
+    state.rnd["head"] = gitutil.rev(state.wt, "HEAD")
+    state.rnd["tree"] = gitutil.git(state.wt, "rev-parse", "HEAD^{tree}")  # the code itself: a repeat is an oscillation
+    state.t.save()
+    events.append(state.t.id, "implemented", round=state.n, session=reply.session_id, usage=reply.usage,
+                  head=gitutil.rev(state.wt, "HEAD"))
+    state.t.tokens_used += fresh_tokens(reply.usage)
+    state.t.save()
+    over_budget = bool(state.budget) and state.t.tokens_used > state.budget
+    consult = agents.parse_consult(reply.text)
+    if consult is not None:
+        state.rnd["consult"] = consult
+        events.append(state.t.id, "consulted", round=state.n, kind=consult["kind"])
+        message = f"{consult['kind']}: {consult['proposal']}"
+        if consult["kind"] not in ARCHITECT_CONSULTS or over_budget:  # over the budget nothing more is spent
+            return RoundEnd(_stop_result(state.t, "consult", Status.ESCALATED, message))
+        new, stop_info = _round_redesigned(state, "consult", [{
+            "id": "D1", "kind": consult["kind"], "criterion": "the implementer's consult", "quote": "",
+            "detail": f"{consult['evidence']} Proposal: {consult['proposal']}"}], ("consult", message))
         if stop_info is not None:
-            return None, stop_info
-        if new is None:
-            return None, (stop[0], Status.ESCALATED, stop[1])
-        _say(f"round {n}: {reason} answered by the architect: the spec is now revision {t.context['revision']}")
-        return new, None
+            return RoundEnd(_stop_result(state.t, *stop_info))
+        state.spec, state.prompt = new, _round_continue_on(state, new, "consult")
+        return RoundEnd(None)
+    if over_budget:
+        return RoundEnd(_stop_result(state.t, "budget", Status.ESCALATED,
+                                     f"the implementer used {state.t.tokens_used} tokens, over the task budget of {state.budget} "
+                                     f"(task_token_budget in agentkit.json); the work so far is saved"))
+    state.rev_rounds = [r for r in state.t.rounds if r.get("revision", 1) == revision]
+    if gitutil.rev(state.wt, "HEAD") == state.t.base_sha:
+        state.rnd["outcome"] = "no changes"
+        state.d = decide.after_round(state.rev_rounds, tunables.value("round_rail"))
+        events.append(state.t.id, "decided", round=state.n, action=state.d.action, reason=state.d.reason)
+        if state.d.action == decide.STOP:
+            return RoundEnd(_stop_result(state.t, state.d.reason, Status.ESCALATED, state.d.detail))
+        state.prompt = _next_prompt(state.base_prompt, "You made no changes to the repository. Implement the spec now.", _round_resumable(state))
+        return RoundEnd(None)
+    return None
 
-    def continue_on(new: Spec, reason: str) -> str:
-        nonlocal base_prompt
-        base_prompt = agents.brief_section(brief) + context + new.visible + (
-            "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
-            if t.contract["advice"] else "")
-        note = (f"THE SPEC WAS AMENDED (revision {t.context['revision']}) to answer the {reason} stop. The repository "
-                "holds your work so far: continue from it under the amended spec, which replaces the earlier one.")
-        return f"{base_prompt}\n\n{note}" if not resumable() else f"{note}\n\nAMENDED SPEC:\n{new.visible}"
 
+def _round_verify(state: RoundState) -> RoundEnd | None:
+    """The round's deterministic verification, acceptance checks and test strength (pipeline-graph/S2); ends
+    the round on a verify failure or an acceptance failure."""
+    _step(state.t, "verify", f"round {state.n}: verifying", round=state.n)
+    with tracing.phase(f"round {state.n}: verify", "tool", **tracing.metadata(round=state.n)):
+        state.v = verify.run(state.wt)
+        fixed = None if state.v.ok or state.t.context.get("environment_repaired") else verify.repair(state.wt, state.v)
+        if fixed is not None:  # once per task: a deterministic repair either works or is not the cause
+            state.t.context["environment_repaired"] = True
+            events.append(state.t.id, "environment_repaired", round=state.n, command=fixed.label, ok=fixed.ok,
+                          summary=fixed.summary)
+            _say(f"round {state.n}: a dependency was missing; ran `{fixed.label}` ({fixed.summary})")
+            if fixed.ok:
+                state.v = verify.run(state.wt)
+        tracing.annotate(output=state.v.summary, **tracing.metadata(ok=state.v.ok, command=state.v.label),
+                         level=None if state.v.ok else "WARNING")
+    state.rnd.update(verify_ok=state.v.ok, verify_label=state.v.label, verify_summary=state.v.summary, verify_failure=_failure_print(state.v))
+    events.append(state.t.id, "verified", round=state.n, ok=state.v.ok, label=state.v.label, summary=state.v.summary)
+    if not state.v.ok:
+        state.rnd["outcome"] = "verify failed"
+        state.t.save()
+        _say(f"round {state.n}: {state.v.label} failed ({state.v.summary})")
+        state.d = decide.after_round(state.rev_rounds, tunables.value("round_rail"))
+        events.append(state.t.id, "decided", round=state.n, action=state.d.action, reason=state.d.reason)
+        if state.d.action == decide.STOP:
+            return RoundEnd(_stop_result(state.t, state.d.reason, Status.ESCALATED, state.d.detail + f"; last verify failed ({state.v.summary})"))
+        state.prompt = _next_prompt(state.base_prompt,
+                                    f"Deterministic verification `{state.v.label}` failed ({state.v.summary}). Fix the cause; do not "
+                                    f"weaken tests or checks.\n\n--- output tail ---\n{state.v.tail}", _round_resumable(state))
+        return RoundEnd(None)
+
+    failed = verify.acceptance(state.wt, state.spec.acceptance)
+    if failed is not None:
+        state.rnd.update(verify_ok=False, verify_label="acceptance", verify_summary=failed.summary, outcome="verify failed",
+                         verify_failure=_failure_print(failed))
+        state.t.save()
+        events.append(state.t.id, "verified", round=state.n, ok=False, label="acceptance", summary=failed.summary)
+        _say(f"round {state.n}: hidden acceptance check failed ({failed.summary})")
+        state.d = decide.after_round(state.rev_rounds, tunables.value("round_rail"))
+        events.append(state.t.id, "decided", round=state.n, action=state.d.action, reason=state.d.reason)
+        if state.d.action == decide.STOP:
+            return RoundEnd(_stop_result(state.t, state.d.reason, Status.ESCALATED, state.d.detail + f"; acceptance failed ({failed.summary})"))
+        state.prompt = _next_prompt(state.base_prompt,
+                                    f"An acceptance check written by the orchestrator failed ({failed.summary}). It tests the "
+                                    f"spec's behaviour; fix the implementation, not the check.\n\n--- output tail ---\n{failed.tail}",
+                                    _round_resumable(state))
+        return RoundEnd(None)
+    if state.spec.acceptance:
+        events.append(state.t.id, "verified", round=state.n, ok=True, label="acceptance", summary=f"{len(state.spec.acceptance)} passed")
+    strength = verify.test_strength(state.wt, state.t.base_sha)
+    if strength is not None:
+        state.rnd["tests_catch_change"] = strength.catches
+        state.rnd["changed_tests"] = list(strength.tests)
+        events.append(state.t.id, "verified", round=state.n, ok=strength.catches, label="tests on the original code",
+                      summary=strength.detail)
+    return None
+
+
+def _round_intent(state: RoundState) -> RoundEnd | None:
+    """The round's intent review (pipeline-graph/S2), once per spec revision; ends the round on a redesign."""
+    if not any(r.get("intent") for r in state.rev_rounds) and not state.t.context.get("carried_intent"):
+        # once per spec revision, before its first code review (a resumed task keeps a carried verdict)
+        _step(state.t, "intent", f"round {state.n}: intent review: is this the right change for the step? "
+              f"(independent {state.cast.reviewer.name})", round=state.n, who=[state.cast.reviewer.name])
+        with tracing.phase(f"round {state.n}: intent review ({state.cast.reviewer.name})", "evaluator",
+                           **tracing.metadata(reviewer=state.cast.reviewer.name, round=state.n)):
+            state.rnd["intent"] = _call(state.t, state.cast, "reviewer", lambda m: agents.review_intent(m, state.wt, state.spec.visible, state.t.base_sha,
+                                                                                                        state.t.dir / "logs" / f"intent-{state.n}.txt", state.scratch, state.brief, state.context,
+                                                                                                        state.decision_ids))
+            tracing.annotate(output=state.rnd["intent"])
+        if (gitutil.rev(state.wt, "HEAD") != state.rnd["head"] or not gitutil.is_clean(state.wt)
+                or gitutil.current_branch(state.wt) != state.t.branch):
+            gitutil.git(state.wt, "checkout", "-q", "-f", "-B", state.t.branch, state.rnd["head"])
+            gitutil.discard_changes(state.wt)
+            state.rnd["intent_note"] = "the intent reviewer changed the worktree; its changes were undone"
+        state.t.save()
+        events.append(state.t.id, "intent_reviewed", round=state.n, verdict=state.rnd["intent"]["verdict"],
+                      reasons=state.rnd["intent"]["reasons"], advice=state.rnd["intent"]["advice"])
+        if state.rnd["intent"]["verdict"] == "redesign":
+            reasons = state.rnd["intent"]["reasons"]
+            why = "; ".join(f"{r['kind']}: {r['detail']} ({r['evidence']})" for r in reasons)
+            new, stop_info = _round_redesigned(state, "intent", [
+                {"id": f"I{i}", "kind": r["kind"], "criterion": "the intent review", "quote": "",
+                 "detail": f"{r['detail']} (evidence: {r['evidence']})"} for i, r in enumerate(reasons, 1)],
+                ("intent", f"not the right change for the step: {why}"))
+            if stop_info is not None:
+                return RoundEnd(_stop_result(state.t, *stop_info))
+            state.spec, state.prompt = new, _round_continue_on(state, new, "intent")
+            return RoundEnd(None)
+    return None
+
+
+def _round_review(state: RoundState) -> RoundEnd | None:
+    """The round's code review (pipeline-graph/S2)."""
+    state.review = _review_round(state.t, state.spec, state.repo, state.wt, state.rnd, state.n, state.v, state.scratch, state.brief, state.models, state.cast, state.context, state.decision_ids)
+    state.rnd["review"] = state.review
+    state.rnd["outcome"] = state.review["verdict"]
+    tracing.annotate_round(state.n, state.review)
+    state.t.save()
+    events.append(state.t.id, "reviewed", round=state.n, verdict=state.review["verdict"], reviewers=state.review.get("reviewers"),
+                  blocking=decide.blocking_count(state.rnd), findings=state.review["findings"],
+                  unavailable=state.review.get("unavailable"))
+    return None
+
+
+def _round_decide(state: RoundState) -> RoundEnd:
+    """The round's decision (pipeline-graph/S2): merge, hold, stop, or another round on the feedback."""
+    state.d = decide.after_round(state.rev_rounds, tunables.value("round_rail"))
+    events.append(state.t.id, "decided", round=state.n, action=state.d.action, reason=state.d.reason, detail=state.d.detail)
+    if state.d.action == decide.STOP and state.d.reason == "spec_conflict":
+        conflicts = [f for f in decide.open_blocking(state.rnd) if f.get("basis") == "spec-conflict"]
+        new, stop_info = _round_redesigned(state, "spec_conflict", [
+            {"id": f"S{i}", "kind": "spec-conflict", "criterion": "the code review", "quote": "",
+             "detail": f"{f.get('summary', '')} (evidence: {f.get('evidence', '')}; reproduction: "
+                       f"{f.get('reproduction', '')})"} for i, f in enumerate(conflicts, 1)],
+            ("spec_conflict", f"{state.d.detail}; inspect {state.t.worktree} or {state.t.dir / 'final.patch'}, then revise the "
+                               f"spec (new task) or `agent-task discard {state.t.id}`"))
+        if stop_info is not None:
+            return RoundEnd(_stop_result(state.t, *stop_info))
+        state.spec, state.prompt = new, _round_continue_on(state, new, "spec conflict")
+        return RoundEnd(None)
+    if state.d.action == decide.MERGE:
+        state.t.save()
+        if os.environ.get(HOLD_ENV) == "1":
+            return RoundEnd({"outcome": "hold"})
+        return RoundEnd({"outcome": "merge"})
+    if state.d.action == decide.STOP:
+        _say(f"round {state.n}: stopping ({state.d.reason}): {state.d.detail}")
+        return RoundEnd(_stop_result(state.t, state.d.reason, Status.ESCALATED,
+                                     f"{state.d.detail}; inspect {state.t.worktree} or {state.t.dir / 'final.patch'}, then revise the spec "
+                                     f"(new task) or `agent-task discard {state.t.id}`"))
+    _say(f"round {state.n}: changes requested ({decide.blocking_count(state.rnd)} blocking)")
+    state.prompt = _next_prompt(state.base_prompt, _feedback_from_review(state.review), _round_resumable(state))
+    return RoundEnd(None)
+
+
+def _rounds_phase(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[str, registry.Model],
+                  cast: fit.Team, resume_from: Task | None, budget: int | None, brief: str | None,
+                  context: str, conflicts: list[str]) -> dict:
+    """Graph `rounds` node: implement -> verify -> intent review -> code review -> decide."""
+    state = _round_start(t, spec, repo, scratch, models, cast, resume_from, budget, brief, context, conflicts)
     while True:
-        n += 1
-        revision = t.context.get("revision", 1)
-        rnd: dict = {"round": n, "revision": revision}
-        t.rounds.append(rnd)
-        _step(t, "implement", f"round {n}: implementing ({cast.implementer.name})...", round=n,
-              who=[cast.implementer.name])
-        with tracing.phase(f"round {n}: implement", "agent", input=prompt,
-                           **tracing.metadata(agent=cast.implementer.name, round=n)):
-            try:
-                first = cast.implementer
-
-                def implement(m: registry.Model):
-                    # a model that took over mid-task starts afresh: the whole brief, and the work so far is in
-                    # the repository
-                    fresh = m is not first
-                    p = (f"{base_prompt}\n\nThe work so far is in the repository; continue it.\n\n{prompt}"
-                         if fresh and not prompt.startswith(base_prompt) else prompt)
-                    log = f"implement-{n}.txt" if not fresh else f"implement-{n}-{m.name}.txt"  # keep the failed one's
-                    return agents.implement(m, wt, p, t.dir / "logs" / log,
-                                            resume=t.implementer_session if resumable() else None,
-                                            pane=rexui.agent_host(t))
-
-                reply = _call(t, cast, "implementer", implement)
-            finally:
-                gitutil.commit_all(wt, f"agent-task {t.id} round {n}")  # keep partial work even when the agent fails
-            tracing.annotate(output=reply.text[-4000:])
-        t.implementer_session = reply.session_id or t.implementer_session
-        rnd["implementer_report"] = reply.text[-4000:]
-        rnd["head"] = gitutil.rev(wt, "HEAD")
-        rnd["tree"] = gitutil.git(wt, "rev-parse", "HEAD^{tree}")  # the code itself: a repeat is an oscillation
-        t.save()
-        events.append(t.id, "implemented", round=n, session=reply.session_id, usage=reply.usage,
-                      head=gitutil.rev(wt, "HEAD"))
-        t.tokens_used += fresh_tokens(reply.usage)
-        t.save()
-        over_budget = bool(budget) and t.tokens_used > budget
-        consult = agents.parse_consult(reply.text)
-        if consult is not None:
-            rnd["consult"] = consult
-            events.append(t.id, "consulted", round=n, kind=consult["kind"])
-            message = f"{consult['kind']}: {consult['proposal']}"
-            if consult["kind"] not in ARCHITECT_CONSULTS or over_budget:  # over the budget nothing more is spent
-                return _stop_result(t, "consult", Status.ESCALATED, message)
-            new, stop_info = redesigned("consult", [{
-                "id": "D1", "kind": consult["kind"], "criterion": "the implementer's consult", "quote": "",
-                "detail": f"{consult['evidence']} Proposal: {consult['proposal']}"}], ("consult", message))
-            if stop_info is not None:
-                return _stop_result(t, *stop_info)
-            spec, prompt = new, continue_on(new, "consult")
-            continue
-        if over_budget:
-            return _stop_result(t, "budget", Status.ESCALATED,
-                                f"the implementer used {t.tokens_used} tokens, over the task budget of {budget} "
-                                f"(task_token_budget in agentkit.json); the work so far is saved")
-        rev_rounds = [r for r in t.rounds if r.get("revision", 1) == revision]
-        if gitutil.rev(wt, "HEAD") == t.base_sha:
-            rnd["outcome"] = "no changes"
-            d = decide.after_round(rev_rounds, tunables.value("round_rail"))
-            events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
-            if d.action == decide.STOP:
-                return _stop_result(t, d.reason, Status.ESCALATED, d.detail)
-            prompt = _next_prompt(base_prompt, "You made no changes to the repository. Implement the spec now.", resumable())
-            continue
-
-        _step(t, "verify", f"round {n}: verifying", round=n)
-        with tracing.phase(f"round {n}: verify", "tool", **tracing.metadata(round=n)):
-            v = verify.run(wt)
-            fixed = None if v.ok or t.context.get("environment_repaired") else verify.repair(wt, v)
-            if fixed is not None:  # once per task: a deterministic repair either works or is not the cause
-                t.context["environment_repaired"] = True
-                events.append(t.id, "environment_repaired", round=n, command=fixed.label, ok=fixed.ok,
-                              summary=fixed.summary)
-                _say(f"round {n}: a dependency was missing; ran `{fixed.label}` ({fixed.summary})")
-                if fixed.ok:
-                    v = verify.run(wt)
-            tracing.annotate(output=v.summary, **tracing.metadata(ok=v.ok, command=v.label),
-                             level=None if v.ok else "WARNING")
-        rnd.update(verify_ok=v.ok, verify_label=v.label, verify_summary=v.summary, verify_failure=_failure_print(v))
-        events.append(t.id, "verified", round=n, ok=v.ok, label=v.label, summary=v.summary)
-        if not v.ok:
-            rnd["outcome"] = "verify failed"
-            t.save()
-            _say(f"round {n}: {v.label} failed ({v.summary})")
-            d = decide.after_round(rev_rounds, tunables.value("round_rail"))
-            events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
-            if d.action == decide.STOP:
-                return _stop_result(t, d.reason, Status.ESCALATED, d.detail + f"; last verify failed ({v.summary})")
-            prompt = _next_prompt(base_prompt,
-                                  f"Deterministic verification `{v.label}` failed ({v.summary}). Fix the cause; do not "
-                                  f"weaken tests or checks.\n\n--- output tail ---\n{v.tail}", resumable())
-            continue
-
-        failed = verify.acceptance(wt, spec.acceptance)
-        if failed is not None:
-            rnd.update(verify_ok=False, verify_label="acceptance", verify_summary=failed.summary, outcome="verify failed",
-                       verify_failure=_failure_print(failed))
-            t.save()
-            events.append(t.id, "verified", round=n, ok=False, label="acceptance", summary=failed.summary)
-            _say(f"round {n}: hidden acceptance check failed ({failed.summary})")
-            d = decide.after_round(rev_rounds, tunables.value("round_rail"))
-            events.append(t.id, "decided", round=n, action=d.action, reason=d.reason)
-            if d.action == decide.STOP:
-                return _stop_result(t, d.reason, Status.ESCALATED, d.detail + f"; acceptance failed ({failed.summary})")
-            prompt = _next_prompt(base_prompt,
-                                  f"An acceptance check written by the orchestrator failed ({failed.summary}). It tests the "
-                                  f"spec's behaviour; fix the implementation, not the check.\n\n--- output tail ---\n{failed.tail}",
-                                  resumable())
-            continue
-        if spec.acceptance:
-            events.append(t.id, "verified", round=n, ok=True, label="acceptance", summary=f"{len(spec.acceptance)} passed")
-        strength = verify.test_strength(wt, t.base_sha)
-        if strength is not None:
-            rnd["tests_catch_change"] = strength.catches
-            rnd["changed_tests"] = list(strength.tests)
-            events.append(t.id, "verified", round=n, ok=strength.catches, label="tests on the original code",
-                          summary=strength.detail)
-
-        if not any(r.get("intent") for r in rev_rounds) and not t.context.get("carried_intent"):
-            # once per spec revision, before its first code review (a resumed task keeps a carried verdict)
-            _step(t, "intent", f"round {n}: intent review: is this the right change for the step? "
-                  f"(independent {cast.reviewer.name})", round=n, who=[cast.reviewer.name])
-            with tracing.phase(f"round {n}: intent review ({cast.reviewer.name})", "evaluator",
-                               **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
-                rnd["intent"] = _call(t, cast, "reviewer", lambda m: agents.review_intent(m, wt, spec.visible, t.base_sha,
-                                                     t.dir / "logs" / f"intent-{n}.txt", scratch, brief, context,
-                                                     decision_ids))
-                tracing.annotate(output=rnd["intent"])
-            if (gitutil.rev(wt, "HEAD") != rnd["head"] or not gitutil.is_clean(wt)
-                    or gitutil.current_branch(wt) != t.branch):
-                gitutil.git(wt, "checkout", "-q", "-f", "-B", t.branch, rnd["head"])
-                gitutil.discard_changes(wt)
-                rnd["intent_note"] = "the intent reviewer changed the worktree; its changes were undone"
-            t.save()
-            events.append(t.id, "intent_reviewed", round=n, verdict=rnd["intent"]["verdict"],
-                          reasons=rnd["intent"]["reasons"], advice=rnd["intent"]["advice"])
-            if rnd["intent"]["verdict"] == "redesign":
-                reasons = rnd["intent"]["reasons"]
-                why = "; ".join(f"{r['kind']}: {r['detail']} ({r['evidence']})" for r in reasons)
-                new, stop_info = redesigned("intent", [
-                    {"id": f"I{i}", "kind": r["kind"], "criterion": "the intent review", "quote": "",
-                     "detail": f"{r['detail']} (evidence: {r['evidence']})"} for i, r in enumerate(reasons, 1)],
-                    ("intent", f"not the right change for the step: {why}"))
-                if stop_info is not None:
-                    return _stop_result(t, *stop_info)
-                spec, prompt = new, continue_on(new, "intent")
-                continue
-        review = _review_round(t, spec, repo, wt, rnd, n, v, scratch, brief, models, cast, context, decision_ids)
-        rnd["review"] = review
-        rnd["outcome"] = review["verdict"]
-        tracing.annotate_round(n, review)
-        t.save()
-        events.append(t.id, "reviewed", round=n, verdict=review["verdict"], reviewers=review.get("reviewers"),
-                      blocking=decide.blocking_count(rnd), findings=review["findings"],
-                      unavailable=review.get("unavailable"))
-        d = decide.after_round(rev_rounds, tunables.value("round_rail"))
-        events.append(t.id, "decided", round=n, action=d.action, reason=d.reason, detail=d.detail)
-        if d.action == decide.STOP and d.reason == "spec_conflict":
-            conflicts = [f for f in decide.open_blocking(rnd) if f.get("basis") == "spec-conflict"]
-            new, stop_info = redesigned("spec_conflict", [
-                {"id": f"S{i}", "kind": "spec-conflict", "criterion": "the code review", "quote": "",
-                 "detail": f"{f.get('summary', '')} (evidence: {f.get('evidence', '')}; reproduction: "
-                           f"{f.get('reproduction', '')})"} for i, f in enumerate(conflicts, 1)],
-                ("spec_conflict", f"{d.detail}; inspect {t.worktree} or {t.dir / 'final.patch'}, then revise the "
-                                  f"spec (new task) or `agent-task discard {t.id}`"))
-            if stop_info is not None:
-                return _stop_result(t, *stop_info)
-            spec, prompt = new, continue_on(new, "spec conflict")
-            continue
-        if d.action == decide.MERGE:
-            t.save()
-            if os.environ.get(HOLD_ENV) == "1":
-                return {"outcome": "hold"}
-            return {"outcome": "merge"}
-        if d.action == decide.STOP:
-            _say(f"round {n}: stopping ({d.reason}): {d.detail}")
-            return _stop_result(t, d.reason, Status.ESCALATED,
-                                f"{d.detail}; inspect {t.worktree} or {t.dir / 'final.patch'}, then revise the spec "
-                                f"(new task) or `agent-task discard {t.id}`")
-        _say(f"round {n}: changes requested ({decide.blocking_count(rnd)} blocking)")
-        prompt = _next_prompt(base_prompt, _feedback_from_review(review), resumable())
+        # the first part that returns a RoundEnd ends the round; the later parts are not called
+        ended = (_round_implement(state) or _round_verify(state) or _round_intent(state) or _round_review(state)
+                 or _round_decide(state))
+        if ended.result is not None:
+            return ended.result
 
 
 def _finish_phase(t: Task, spec: Spec, outcome: str, stop_reason: str | None, stop_status: str | None,
