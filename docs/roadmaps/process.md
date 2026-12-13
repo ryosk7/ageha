@@ -72,3 +72,9 @@ purpose: The next step starts when one ends, within each endpoint's learned capa
 status: todo
 purpose: The person names a task by a short id like a git short hash; every command that takes a task id
   accepts it, and what the person reads shows it first (D-0059).
+
+### S12: Spec review converges by cutting
+status: todo
+purpose: A spec passes contract review in few passes: the architect cuts before it adds, a blocking
+  contract issue needs a scenario a real caller produces, and the purpose check asks whether the task moves its
+  step forward (D-0060).
