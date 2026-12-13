@@ -8,6 +8,7 @@ for a person, stopped). The views (ageha/tui.py) only draw what this module retu
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -174,6 +175,7 @@ class Action:
     who: str
     text: str       # one line
     body: str = ""  # the whole thought or message, for the detail view (empty for tool calls)
+    seq: int = 0    # order of a stream line within its process (0 for transcript actions)
 
 
 def transcript_actions(path: Path, who: str, worktree: str, limit: int = 400) -> list[Action]:
@@ -201,6 +203,147 @@ def transcript_actions(path: Path, who: str, worktree: str, limit: int = 400) ->
             elif c.get("type") == "text" and c.get("text", "").strip():
                 out.append(Action(ts, who, "💬 " + c["text"].strip().splitlines()[0], c["text"].strip()))
     return out
+
+
+# A runtime's stream file (agentkit/runtimes.py, "live stream of a headless call"): "#who\t<model>\n", then lines
+# "ts\tseq\t<reduced json>\n". Only complete lines count. It is read from its head line and a bounded tail.
+
+_STREAM_HEAD = 4096        # the most read for the "#who" line
+_STREAM_BLOCK = 64 * 1024  # the tail is read backwards in blocks of this size
+
+
+def _short(value, worktree: str) -> str:
+    s = str(value)
+    if worktree:
+        s = s.replace(worktree + "/", "").replace(worktree, ".")
+    return s.replace("\n", " ")
+
+
+def _reply(ts: float, who: str, text, seq: int, strip: bool = True) -> Action:
+    """A reply; `strip=False` keeps the text exactly as it is (joined agy deltas)."""
+    t = str(text or "")
+    t = t.strip() if strip else t
+    return Action(ts, who, "💬 " + (t.splitlines() or [""])[0], t, seq)
+
+
+def _stream_record(line: bytes, who: str, worktree: str):
+    """One complete stream line (without its "\n") as ("delta", step key, text, ts, seq) for an agy reply delta,
+    or ("acts", [Action, ...]) for anything else (an empty list for skipped or malformed lines)."""
+    parts = line.split(b"\t", 2)
+    if len(parts) != 3:
+        return ("acts", [])
+    try:
+        ts, seq = float(parts[0]), int(parts[1])
+        d = json.loads(parts[2].decode("utf-8"))  # invalid UTF-8 is invalid JSON (UnicodeDecodeError)
+    except (ValueError, RecursionError):
+        return ("acts", [])
+    if not isinstance(d, dict):
+        return ("acts", [])
+    out: list[Action] = []
+    msg, item, su = d.get("message"), d.get("item"), d.get("step_update")
+    if d.get("type") == "assistant" and isinstance(msg, dict) and isinstance(msg.get("content"), list):
+        for c in msg["content"]:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_use":
+                i = c.get("input") if isinstance(c.get("input"), dict) else {}
+                arg = i.get("file_path") or i.get("command") or i.get("pattern") or i.get("description") or ""
+                out.append(Action(ts, who, f"{c.get('name')} {_short(arg, worktree)}".strip(), "", seq))
+            elif c.get("type") == "thinking":
+                out.append(Action(ts, who, say("thinking…"), str(c.get("thinking") or "").strip(), seq))
+            elif c.get("type") == "text":
+                out.append(_reply(ts, who, c.get("text"), seq))
+    elif d.get("type") in ("item.started", "item.completed") and isinstance(item, dict):
+        kind, started = item.get("type"), d.get("type") == "item.started"
+        code = item.get("exit_code")
+        if kind == "command_execution" and started:
+            out.append(Action(ts, who, "$ " + _short(item.get("command") or "", worktree), "", seq))
+        elif kind == "command_execution" and isinstance(code, int) and not isinstance(code, bool) and code != 0:
+            out.append(Action(ts, who, f"$ {_short(item.get('command') or '', worktree)} (exit {code})", "", seq))
+        elif kind == "file_change" and isinstance(item.get("changes"), list):
+            paths = [_short(c["path"], worktree) for c in item["changes"] if isinstance(c, dict) and "path" in c]
+            out.append(Action(ts, who, ("edit " + " ".join(paths)).strip(), "", seq))
+        elif kind == "reasoning":
+            out.append(Action(ts, who, say("thinking…"), str(item.get("text") or "").strip(), seq))
+        elif kind == "agent_message" and not started:
+            out.append(_reply(ts, who, item.get("text"), seq))
+    elif d.get("event") == "step_update" and isinstance(su, dict):
+        if su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str):
+            return ("delta", json.dumps(su.get("step_index"), sort_keys=True), su["text_delta"], ts, seq)
+        if su.get("step_type") == "tool" and su.get("state") == "ACTIVE":
+            info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+            p = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+            arg = p.get("Path") or p.get("CommandLine") or p.get("Command") or p.get("Query") or p.get("Pattern") or ""
+            out.append(Action(ts, who, f"{su.get('tool_name')} {_short(arg, worktree)}".strip(), "", seq))
+    return ("acts", out)
+
+
+class _Backward:
+    """Stream records fed newest first. `done` holds the fully determined actions, newest first; the record fed
+    last (with the agy delta group it belongs to) stays open, since lines before it may still change it."""
+
+    def __init__(self, who: str):
+        self.who = who
+        self.done: list[Action] = []
+        self.open = None  # ("acts", actions) or ["delta", key, [texts, newest first], ts, seq]
+
+    def _close(self) -> None:
+        if self.open is None:
+            return
+        if self.open[0] == "acts":
+            self.done.extend(reversed(self.open[1]))
+        elif text := "".join(reversed(self.open[2])):
+            self.done.append(_reply(self.open[3], self.who, text, self.open[4], strip=False))
+        self.open = None
+
+    def feed(self, rec) -> None:
+        if rec[0] == "delta" and self.open is not None and self.open[0] == "delta" and self.open[1] == rec[1]:
+            self.open[2].append(rec[2])
+            return
+        self._close()
+        self.open = ["delta", rec[1], [rec[2]], rec[3], rec[4]] if rec[0] == "delta" else rec
+
+    def finish(self) -> None:
+        self._close()
+
+
+def stream_actions(path: Path, worktree: str, limit: int = 400) -> list[Action]:
+    """The last `limit` actions of a runtime's stream file, oldest first, read from its head line and a tail that
+    grows backwards only until `limit` actions are fully determined (or the head is reached)."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(_STREAM_HEAD)
+            nl = head.find(b"\n")
+            if nl < 0 or not head.startswith(b"#who\t"):
+                return []
+            who = head[5:nl].decode("utf-8", errors="replace")
+            start = nl + 1                 # the line right after "#who"
+            pos = f.seek(0, os.SEEK_END)   # the region read so far is [pos, end of file)
+            acc = _Backward(who)
+            carry, fragment = b"", True    # carry: bytes from pos to the next "\n"; fragment: still the final one
+            while pos > start and len(acc.done) < limit:
+                n = min(_STREAM_BLOCK, pos - start)
+                pos -= n
+                cached = head[pos:pos + n]  # bytes the head read already holds are not read again
+                f.seek(pos + len(cached))
+                data = cached + f.read(n - len(cached)) + carry
+                if fragment:
+                    if b"\n" not in data:
+                        carry = data
+                        continue
+                    data, fragment = data[:data.rindex(b"\n")], False
+                lines = data.split(b"\n")
+                carry = lines[0]
+                for line in reversed(lines[1:]):
+                    acc.feed(_stream_record(line, who, worktree))
+            if pos <= start and not fragment:
+                acc.feed(_stream_record(carry, who, worktree))
+                acc.finish()
+            elif pos <= start:
+                acc.finish()
+    except OSError:
+        return []
+    return list(reversed(acc.done[:limit]))
 
 
 def _ts(value: str | None) -> float:
