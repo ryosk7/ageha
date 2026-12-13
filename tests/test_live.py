@@ -594,5 +594,160 @@ class HandoffTest(unittest.TestCase):
             self.assertEqual(json.loads(report.read_text()), {"status": "merged", "exit": 0, "text": "ok"})
 
 
+class StreamFeedTest(unittest.TestCase):
+    """The dashboard reads every model's work live from the task's runtime stream files (chat/S7, part 3a)."""
+
+    def setUp(self):
+        from ageha import fleet
+        from agentkit import store
+        self.fleet = fleet
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg = self.root / "cfg"
+        for p in (mock.patch.object(store, "ROOT", self.root / "state"),
+                  mock.patch.object(fleet, "_config_dirs", return_value=[("fam", self.cfg)])):
+            p.start()
+            self.addCleanup(p.stop)
+        self.t = task(id="t", created=100.0, status=Status.RUNNING, pid=os.getpid())
+
+    def stream(self, name, who, lines, mtime=None):
+        logs = self.t.dir / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        body = f"#who\t{who}\n" + "".join(f"{ts}\t{seq}\t{json.dumps(d)}\n" for ts, seq, d in lines)
+        f = logs / name
+        f.write_text(body)
+        if mtime is not None:
+            os.utime(f, (mtime, mtime))
+        return f
+
+    @staticmethod
+    def tool(name, path):
+        return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name,
+                                                             "input": {"file_path": path}}]}}
+
+    @staticmethod
+    def command(cmd):
+        return {"type": "item.started", "item": {"type": "command_execution", "command": cmd}}
+
+    @staticmethod
+    def agy_tool(path):
+        return {"event": "step_update", "step_update": {"step_type": "tool", "state": "ACTIVE", "tool_name": "View",
+                                                         "tool_info": {"parameters": {"Path": path}}}}
+
+    def feed(self):
+        console = Console(width=100, record=True, file=io.StringIO())
+        console.print(tui.feed_view(self.t, now=500.0))
+        return console.export_text()
+
+    def test_the_feed_shows_every_role_from_its_stream_file_without_a_worktree(self):
+        self.stream("implement-1.stream", "impl-m", [(200.0, 1, self.command("make test"))])
+        self.stream("review-1-a.stream", "rev-m", [(201.0, 1, self.tool("Read", "a.py"))])
+        self.stream("architect.stream", "arch-m", [(202.0, 1, self.agy_tool("b.py"))])
+        out = self.feed()
+        self.assertIn("$ make test", out)
+        self.assertIn("Read a.py", out)
+        self.assertIn("View b.py", out)
+        self.assertNotIn("No activity yet", out)
+        self.assertEqual([a.who for a in tui.activity(self.t)], ["impl-m", "rev-m", "arch-m"])
+
+    def test_a_stream_without_actions_shows_no_activity_yet(self):
+        self.stream("implement-1.stream", "impl-m", [])
+        self.stream("review-1-a.stream", "rev-m", [(200.0, 1, {"type": "thread.started"})])
+        (self.t.dir / "logs" / "partial.stream").write_text('#who\tx\n200.0\t1\t{"type": "assis')
+        self.assertEqual(tui.activity(self.t), [])
+        self.assertIn("No activity yet", self.feed())
+
+    def test_transcripts_and_streams_merge_by_time_then_seq_stably(self):
+        self.t.worktree = "/w/t"
+        proj = board.project_dir(self.cfg, self.t.worktree)
+        proj.mkdir(parents=True)
+        (proj / "s.jsonl").write_text(json.dumps({"timestamp": "1970-01-01T00:05:00Z", "message": {
+            "role": "assistant", "content": [{"type": "tool_use", "name": "Edit",
+                                              "input": {"file_path": "/w/t/x.py"}}]}}) + "\n")
+        self.stream("review-1-a.stream", "rev-m", [(301.0, 2, self.tool("Read", "/w/t/late.py")),
+                                                   (250.0, 5, self.tool("Read", "/w/t/b.py")),
+                                                   (250.0, 5, self.tool("Read", "/w/t/c.py"))])
+        self.stream("review-1-b.stream", "rev-n", [(250.0, 3, self.tool("Grep", "/w/t/a.py"))])
+        acts = self.fleet.task_actions(self.t)
+        self.assertEqual([a.text for a in acts],
+                         ["Grep a.py", "Read b.py", "Read c.py", "Edit x.py", "Read late.py"])
+        self.assertEqual(acts[3].who, "fam")
+        self.assertEqual(tui.activity(self.t), acts)
+
+    def test_files_last_modified_before_since_are_not_read(self):
+        self.stream("old.stream", "old-m", [(150.0, 1, self.command("old"))], mtime=150.0)
+        self.stream("new.stream", "new-m", [(400.0, 1, self.command("new"))], mtime=400.0)
+        self.assertEqual([a.text for a in self.fleet.task_actions(self.t, since=300.0)], ["$ new"])
+        self.assertEqual([a.text for a in self.fleet.task_actions(self.t)], ["$ old", "$ new"])
+
+    def test_a_stream_file_that_vanishes_before_its_check_is_skipped(self):
+        kept = self.stream("a.stream", "m", [(200.0, 1, self.command("kept"))])
+        gone = self.t.dir / "logs" / "b.stream"
+        with mock.patch.object(Path, "glob", return_value=iter([kept, gone])):
+            acts = self.fleet.task_actions(self.t)
+        self.assertEqual([a.text for a in acts], ["$ kept"])
+
+    def test_only_stream_files_are_read_never_the_prompt(self):
+        logs = self.t.dir / "logs"
+        logs.mkdir(parents=True)
+        secret = "#who\tm\n200.0\t1\t" + json.dumps(self.command("PROMPT-TEXT")) + "\n"
+        (logs / "implement-1.prompt").write_text(secret)
+        (logs / "prompt.txt").write_text(secret)
+        self.stream("implement-1.stream", "m", [(200.0, 1, self.command("ok"))])
+        self.assertEqual([a.text for a in self.fleet.task_actions(self.t)], ["$ ok"])
+        self.assertNotIn("PROMPT-TEXT", self.feed())
+
+    def test_parallel_reviewers_all_show_and_the_row_shows_the_latest_with_its_model(self):
+        self.stream("review-1-a.stream", "rev-a", [(200.0, 1, self.tool("Read", "a.py")),
+                                                   (220.0, 4, self.tool("Read", "a2.py"))])
+        self.stream("review-1-b.stream", "rev-b", [(210.0, 2, self.tool("Grep", "b.py")),
+                                                   (230.0, 6, self.tool("Grep", "b2.py"))])
+        e = self.fleet.Entry("t", "task", self.t.title, "impl", since=205.0, task=self.t)
+        self.assertEqual([(a.who, a.text) for a in self.fleet.detail(e)],
+                         [("rev-b", "Grep b.py"), ("rev-a", "Read a2.py"), ("rev-b", "Grep b2.py")])
+        step = board.Step("review", board.ACTIVE, 205.0)
+        with mock.patch.object(tui, "_steps", return_value=([step], [])):
+            rows = tui._entry_rows(e, False, now=240.0)
+            side = Console(width=120, record=True, file=io.StringIO())
+            side.print(tui.side([self.t], now=240.0))
+            card = Console(width=120, record=True, file=io.StringIO())
+            card.print(tui._running_card(self.t, now=240.0))
+        self.assertTrue(rows[1].plain.endswith("rev-b: Grep b2.py"), rows[1].plain)
+        self.assertIn("rev-b: Grep b2.py", side.export_text())
+        self.assertIn("rev-b: Grep b2.py", card.export_text())
+        self.assertNotIn("rev-a: Read a2.py", side.export_text())
+
+    def test_a_task_transcript_is_labelled_by_its_config_dir_not_by_the_planned_implementer(self):
+        self.t.worktree = "/w/t"
+        proj = board.project_dir(self.cfg, self.t.worktree)
+        proj.mkdir(parents=True)
+        (proj / "s.jsonl").write_text(json.dumps({"timestamp": "1970-01-01T00:05:00Z", "message": {
+            "role": "assistant", "content": [{"type": "tool_use", "name": "Edit",
+                                              "input": {"file_path": "/w/t/x.py"}}]}}) + "\n")
+        e = self.fleet.Entry("t", "task", self.t.title, "planned-impl", transcripts=(proj / "s.jsonl",),
+                             worktree=self.t.worktree, since=200.0, task=self.t)
+        self.assertEqual([(a.who, a.text) for a in self.fleet.detail(e)], [("fam", "Edit x.py")])
+        with mock.patch.object(tui, "_steps", return_value=([board.Step("review", board.ACTIVE, 200.0)], [])):
+            row = tui._entry_rows(e, False, now=400.0)[1].plain
+        self.assertTrue(row.endswith("fam: Edit x.py"), row)
+        self.assertNotIn("planned-impl", row)
+
+    def test_a_step_that_just_started_still_shows_the_tasks_latest_action_on_its_row(self):
+        self.stream("implement-1.stream", "impl-m", [(200.0, 1, self.command("make test"))], mtime=200.0)
+        e = self.fleet.Entry("t", "task", self.t.title, "impl", since=300.0, task=self.t)
+        self.assertEqual(self.fleet.detail(e), [])  # the detail starts at the current step
+        step = board.Step("review", board.ACTIVE, 300.0)
+        with mock.patch.object(tui, "_steps", return_value=([step], [])):
+            row = tui._entry_rows(e, False, now=305.0)[1].plain
+            side = Console(width=120, record=True, file=io.StringIO())
+            side.print(tui.side([self.t], now=305.0))
+            card = Console(width=120, record=True, file=io.StringIO())
+            card.print(tui._running_card(self.t, now=305.0))
+        self.assertTrue(row.endswith("impl-m: $ make test"), row)
+        self.assertIn("impl-m: $ make test", side.export_text())
+        self.assertIn("impl-m: $ make test", card.export_text())
+
+
 if __name__ == "__main__":
     unittest.main()
