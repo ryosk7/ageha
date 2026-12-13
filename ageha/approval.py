@@ -33,7 +33,7 @@ def candidates(task_id: str | None = None) -> list[Task]:
     still exists (approving one overrides the reviewers).
     """
     if task_id:
-        return [store.load(task_id)]
+        return [store.load(store.resolve(task_id))]
     tasks = store.all_tasks()
     superseded = task.successors(tasks)
     escalated = [t for t in tasks

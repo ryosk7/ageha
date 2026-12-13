@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -73,6 +74,10 @@ class Task:
     def dir(self) -> Path:
         return ROOT / "tasks" / self.id
 
+    @property
+    def short(self) -> str:
+        return short_id(self.id)
+
     def save(self) -> None:
         self.updated = time.time()
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -103,6 +108,29 @@ def new_id(title: str, reserve: bool = True) -> str:
         except FileExistsError:
             n += 1
             candidate = f"{base}-{n}"
+
+
+class AmbiguousId(KeyError):
+    """A typed task id (a prefix) that matches more than one task; the message names each as `<short> <long>`."""
+
+
+def short_id(task_id: str) -> str:
+    """The id the person types, like a git short hash (D-0059). Derived from the long id, so nothing is stored."""
+    return hashlib.sha1(task_id.encode()).hexdigest()[:7]
+
+
+def resolve(ref: str) -> str:
+    """The long id for a long id, a short id, or a unique prefix (at least 4 characters) of either."""
+    base = ROOT / "tasks"
+    ids = [p.name for p in sorted(base.iterdir()) if (p / "task.json").is_file()] if base.is_dir() else []
+    if ref in ids:
+        return ref
+    matches = [i for i in ids if i.startswith(ref) or short_id(i).startswith(ref)] if len(ref) >= 4 else []
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise KeyError(f"no such task: {ref}")
+    raise AmbiguousId(f"ambiguous task id {ref}: " + ", ".join(f"{short_id(i)} {i}" for i in matches))
 
 
 def pid_alive(pid: int | None) -> bool:

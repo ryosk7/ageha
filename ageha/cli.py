@@ -65,7 +65,8 @@ def cmd_status(task_id: str | None) -> int:
     superseded = task.successors(tasks)
     for t in tasks[-20:]:
         if t.id in superseded:
-            print(f"{views.pad(f'superseded by {superseded[t.id]}', 32)}  {t.id}  {t.title[:60]}")
+            print(f"{views.pad(f'superseded by {superseded[t.id]}', 32)}  {t.id}  "
+                  f"{t.title[:60]}")
         else:
             print(views.one_line(t))
     waiting = approval.waiting(tasks)
@@ -107,9 +108,9 @@ def cmd_discard(task_id: str) -> int:
         return 2
     t = store.load(task_id)
     if t.final_patch:
-        print(say("Discarded: {task_id} (work saved to {path})", task_id=t.id, path=t.final_patch))
+        print(say("Discarded: {task_id} (work saved to {path})", task_id=task_id, path=t.final_patch))
     else:
-        print(say("Discarded: {task_id} (there were no changes to save)", task_id=t.id))
+        print(say("Discarded: {task_id} (there were no changes to save)", task_id=task_id))
     return 0
 
 
@@ -253,6 +254,50 @@ def cmd_queue(argv: list[str]) -> int:
     return 0
 
 
+def _long_id(ref: str) -> str:
+    """The long id for a typed task id; an id with no match stays as typed, so the command reports it as before.
+    Raises store.AmbiguousId."""
+    try:
+        return store.resolve(ref)
+    except store.AmbiguousId:
+        raise
+    except KeyError:
+        return ref
+
+
+def _id_index(cmd: str, rest: list[str]) -> int | None:
+    """Where the task id is in `rest` for the commands that take one id."""
+    if cmd in ("discard", "status", "approve", "history", "watch"):
+        return next((i for i, arg in enumerate(rest) if not arg.startswith("-")), None)
+    if cmd == "resume":
+        # agent-task resume (agentkit/cli.py) has only options with a value (--spec, --over-budget) besides -h
+        i = 0
+        while i < len(rest):
+            arg = rest[i]
+            if arg == "--":
+                return i + 1 if i + 1 < len(rest) else None
+            if not arg.startswith("-"):
+                return i
+            i += 1 if "=" in arg else 2
+    return None
+
+
+def _resolve_ids(cmd: str, rest: list[str]) -> list[str]:
+    """`rest` with the task id(s) the person typed (short id, prefix or long id) replaced by long ids (D-0059);
+    everything else stays as typed. Raises store.AmbiguousId."""
+    rest = list(rest)
+    if cmd in ("discard", "resume"):  # their parser owns help: asked for, it is shown whatever the id
+        options = rest[:rest.index("--")] if cmd == "resume" and "--" in rest else rest
+        if "-h" in options or "--help" in options:
+            return rest
+    if cmd == "recheck":
+        return [_long_id(arg) for arg in rest]
+    i = _id_index(cmd, rest)
+    if i is not None:
+        rest[i] = _long_id(rest[i])
+    return rest
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
@@ -270,6 +315,11 @@ def main(argv: list[str] | None = None) -> int:
         except (EOFError, KeyboardInterrupt):
             print("\nageha: the questions were skipped; they come again next time (or `ageha config`).")
     cmd, rest = argv[0], argv[1:]
+    try:
+        rest = _resolve_ids(cmd, rest)
+    except store.AmbiguousId as exc:
+        print(exc.args[0], file=sys.stderr)
+        return 2
     if cmd == "config":
         return onboarding.main(rest)
     if cmd == "run":
