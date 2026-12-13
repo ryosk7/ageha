@@ -262,7 +262,7 @@ class GuaranteeTest(unittest.TestCase):
             with mock.patch.object(agents, "review_code", return_value=valid) as stub:
                 out = reviewers.review_extra(models, repo, "prompt", Path(tmp) / "logs", 1, Path(tmp) / "scratch",
                                              guarantees=("G1",))
-            self.assertEqual(set(out), {"alpha", "beta"})
+            self.assertEqual(out, {"alpha": valid, "beta": valid})
             # Counted from the recorded call list: review_extra calls the stub from several threads, and
             # Mock.call_count is bumped with an unlocked `+= 1` that can lose an update under load, while
             # each call's list.append is atomic.
