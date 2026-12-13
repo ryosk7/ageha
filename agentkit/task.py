@@ -355,6 +355,8 @@ def _back_at(message: str, now: float) -> float:
     h = h % 12 + (12 if ampm == "PM" else 0) if ampm else h
     t = time.localtime(now)
     at = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, h, mi, 0, 0, 0, -1))
+    if (h, mi) == (t.tm_hour, t.tm_min):  # the CLI prints the minute: this reset is the one passing now
+        return at
     return at + 86400 if at <= now else at
 
 
