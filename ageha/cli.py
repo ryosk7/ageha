@@ -16,6 +16,8 @@
   ageha resume ID [--spec S]   continue a stopped task's saved work (optionally with an amended spec)
   ageha queue [add SPEC [-C DIR] [--base B] [--after ID ...] | drop ID | fill]
                                queued specs start by themselves when a running task ends, within capacity
+  ageha priority [done REASON] why a review of the order of roadmaps, steps and queued tasks is due; done:
+                               record the review with its reason (D-0058)
   ageha setup [--check]        make this machine match the repository (launchers, model connections, hooks, venv)
   ageha config [show|set|unset] [--project]  your settings (asked once at first run): report language, commit
                                author, trailer, merge mode, notifications; per project with --project
@@ -264,6 +266,37 @@ def _long_id(ref: str) -> str:
         return ref
 
 
+def _decision_dirs() -> list[Path]:
+    from agentkit import decisions, gitutil
+    dirs = [decisions.personal_dir()]
+    try:
+        dirs.insert(0, gitutil.toplevel(Path.cwd()) / decisions.DIR)
+    except gitutil.GitError:
+        pass
+    return [d for d in dirs if d.is_dir()]
+
+
+def cmd_priority(argv: list[str]) -> int:
+    """The moments that make a priority review due (D-0058); `done REASON` records the review."""
+    import time
+    from agentkit import priority
+    done = argv[:1] == ["done"]
+    if argv and not (done and len(argv) == 2 and argv[1].strip()):
+        print("ageha priority [done REASON]", file=sys.stderr)
+        return 2
+    now = time.time()
+    moments, covered_until, decisions_until = priority.due(now, _decision_dirs())
+    if done:
+        priority.record(argv[1], moments, covered_until, decisions_until, now)
+    for line in moments:
+        print(line)
+    if done:
+        print(say("Recorded."))
+    elif not moments:
+        print(say("No priority review is due."))
+    return 0
+
+
 def _id_index(cmd: str, rest: list[str]) -> int | None:
     """Where the task id is in `rest` for the commands that take one id."""
     if cmd in ("discard", "status", "approve", "history", "watch"):
@@ -357,6 +390,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_models(rest)
     if cmd == "queue":
         return cmd_queue(rest)
+    if cmd == "priority":
+        return cmd_priority(rest)
     if cmd == "deps":
         from . import deps
         return deps.main(rest)
