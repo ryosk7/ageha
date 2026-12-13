@@ -65,6 +65,9 @@ _ALL = (
     Tunable("pane_gone_checks", 3, (1, 20), "failed `rex` calls in a row on a pane that was still open"),
     # the chat (ageha/chief.py; the person's setting chief_context_messages overrides it)
     Tunable("chief_context_messages", 30, (1, 500), "messages chief needed in its window to answer"),
+    # the chat log (ageha/chatlog.py)
+    Tunable("chatlog_busy_timeout_s", 60, (1, 600), "how long chat log writers waited for the database lock "
+            "before it was free"),
     # the harness's own upkeep
     Tunable("hygiene_review_timeout_s", 1800, (60, 7200), "wall time of hygiene reviews that finished"),
     Tunable("optimizer_fetch_limit", 20000, (1000, 500000), "trace observations a week of work produces"),
