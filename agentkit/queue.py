@@ -115,11 +115,11 @@ def add(spec: Path, repo: Path, after=(), base: str | None = None) -> Entry:
     with lock():
         d = _load()
         known = {e["id"] for e in d["entries"]}
-        for item in after:
+        for i, item in enumerate(after):
             if item in known:
                 continue
             try:
-                store.load(item)
+                after[i] = store.resolve(item)  # a short id or prefix is stored as the long id (D-0059)
             except KeyError:
                 raise QueueError(f"--after {item}: no such task or queue entry") from None
         d["seq"] += 1
