@@ -17,11 +17,12 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
+from . import admission, agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -705,6 +706,106 @@ def _round_continue_on(state: RoundState, new: Spec, reason: str) -> str:
     return f"{state.base_prompt}\n\n{note}" if not _round_resumable(state) else f"{note}\n\nAMENDED SPEC:\n{new.visible}"
 
 
+MENTOR_NO_RECORD = "(no record of the call's tool use)"
+MENTOR_WITHHELD = "(withheld: the mentor's data leaves this machine)"
+
+
+def _mentor_for(cast: fit.Team, implementer: registry.Model) -> registry.Model | None:
+    """The architect mentors an implementer that runs past the mentor time, when it is another model, its
+    runtime enforces read-only access (runtimes.READ_ONLY) and its data goes to no new vendor (D-0051): it is
+    local, or it is the task's primary reviewer, which receives the diff anyway. Else there is no mentor."""
+    m = cast.architect
+    if m is None or fit._same_model(m, implementer) or m.runtime not in runtimes.READ_ONLY:
+        return None
+    if m.egress is not False and m.name != cast.reviewer.name:
+        return None
+    return m
+
+
+def _tool_uses(event) -> list[str]:
+    """The `name` and `input` of each tool_use item of a claude-code event (runtimes._StreamReducer.reduce);
+    nothing else of it: the model's text and thinking never reach a mentor."""
+    msg = event.get("message") if isinstance(event, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(content, list):
+        return []
+    return [json.dumps({k: it[k] for k in ("name", "input") if k in it}, ensure_ascii=False)
+            for it in content if isinstance(it, dict) and it.get("type") == "tool_use"]
+
+
+def _mentor_progress(stream: Path) -> str:
+    """The tool calls of a timed-out call from its stream file (agentkit/runtimes.py `_exec`): of each complete
+    "ts\\tseq\\tjson" line after the "#who" line, the tool_use items' name and input; the last part only."""
+    try:
+        raw = stream.read_text(errors="replace")
+    except OSError:
+        return MENTOR_NO_RECORD
+    lines = raw.split("\n")[:-1]  # only lines that end with "\n" are complete
+    if not lines or not lines[0].startswith("#who\t"):
+        return MENTOR_NO_RECORD
+    out = []
+    for line in lines[1:]:
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        try:
+            out.extend(_tool_uses(json.loads(parts[2])))
+        except (ValueError, RecursionError):
+            continue
+    return "\n".join(out)[-8000:] if out else MENTOR_NO_RECORD
+
+
+def _mentored_implement(state: RoundState, m: registry.Model, mentor: registry.Model, prompt: str, log: Path,
+                        resume: str | None, pane) -> agents.Reply:
+    """The round's first implement call, cut at mentor_after_s: past it the architect reads the work so far and
+    advises, and the implementer continues in a fresh session with the advice and the full timeout."""
+    after = tunables.value("mentor_after_s")
+    started = time.monotonic()
+    try:
+        return agents.implement(m, state.wt, prompt, log, resume=resume, pane=pane, timeout_s=after)
+    except agents.AgentError as e:
+        if e.kind != "timeout":
+            raise
+        if isinstance(e.__cause__, admission.Timeout):  # it waited for a slot and never ran: no mentor
+            return agents.implement(m, state.wt, prompt, log, resume=resume, pane=pane)
+    elapsed = round(time.monotonic() - started)
+    before = gitutil.rev(state.wt, "HEAD")
+    gitutil.commit_all(state.wt, f"agent-task {state.t.id} round {state.n} (before the mentor)")
+    try:
+        return _advised_implement(state, m, mentor, log, pane, after, elapsed)
+    finally:
+        # the checkpoint folds into the round's one commit (the round's own commit_all): an edit made before the
+        # mentor and reverted after it leaves no commit for the merge gate's rebase to replay. Staging first (as
+        # that commit_all does) resolves unmerged entries a three-way patch may leave, which a soft reset refuses.
+        gitutil.stage_all(state.wt)
+        gitutil.git(state.wt, "reset", "-q", "--soft", before)
+
+
+def _advised_implement(state: RoundState, m: registry.Model, mentor: registry.Model, log: Path, pane,
+                       after: int, elapsed: int) -> agents.Reply:
+    """The mentor's advice on the checkpointed work, then the implementer's second call with it."""
+    events.append(state.t.id, "mentored", round=state.n, mentor=mentor.name, elapsed_s=elapsed, mentor_after_s=after)
+    _say(f"round {state.n}: the implementer ran past {after}s; {mentor.name} advises")
+    # private data stays local (D-0044): the stream is read only when neither the mentor nor the implementer
+    # (who gets the advice) sends data off this machine
+    progress = (_mentor_progress(log.with_suffix(".stream")) if mentor.egress is False and m.egress is False
+                else MENTOR_WITHHELD)
+    # bytes, decoded leniently: a non-UTF-8 source file must not end the round before the mentor runs
+    diff = subprocess.run(["git", "-C", str(state.wt), "diff", f"{state.t.base_sha}...HEAD"],
+                          capture_output=True).stdout.decode(errors="replace")[:20000]
+    rest = state.prompt[len(state.base_prompt):] if state.prompt.startswith(state.base_prompt) else state.prompt
+    again = f"{state.base_prompt}\n\nThe work so far is in the repository; continue it.\n\n{rest}"
+    try:
+        with tempfile.TemporaryDirectory(prefix="ageha-mentor-") as cwd:  # no repository file in its reach
+            advice = agents.mentor(mentor, Path(cwd), state.spec.visible, progress, diff,
+                                   state.t.dir / "logs" / f"mentor-{state.n}.txt")
+        again += ("\n\nAdvice from a mentor who read your log and diff (follow it unless the spec says otherwise):\n"
+                  + advice)
+    except agents.AgentError as e:
+        events.append(state.t.id, "mentor_failed", round=state.n, mentor=mentor.name, kind=e.kind, error=str(e)[:500])
+    return agents.implement(m, state.wt, again, log, resume=None, pane=pane)
+
+
 def _round_implement(state: RoundState) -> RoundEnd | None:
     """The round's implementation (pipeline-graph/S2); ends the round on a consult or the budget."""
     state.n += 1
@@ -717,6 +818,7 @@ def _round_implement(state: RoundState) -> RoundEnd | None:
                        **tracing.metadata(agent=state.cast.implementer.name, round=state.n)):
         try:
             first = state.cast.implementer
+            calls = []
 
             def implement(m: registry.Model):
                 # a model that took over mid-task starts afresh: the whole brief, and the work so far is in
@@ -725,9 +827,13 @@ def _round_implement(state: RoundState) -> RoundEnd | None:
                 p = (f"{state.base_prompt}\n\nThe work so far is in the repository; continue it.\n\n{state.prompt}"
                      if fresh and not state.prompt.startswith(state.base_prompt) else state.prompt)
                 log = f"implement-{state.n}.txt" if not fresh else f"implement-{state.n}-{m.name}.txt"  # keep the failed one's
-                return agents.implement(m, state.wt, p, state.t.dir / "logs" / log,
-                                        resume=state.t.implementer_session if _round_resumable(state) else None,
-                                        pane=rexui.agent_host(state.t))
+                resume = state.t.implementer_session if _round_resumable(state) else None
+                pane = rexui.agent_host(state.t)
+                calls.append(m)
+                mentor = _mentor_for(state.cast, m) if len(calls) == 1 else None
+                if mentor is None or fit.settings(m, "implement").timeout_s <= tunables.value("mentor_after_s"):
+                    return agents.implement(m, state.wt, p, state.t.dir / "logs" / log, resume=resume, pane=pane)
+                return _mentored_implement(state, m, mentor, p, state.t.dir / "logs" / log, resume, pane)
 
             reply = _call(state.t, state.cast, "implementer", implement)
         finally:
