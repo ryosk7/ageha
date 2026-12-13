@@ -1203,5 +1203,100 @@ if pid == 0:
         self.assertEqual(self._holds(scope), [])
 
 
+class HoldersTest(unittest.TestCase):
+    """G9: admission.holders counts the live holders of one scope."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": self.tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_no_state_is_zero(self):
+        self.assertEqual(admission.holders("h:none"), 0)  # no admission dir
+        with admission.slot("h:other", 1, 5.0):
+            self.assertEqual(admission.holders("h:none"), 0)  # the dir exists, the scope's lock file does not
+
+    def test_counts_live_holders_and_not_released_ones(self):
+        with admission.slot("h:s", 3, 5.0):
+            self.assertEqual(admission.holders("h:s"), 1)
+            with admission.slot("h:s", 3, 5.0):
+                self.assertEqual(admission.holders("h:s"), 2)
+                with admission.slot("h:t", 3, 5.0):
+                    self.assertEqual(admission.holders("h:s"), 2)  # another scope's holder is not counted
+            self.assertEqual(admission.holders("h:s"), 1)
+        self.assertEqual(admission.holders("h:s"), 0)
+
+    def test_a_dead_holders_leftover_file_is_not_counted_nor_removed(self):
+        with admission.slot("h:d", 2, 5.0):
+            pass
+        d = Path(self.tmp.name) / "admission"
+        leftover = d / f"{admission._digest('h:d')}.hold.1.2.dead"
+        leftover.write_bytes(b"")  # an unlocked hold file, as a holder that died leaves it
+        self.assertEqual(admission.holders("h:d"), 0)
+        self.assertTrue(leftover.exists())  # counted without cleanup
+
+    def test_a_busy_state_lock_raises_timeout(self):
+        with admission.slot("h:busy", 1, 5.0):
+            pass
+        lock = Path(self.tmp.name) / "admission" / f"{admission._digest('h:busy')}.lock"
+        with open(lock, "ab") as f, mock.patch.object(modelfacts, "FACTS_LOCK_WAIT_S", 0.2):
+            fcntl.flock(f, fcntl.LOCK_EX)  # holders opens its own description: the locks conflict
+            with self.assertRaises(admission.Timeout):
+                admission.holders("h:busy")
+
+
+class ModelsAdmissionSectionTest(unittest.TestCase):
+    """G6: `ageha models` shows one Admission line per scope with state, and no section without state."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": self.tmp.name,
+                                           "AGEHA_MODELS_OVERLAY": str(Path(self.tmp.name) / "no-overlay.json")})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def _models(self) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        from ageha import cli
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = cli.cmd_models([])
+        return rc, out.getvalue()
+
+    def test_no_state_no_section(self):
+        rc, out = self._models()
+        self.assertEqual(rc, 0)
+        self.assertIn("Seen per endpoint", out)
+        self.assertNotIn("Admission", out)
+
+    def test_one_line_per_scope(self):
+        with admission.slot("codex-cli:a", 2, 5.0):
+            pass
+        with admission.slot("claude-code:b:1", 2, 5.0), admission.slot("claude-code:b:1", 2, 5.0):
+            admission.report("claude-code:b:1", overflowed_under_load=True, ok=False)
+            rc, out = self._models()
+        self.assertEqual(rc, 0)
+        section = out[out.index("\nAdmission:"):].strip().splitlines()
+        self.assertEqual(section[0], "Admission:")
+        self.assertEqual(len(section), 3, out)
+        self.assertRegex(section[1], r"^  claude-code:b:1: limit 1, 2 holding, last change 2 → 1 "
+                                     r"\(overflow_under_load, \d+m ago\)$")
+        self.assertEqual(section[2], "  codex-cli:a: limit 2, 0 holding, last change none yet")
+
+    def test_unavailable_status_replaces_the_section(self):
+        for failure in (admission.Timeout("admission timeout for x: state lock busy"), OSError("disk gone")):
+            with self.subTest(failure=type(failure).__name__), \
+                    mock.patch.object(admission, "status", side_effect=failure):
+                rc, out = self._models()
+            self.assertEqual(rc, 0)
+            self.assertIn("Seen per endpoint", out)
+            self.assertIn(f"Admission: unavailable ({failure})", out)
+
+
 if __name__ == "__main__":
     unittest.main()

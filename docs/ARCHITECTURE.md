@@ -113,6 +113,7 @@ Every event goes into an append-only event log (SQLite). State and the next step
 | A policy that derives behaviour from traits | `agentkit/fit.py` (pure functions) | Hard-coded roles and settings |
 | Tunables: every runtime-shaping number a starting value with a rail, learned values local and audited | `agentkit/tunables.py`, `tests/test_tunables.py` (rejects new fixed constants) | Limits set for one situation outliving it (D-0044) |
 | Connection adapters | `agentkit/runtimes.py`, `adapters/anthropic_proxy.py`, `bin/ageha-agent` | Differences between CLIs leaking everywhere |
+| Adaptive admission: every runtime call waits for a slot of its endpoint's scope across ageha processes; the limit starts at the model's concurrency, drops on an overflow or rate limit under load and grows back after successes; `ageha models` shows it | `agentkit/admission.py`, `agentkit/runtimes.py` (`_admission_slot`, `_report`) | Calls overrunning an endpoint's capacity (D-0033, D-0044) |
 | Reproducible environment and pinned dependencies | `ageha setup`, `ageha deps`, `deps.json` | Manual setup; unchecked updates |
 | Improvement proposals | `ageha optimize propose` | Measurements that never lead to improvements |
 

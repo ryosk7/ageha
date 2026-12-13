@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from agentkit import modelfacts as mf  # noqa: E402
-from agentkit import panes, registry, runtimes  # noqa: E402
+from agentkit import admission, panes, registry, runtimes  # noqa: E402
 from agentkit.registry import Model  # noqa: E402
 
 
@@ -363,7 +363,7 @@ class RuntimeFactsTest(unittest.TestCase):
             f"deadline = time.monotonic() + 10\nwhile not Path({str(go)!r}).exists() and time.monotonic() < deadline:\n"
             "    time.sleep(0.02)\nprint(json.dumps({'type': 'result', 'is_error': False, 'result': prompt.strip()}))\n",
         )
-        m = self._model("mc-conc", "claude-code", fake)
+        m = self._model("mc-conc", "claude-code", fake, concurrency=2)  # both are admitted at once
         replies, errors = [], []
 
         def run_one(label: str):
@@ -582,6 +582,347 @@ class RuntimeFactsTest(unittest.TestCase):
                                           "AGEHA_MODELS_OVERLAY": str(self.base / "no-overlay.json")}):
             self.assertEqual(registry.load(), {})
             self.assertEqual(mf.scopes(), [sc])
+
+
+_RATE_LIMITED = "import sys\nsys.stderr.write('429 Too Many Requests\\n')\nsys.exit(1)\n"
+_OK = "import json\nprint(json.dumps({'type': 'result', 'is_error': False, 'session_id': 's', 'result': 'ok'}))\n"
+
+_G1_WORKER = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from agentkit import runtimes
+from agentkit.registry import Model
+m = Model(name="g1", runtime="claude-code", family="f", command_name=sys.argv[2], concurrency=1)
+base = Path(sys.argv[3])
+print(runtimes.call(m, runtimes.Request(sys.argv[4], base, base / (sys.argv[4] + ".log"))).text)
+"""
+
+
+class AdmittedCallTest(unittest.TestCase):
+    """Every runtime call takes an admission slot of its scope (agentkit/admission.py)."""
+
+    setUp = RuntimeFactsTest.setUp  # the same temp facts dir and warning reset
+    _req = RuntimeFactsTest._req
+    _model = RuntimeFactsTest._model
+
+    def _audit(self, scope: str) -> list[dict]:
+        path = admission._dir() / f"{admission._digest(scope)}.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+    def _limit(self, scope: str) -> int:
+        [row] = [r for r in admission.status() if r["scope"] == scope]
+        return row["limit"]
+
+    def _wait(self, path: Path, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(path.exists(), path)
+
+    def test_g1_two_processes_at_concurrency_one_run_one_after_the_other(self):
+        times = self.base / "times"
+        fake = _make_script(
+            self.base / "claude-g1",
+            "import json, sys, time\nlabel = sys.stdin.read().strip()\n"
+            f"with open({str(times)!r}, 'a') as f:\n    f.write(f'{{label}} start {{time.time()}}\\n')\n"
+            "time.sleep(0.5)\n"
+            f"with open({str(times)!r}, 'a') as f:\n    f.write(f'{{label}} end {{time.time()}}\\n')\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': label}))\n")
+        env = {**os.environ, "AGEHA_FACTS_DIR": str(self.facts)}
+        procs = [subprocess.Popen([sys.executable, "-c", _G1_WORKER, str(HERE.parent), str(fake), str(self.base), label],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                 for label in ("one", "two")]
+        outs = [p.communicate(timeout=60) for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0, 0], outs)
+        self.assertEqual(sorted(o[0].strip() for o in outs), ["one", "two"])
+        spans: dict[str, dict[str, float]] = {}
+        for line in times.read_text().splitlines():
+            label, what, at = line.split()
+            spans.setdefault(label, {})[what] = float(at)
+        first, second = sorted(spans.values(), key=lambda s: s["start"])
+        self.assertLessEqual(first["end"], second["start"])
+        self.assertEqual(sorted(o.concurrent for o in mf.load(mf.scope(
+            self._model("g1", "claude-code", fake)))), [0, 0])
+
+    def test_g2_a_rate_limit_while_another_holds_a_slot_lowers_the_limit(self):
+        m = self._model("g2", "claude-code", _make_script(self.base / "claude-g2", _RATE_LIMITED), concurrency=2)
+        sc = mf.scope(m)
+        with admission.slot(sc, 2, 5.0):
+            with self.assertRaises(runtimes.AgentError) as ctx:
+                runtimes.call(m, self._req("g2"))
+        self.assertEqual(ctx.exception.kind, "rate_limited")
+        [obs] = mf.load(sc)
+        self.assertEqual((obs.rate_limited, obs.concurrent), (True, 1))
+        self.assertEqual(self._limit(sc), 1)
+        self.assertEqual([(a["old"], a["new"], a["reason"]) for a in self._audit(sc)],
+                         [(2, 1, "overflow_under_load")])
+
+    def test_g7_a_holder_granted_after_the_call_counts_as_load_at_report(self):
+        started, go = self.base / "a-started", self.base / "a-go"
+        fake = _make_script(
+            self.base / "claude-g7",
+            "import sys, time; from pathlib import Path\n"
+            f"Path({str(started)!r}).write_text('1')\ndeadline = time.monotonic() + 10\n"
+            f"while not Path({str(go)!r}).exists() and time.monotonic() < deadline:\n    time.sleep(0.02)\n"
+            "sys.stderr.write('429 Too Many Requests\\n')\nsys.exit(1)\n")
+        m = self._model("g7", "claude-code", fake, concurrency=2)
+        sc = mf.scope(m)
+        errors: list[BaseException] = []
+
+        def run_a():
+            try:
+                runtimes.call(m, self._req("g7a"))
+            except BaseException as e:
+                errors.append(e)
+
+        a = threading.Thread(target=run_a)
+        a.start()
+        self._wait(started)
+        with admission.slot(sc, 2, 5.0) as b:  # B is granted while A's CLI runs, and holds until A returned
+            self.assertEqual(b.others, 1)
+            go.write_text("go")
+            a.join(20)
+            self.assertFalse(a.is_alive())
+            limit_while_b_holds = self._limit(sc)  # A reported while B still held its slot
+        [err] = errors
+        self.assertEqual(err.kind, "rate_limited")
+        [obs] = mf.load(sc)
+        self.assertEqual(obs.concurrent, 0)  # A was granted first
+        self.assertEqual((limit_while_b_holds, self._limit(sc)), (1, 1))
+        self.assertEqual([(a["old"], a["new"], a["reason"]) for a in self._audit(sc)],
+                         [(2, 1, "overflow_under_load")])
+
+    def test_g7_a_rate_limit_of_the_only_holder_leaves_the_limit(self):
+        m = self._model("g7-alone", "claude-code", _make_script(self.base / "claude-g7-alone", _RATE_LIMITED),
+                        concurrency=2)
+        sc = mf.scope(m)
+        with self.assertRaises(runtimes.AgentError) as ctx:
+            runtimes.call(m, self._req("g7-alone"))
+        self.assertEqual(ctx.exception.kind, "rate_limited")
+        self.assertEqual(self._limit(sc), 2)
+        self.assertEqual(self._audit(sc), [])
+
+    def test_g3_a_wait_past_the_timeout_is_a_timeout_and_starts_no_cli(self):
+        marker = self.base / "g3-started"
+        fake = _make_script(self.base / "claude-g3", f"from pathlib import Path\nPath({str(marker)!r}).write_text('1')\n")
+        m = self._model("g3", "claude-code", fake)
+        with admission.slot(mf.scope(m), 1, 5.0):
+            t0 = time.monotonic()
+            with self.assertRaises(runtimes.AgentError) as ctx:
+                runtimes.call(m, self._req("g3", timeout_s=1))
+            waited = time.monotonic() - t0
+        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertIn("admission timeout", str(ctx.exception))
+        self.assertIsInstance(ctx.exception.__cause__, admission.Timeout)
+        self.assertLess(waited, 5.0)
+        self.assertFalse(marker.exists())
+        self.assertEqual(mf.load(mf.scope(m)), [])
+
+    def test_g8_a_state_lock_held_past_the_timeout_is_a_timeout_and_starts_no_cli(self):
+        marker = self.base / "g8-started"
+        fake = _make_script(self.base / "claude-g8", f"from pathlib import Path\nPath({str(marker)!r}).write_text('1')\n")
+        m = self._model("g8", "claude-code", fake)
+        d = admission._dir()
+        d.mkdir(parents=True)
+        lock_file = d / f"{admission._digest(mf.scope(m))}.lock"
+        with subprocess.Popen(
+            [sys.executable, "-c",
+             f"import fcntl, time\nf = open({str(lock_file)!r}, 'ab')\n"
+             "fcntl.flock(f, fcntl.LOCK_EX)\nprint('locked', flush=True)\ntime.sleep(60)\n"],
+            stdout=subprocess.PIPE, text=True,
+        ) as holder:
+            try:
+                assert holder.stdout is not None
+                self.assertEqual(holder.stdout.readline().strip(), "locked")
+                with self.assertRaises(runtimes.AgentError) as ctx:
+                    runtimes.call(m, self._req("g8", timeout_s=1))
+            finally:
+                holder.terminate()
+                holder.wait(timeout=10)
+        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertFalse(marker.exists())
+        self.assertEqual(mf.load(mf.scope(m)), [])
+
+    def test_g8_a_failing_report_keeps_the_reply_and_warns_once(self):
+        fake = _make_script(self.base / "claude-g8r", _OK)
+        m = self._model("g8r", "claude-code", fake)
+        baseline = runtimes.call(m, self._req("g8r"))
+        for failure in (admission.Timeout("admission timeout for x: state lock busy"), OSError("disk gone")):
+            with self.subTest(failure=type(failure).__name__):
+                err = io.StringIO()
+                with mock.patch.object(runtimes, "_RECORD_WARNED", False), \
+                        mock.patch.object(admission, "report", side_effect=failure) as report, \
+                        contextlib.redirect_stderr(err):
+                    reply = runtimes.call(m, self._req("g8r"))
+                self.assertEqual(reply, baseline)
+                report.assert_called_once()
+                self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
+                self.assertIn(str(failure), err.getvalue())
+                self.assertEqual(admission.holders(mf.scope(m)), 0)  # the slot was still released
+
+    def test_a_failing_release_never_replaces_the_calls_error(self):
+        m = self._model("rel", "claude-code", _make_script(self.base / "claude-rel", _RATE_LIMITED))
+        err = io.StringIO()
+        real_release = admission._release_hold
+
+        def release_then_fail(*args):
+            real_release(*args)  # the hold is really released; only the error is injected
+            raise OSError("release failed")
+
+        with mock.patch.object(admission, "_release_hold", side_effect=release_then_fail), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(runtimes.AgentError) as ctx:
+                runtimes.call(m, self._req("rel"))
+        self.assertEqual(ctx.exception.kind, "rate_limited")
+        self.assertIn("release failed", err.getvalue())
+
+    def test_g4_an_unwritable_facts_dir_runs_the_call_with_one_warning(self):
+        fake = _make_script(self.base / "claude-g4", _OK)
+        ro_dir = self.base / "ro-facts-g4"
+        ro_dir.mkdir()
+        ro_dir.chmod(stat.S_IRUSR | stat.S_IXUSR)
+        self.addCleanup(lambda: ro_dir.chmod(0o700))
+        m = self._model("g4", "claude-code", fake)
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(ro_dir)}), contextlib.redirect_stderr(err):
+            reply = runtimes.call(m, self._req("g4"))
+        self.assertEqual(reply.text, "ok")
+        self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
+
+    def test_a_failed_acquisition_runs_without_a_slot(self):
+        fake = _make_script(self.base / "claude-noslot", _RATE_LIMITED)
+        m = self._model("noslot", "claude-code", fake)
+        err = io.StringIO()
+        with mock.patch.object(admission, "slot", side_effect=OSError("no admission dir")), \
+                mock.patch.object(admission, "holders") as holders, \
+                mock.patch.object(admission, "report") as report, contextlib.redirect_stderr(err):
+            with self.assertRaises(runtimes.AgentError) as ctx:
+                runtimes.call(m, self._req("noslot"))
+        self.assertEqual(ctx.exception.kind, "rate_limited")
+        [obs] = mf.load(mf.scope(m))
+        self.assertEqual((obs.rate_limited, obs.concurrent), (True, 0))
+        holders.assert_not_called()
+        report.assert_not_called()
+        self.assertIn("no admission dir", err.getvalue())
+
+    def test_holders_is_counted_only_for_an_overflow_or_rate_limit_granted_alone(self):
+        ok_m = self._model("h-ok", "claude-code", _make_script(self.base / "claude-h-ok", _OK))
+        rl_m = self._model("h-rl", "claude-code", _make_script(self.base / "claude-h-rl", _RATE_LIMITED),
+                           concurrency=2)
+        with mock.patch.object(admission, "holders", wraps=admission.holders) as holders:
+            runtimes.call(ok_m, self._req("h-ok"))
+            holders.assert_not_called()
+            with admission.slot(mf.scope(rl_m), 2, 5.0), self.assertRaises(runtimes.AgentError):
+                runtimes.call(rl_m, self._req("h-rl1"))  # granted with others == 1
+            holders.assert_not_called()
+            with self.assertRaises(runtimes.AgentError):
+                runtimes.call(rl_m, self._req("h-rl2"))  # granted alone
+            holders.assert_called_once_with(mf.scope(rl_m))
+
+    def test_the_cli_holds_the_slot_descriptor(self):
+        fds_file = self.base / "fds"
+        fake = _make_script(
+            self.base / "claude-fds",
+            "import json, os\nlinks = {}\nfor n in os.listdir('/proc/self/fd'):\n    try:\n"
+            "        links[n] = os.readlink(f'/proc/self/fd/{n}')\n    except OSError:\n        pass\n"
+            f"open({str(fds_file)!r}, 'w').write(json.dumps(links))\n"
+            "print(json.dumps({'type': 'result', 'is_error': False, 'result': 'ok'}))\n")
+        m = self._model("fds", "claude-code", fake)
+        grants: list = []
+        real = admission.child_kwargs
+
+        def spy(grant):
+            grants.append(grant)
+            return real(grant)
+
+        with mock.patch.object(admission, "child_kwargs", side_effect=spy):
+            runtimes.call(m, self._req("fds"))
+        [grant] = grants
+        links = json.loads(fds_file.read_text())
+        hold_prefix = str(admission._dir() / f"{admission._digest(mf.scope(m))}.hold.")
+        self.assertTrue(links.get(str(grant.hold_fd), "").startswith(hold_prefix), links)
+
+    def test_a_cli_found_only_from_the_calls_cwd_still_waits_for_its_slot(self):
+        for work_name in ("work", "work:colon"):  # a colon in the cwd is no PATH separator
+            with self.subTest(cwd=work_name):
+                self._relative_cli_waits(self.base / work_name)
+
+    def _relative_cli_waits(self, work: Path) -> None:
+        (work / "bin").mkdir(parents=True)
+        marker = self.base / "rel-started"
+        body = f"from pathlib import Path\nPath({str(marker)!r}).write_text('1')\n"
+        _make_script(work / "rel-cli", body)
+        _make_script(work / "bin" / "rel-on-path", body)
+        # the executable override names a relative path, or a bare name on a relative PATH entry
+        cases = [("./rel-cli", {}), ("rel-on-path", {"PATH": "bin"})]
+        for command, env in cases:
+            with self.subTest(command=command):
+                m = self._model(f"rel-{command}", "claude-code", "unused", command_env="AGEHA_TEST_REL_CLI")
+                self.assertFalse((Path.cwd() / command).exists())  # not found from this process's cwd
+                with admission.slot(mf.scope(m), 1, 5.0), \
+                        mock.patch.dict(os.environ, {"AGEHA_TEST_REL_CLI": command, **env}):
+                    self.assertEqual(m.command(), command)
+                    with self.assertRaises(runtimes.AgentError) as ctx:
+                        runtimes.call(m, runtimes.Request("Do it.", work, self.base / "rel.log", timeout_s=1))
+                self.assertEqual(ctx.exception.kind, "timeout")
+                self.assertFalse(marker.exists())
+
+    def test_a_cli_that_is_not_installed_takes_no_slot(self):
+        m = self._model("absent", "claude-code", self.base / "no-such-cli")
+        with mock.patch.object(admission, "slot") as slot:
+            with self.assertRaises(runtimes.AgentError) as ctx:
+                runtimes.call(m, self._req("absent"))
+        self.assertEqual(ctx.exception.kind, "unavailable")
+        slot.assert_not_called()
+        self.assertFalse(admission._dir().exists())
+
+    def _pane(self, name: str, opener=lambda argv, cwd: "block:p"):
+        cfg, wt = self.base / f"cfg-{name}", self.base / f"wt-{name}" / "task"
+        cfg.mkdir()
+        wt.mkdir(parents=True)
+        (cfg / ".claude.json").write_text(json.dumps({"projects": {str(wt.parent): {"hasTrustDialogAccepted": True}}}))
+        m = Model(name=name, runtime="claude-code", family="f", command_name="claude", config_dir_value=str(cfg),
+                  concurrency=2)
+        opened: list = []
+
+        def open_(argv, cwd):
+            opened.append(argv)
+            return opener(argv, cwd)
+
+        req = runtimes.Request("Do it.", wt, self.base / "logs" / f"{name}.txt", access="edit",
+                               pane=panes.Host(open=open_, alive=lambda b: True), timeout_s=1)
+        return m, req, opened
+
+    def test_the_pane_takes_a_slot_and_reports_when_handed(self):
+        m, req, _ = self._pane("pane-ok")
+        sc = mf.scope(m)
+        with admission.slot(sc, 2, 5.0), \
+                mock.patch.object(panes, "run", return_value={"session_id": "s", "last_assistant_message": "done"}), \
+                mock.patch.object(admission, "report", wraps=admission.report) as report:
+            self.assertEqual(runtimes.claude_code(m, req).text, "done")
+            self.assertEqual(admission.holders(sc), 1)  # the pane's slot is released
+        report.assert_called_once_with(sc, overflowed_under_load=False, ok=True)
+        [obs] = mf.load(sc)
+        self.assertEqual(obs.concurrent, 1)
+
+        unopened, req2, _ = self._pane("pane-none", opener=lambda argv, cwd: None)
+        with mock.patch.object(admission, "report") as report:
+            with self.assertRaises(runtimes.AgentError):
+                runtimes.claude_code(unopened, req2)
+        report.assert_not_called()
+
+    def test_a_pane_that_waits_past_its_timeout_opens_no_pane(self):
+        m, req, opened = self._pane("pane-wait")
+        sc = mf.scope(m)
+        with admission.slot(sc, 2, 5.0), admission.slot(sc, 2, 5.0):
+            with self.assertRaises(runtimes.AgentError) as ctx:
+                runtimes.claude_code(m, req)
+        self.assertEqual(ctx.exception.kind, "timeout")
+        self.assertEqual(opened, [])
+        self.assertEqual(mf.load(sc), [])
 
 
 if __name__ == "__main__":
