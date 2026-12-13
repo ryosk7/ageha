@@ -232,8 +232,13 @@ resolved, then answer each issue by id.
 - Keep the purpose: in `## Goal`, `## Guarantees` and `## Must not`, keep every existing line exactly as it is
   and add new lines only (this is checked; an amendment that changes or removes a line is refused). Stay within the PURPOSE OF THIS STEP and the person's
   DECISIONS above.
-- Resolve an issue by making the behaviour precise, by adding an acceptance criterion, by fixing allowed_paths,
-  or by declaring a case out of scope (`## Out of scope`) when the Goal does not need it.
+- Resolve each issue in this order, using the first that works. (1) Cut first: resolve it by removing the case
+  from the work, or by declaring a case out of scope (`## Out of scope`) when the Goal does not need it.
+  (2) Narrow the work: move an item of `## What to build` or `## What to change` to `## Out of scope` (a later
+  task does it) when the Goal still holds without it. (3) Fix allowed_paths. (4) Make an existing statement
+  precise. Add a new guarantee or a new item only when the Goal cannot be met otherwise.
+- Keep the spec small: the amended body must stay within the size limits (guarantees and body lines); an
+  amendment over them is refused.
 - Never answer advice by adding guarantees: at most one sentence about it goes into `## Out of scope`.
 - Read the repository as needed; base every statement about the code on what you read.
 - Never write "P-" followed by four digits, not even as an example or test data: such ids name the person's
