@@ -167,6 +167,68 @@ class LearnersTest(unittest.TestCase):
                          "p95 of 10 finished agent calls of A in 14 days: 2000 s; the largest of 3 models")
         self.assertIn("mentor_after_s: unchanged (0 finished implement calls", lines[1])
 
+    def verification(self, seconds: float, between: tuple[tuple[str, dict], ...] = (),
+                     after: tuple[tuple[str, dict], ...] = (), start: float = NOW - 86400, **verified):
+        """One task with one round in task.py's order: step(implement), implemented, step(verify, round=1),
+        `between`, verified(make verify) `seconds` after the verify step, then `after`."""
+        self.n += 1
+        tid = f"v{self.n:03d}"
+        Task(id=tid, repo="/r", base="main", base_sha="0", mode="local", title=tid, status=Status.MERGED,
+             created=start).save()
+        self.ev(tid, start - 100, "step", kind="implement")
+        self.ev(tid, start - 10, "implemented")
+        self.ev(tid, start, "step", kind="verify", round=1)
+        for i, (type_, payload) in enumerate(between):
+            self.ev(tid, start + 1 + i, type_, **payload)
+        payload = {"round": 1, "ok": True, "label": "make verify", "summary": "exit 0"} | verified
+        self.ev(tid, start + seconds, "verified", **payload)
+        for i, (type_, payload) in enumerate(after):
+            self.ev(tid, start + seconds + 1 + i, type_, **payload)
+
+    def test_g1_finished_verifications_move_the_verify_timeout_with_its_evidence(self):
+        for i in range(20):
+            self.verification(60 + 3 * i)  # 60..117 s
+        lines = learners.run(NOW)
+        # p95 = sorted[min(19, int(0.95 * 20))] = 117 -> 234
+        self.assertEqual(tunables.value("verify_timeout_s"), 234)
+        (v,) = tunables.audit("verify_timeout_s")
+        self.assertEqual((v["old"], v["new"], v["samples"]), (900, 234, 20))
+        self.assertEqual(v["evidence"], "p95 of 20 finished verifications in 14 days: 117 s")
+        self.assertIn("verify_timeout_s: moved 900 -> 234 (p95 of 20 finished verifications", lines[2])
+
+    def test_g1_the_verify_timeout_is_clamped_to_its_rail(self):
+        for _ in range(10):
+            self.verification(10)  # 20 s, below the rail
+        learners.run(NOW)
+        self.assertEqual(tunables.value("verify_timeout_s"), tunables.REGISTRY["verify_timeout_s"].rail[0])
+
+    def test_no_verification_in_the_window_adds_no_line(self):
+        self.verification(100, start=NOW - 15 * 86400)
+        self.assertEqual(len(learners.run(NOW)), 2)
+        self.verification(100)
+        lines = learners.run(NOW)
+        need = tunables.REGISTRY["verify_timeout_s"].min_samples
+        self.assertEqual(lines[2], f"verify_timeout_s: unchanged (1 finished verifications in 14 days, {need} needed)")
+
+    def test_g2_other_checks_timeouts_repairs_and_interrupted_verifications_are_not_samples(self):
+        acceptance = (("verified", {"round": 1, "ok": True, "label": "acceptance", "summary": "1 passed"}),)
+        mutation = (("verified", {"round": 1, "ok": True, "label": "mutation testing", "summary": "3 of 3 killed"}),)
+        for _ in range(3):
+            self.verification(100, after=acceptance + mutation)  # samples; the later events are neither
+            self.verification(5000, summary="timed out after 900s", ok=False)
+            self.verification(5000, label="acceptance")
+            self.verification(5000, label="mutation testing")
+            self.verification(5000, label="tests on the original code")
+            self.verification(5000, between=(("step", {"kind": "review"}),))
+            self.verification(5000, between=(("stopped", {}),))
+            self.verification(5000, between=(("environment_repaired", {"round": 1, "ok": True}),))
+            self.verification(5000, start=NOW - 15 * 86400)
+            self.verification(150, ok=False, summary="exit 2")  # a failed verification still finished
+        self.assertEqual(sorted(learners._verifications(NOW)), [100] * 3 + [150] * 3)
+        self.assertEqual(learners.durations(NOW), {"implement": [90.0] * 27})  # unchanged; 3 are too old
+        learners.run(NOW)
+        self.assertEqual(tunables.value("verify_timeout_s"), 300)  # p95 150 * 2
+
     def test_dry_run_learns_nothing(self):
         for s in range(100, 2001, 100):
             self.call("implement", s)

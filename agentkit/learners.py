@@ -5,6 +5,8 @@ A finished agent call runs from a `step` event of an agent kind to that kind's o
 with no other `step` in between; a call that ended in `stopped`, another step or nothing is not a sample.
   agent_timeout_s  p95 * 1.5 of every finished agent call (the timeout of every role's calls)
   mentor_after_s   p75 of the finished implement calls (the mentor cuts implement calls)
+  verify_timeout_s p95 * 2 of the finished verifications (`_verifications`; one value for every model; no line
+                   from `run` when there is none)
 The values are one per tunable, so they fit the slowest model: the calls are grouped by the model names of their
 `step` event (`who`; a call with several names counts for each, so a review step credits its whole wall time to
 every reviewer, which only pushes the value up; a step without names joins one unnamed group), the statistic is
@@ -49,6 +51,29 @@ def durations(now: float) -> dict[str, list[float]]:
     out: dict[str, list[float]] = {}
     for kind, _, d in _calls(now):
         out.setdefault(kind, []).append(d)
+    return out
+
+
+NOT_VERIFY = {"acceptance", "tests on the original code", "mutation testing"}  # `verified` labels of other checks
+
+
+def _verifications(now: float) -> list[float]:
+    """Wall times (s) of the finished verifications that started within the last 14 days: a `step` of kind verify
+    to the first `verified` after it; no sample when another `step`, a `stopped` or an `environment_repaired` comes
+    in between, or when that `verified` is another check's or a verification cut off by the timeout."""
+    since = now - 14 * 86400
+    out: list[float] = []
+    for t in store.all_tasks():
+        start = None
+        for e in events.for_task(t.id):
+            if e.type == "step":
+                start = e.ts if e.payload.get("kind") == "verify" and e.ts >= since else None
+            elif e.type in ("stopped", "environment_repaired"):
+                start = None
+            elif start is not None and e.type == "verified":
+                if e.payload.get("label") not in NOT_VERIFY and "timed out" not in str(e.payload.get("summary", "")):
+                    out.append(e.ts - start)
+                start = None
     return out
 
 
@@ -102,7 +127,12 @@ def _one(name: str, groups: dict[str, list[float]], q: float, factor: float, wha
 
 def run(now: float, dry_run: bool = False) -> list[str]:
     """One line per tunable: moved, or why not. With `dry_run` nothing is learned."""
-    calls = _calls(now)
-    return [_one("agent_timeout_s", _by_model(calls, tuple(OUTCOME)), 0.95, 1.5, "finished agent calls", dry_run, now),
-            _one("mentor_after_s", _by_model(calls, ("implement",)), 0.75, 1.0, "finished implement calls", dry_run,
-                 now)]
+    calls, verifications = _calls(now), _verifications(now)
+    lines = [_one("agent_timeout_s", _by_model(calls, tuple(OUTCOME)), 0.95, 1.5, "finished agent calls", dry_run,
+                  now),
+             _one("mentor_after_s", _by_model(calls, ("implement",)), 0.75, 1.0, "finished implement calls", dry_run,
+                  now)]
+    if verifications:  # no line when no verification finished in the window
+        lines.append(_one("verify_timeout_s", {"verify": verifications}, 0.95, 2.0, "finished verifications",
+                          dry_run, now))
+    return lines
