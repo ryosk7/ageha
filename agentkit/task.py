@@ -109,12 +109,14 @@ RESTING = "out of service (resting or unavailable in this task)"
 
 def _unavailable_reasons(t: Task) -> list[str]:
     """A configured reviewer that could not review the final round: merged must mean all of them approved,
-    except a resting one when a reviewer of another family than the implementer's reviewed (D-0061)."""
+    except a resting one when a reviewer of another family than the implementer's reviewed (D-0061), or, while
+    self-review is allowed (D-0063), when any configured reviewer reviewed."""
     last = (t.rounds[-1].get("review") or {}) if t.rounds else {}
     models = registry.load()
     impl = models.get(t.team.get("implementer", ""))
     other_family = impl is not None and any(
         n in models and models[n].family != impl.family for n in last.get("reviewers", []))
+    other_family = other_family or (bool(last.get("reviewers")) and registry.self_review_allowed())
     return [f"configured reviewer {name} could not review: {why}" for name, why in last.get("unavailable", {}).items()
             if not (why == RESTING and other_family)]
 
@@ -414,7 +416,7 @@ def _available_cast(exclude: set[str] = frozenset(), pins: dict[str, str] | None
     out = set(exclude) | set(resting())
     models = {k: m for k, m in registry.load().items() if k not in out}
     roles = {r: n for r, n in {**(registry.roles() or {}), **(pins or {})}.items() if n not in out}
-    return fit.team(models, roles)
+    return fit.team(models, roles, self_review=registry.self_review_allowed())
 
 
 def _cast_names(cast: fit.Team) -> dict[str, str | None]:
@@ -807,9 +809,11 @@ MENTOR_WITHHELD = "(withheld: the mentor's data leaves this machine)"
 def _mentor_for(cast: fit.Team, implementer: registry.Model) -> registry.Model | None:
     """The architect mentors an implementer that runs past the mentor time, when it is another model, its
     runtime enforces read-only access (runtimes.READ_ONLY) and its data goes to no new vendor (D-0051): it is
-    local, or it is the task's primary reviewer, which receives the diff anyway. Else there is no mentor."""
+    local, or it is the task's primary reviewer, which receives the diff anyway. Else there is no mentor. While
+    self-review is allowed (registry.self_review_allowed, D-0063) the same model mentors, in a fresh context."""
     m = getattr(cast, "architect", None)  # a cast without the field (tests' stand-ins) has no architect
-    if m is None or fit._same_model(m, implementer) or m.runtime not in runtimes.READ_ONLY:
+    if (m is None or (fit._same_model(m, implementer) and not registry.self_review_allowed())
+            or m.runtime not in runtimes.READ_ONLY):
         return None
     if m.egress is not False and m.name != cast.reviewer.name:
         return None

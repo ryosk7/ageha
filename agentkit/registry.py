@@ -20,7 +20,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -123,4 +125,25 @@ def roles() -> dict[str, str]:
     if bad:
         raise SystemExit(f"ageha: overlay 'roles' must map role names to model names (bad: {', '.join(map(str, bad))})")
     return dict(raw)
+
+
+def self_review_until() -> float:
+    """Until when (epoch seconds) a pinned model may review its own work and its own amendment, each call in a
+    fresh context: the overlay's `self_review_until`, an ISO-8601 time with its zone. The person's temporary
+    opt-in for when no other model can review (D-0063); 0 when unset, so the default is never."""
+    raw = overlay().get("self_review_until")
+    if raw is None:
+        return 0.0
+    try:
+        at = datetime.fromisoformat(raw) if isinstance(raw, str) else None
+    except ValueError:
+        at = None
+    if at is None or at.tzinfo is None:
+        raise SystemExit("ageha: overlay 'self_review_until' must be an ISO-8601 time with its zone, "
+                         "e.g. 2026-12-15T23:40:00+00:00")
+    return at.timestamp()
+
+
+def self_review_allowed(now: float | None = None) -> bool:
+    return (time.time() if now is None else now) < self_review_until()
 

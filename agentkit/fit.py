@@ -188,9 +188,11 @@ def _same_model(a: Model, b: Model) -> bool:
                                 and (a.runtime, a.endpoint, a.model_id) == (b.runtime, b.endpoint, b.model_id))
 
 
-def team(models: dict[str, Model], roles: dict[str, str] | None = None) -> Team:
+def team(models: dict[str, Model], roles: dict[str, str] | None = None, self_review: bool = False) -> Team:
     """The pipeline's cast for one task. Explicit role pins win; unpinned roles are derived from traits
-    (the reviewer avoids the implementer's family: shared blind spots)."""
+    (the reviewer avoids the implementer's family: shared blind spots). `self_review`
+    (registry.self_review_allowed, D-0063): a model pinned to review its own work or its own amendment is
+    accepted; each call is a fresh context. Derived roles still avoid the same model."""
     pinned = _resolve_pins(models, roles)
     impl = pinned["implement"]
     if impl is None:
@@ -207,11 +209,11 @@ def team(models: dict[str, Model], roles: dict[str, str] | None = None) -> Team:
     contract = pinned["contract"] or judge("contract", models)
     reviewer = pinned["review"] or judge("review", {k: m for k, m in models.items() if not _same_model(m, impl)},
                                             avoid_family=impl.family)
-    if _same_model(reviewer, impl):
+    if _same_model(reviewer, impl) and not (self_review and pinned["review"] is not None):
         raise NoModel(f"ageha: role 'review' is pinned to {reviewer.name!r}, which is the same model as the "
                       f"implementer {impl.name!r}; a model never reviews its own work")
     architect = pinned["architect"]
-    if architect is not None and _same_model(architect, contract):
+    if architect is not None and _same_model(architect, contract) and not self_review:
         raise NoModel(f"ageha: role 'architect' is pinned to {architect.name!r}, which also reviews the spec; "
                       "a model never reviews its own amendment")
     others = {k: m for k, m in models.items() if not _same_model(m, contract)}
