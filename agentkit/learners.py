@@ -13,11 +13,23 @@ every reviewer, which only pushes the value up; a step without names joins one u
 taken per group with at least the tunable's `min_samples` calls, and the largest is learned with that group's count.
 A quantile is `sorted(d)[min(n - 1, int(q * n))]`. A value moves only when, clamped to its rail, it differs from
 the current one by more than 10%.
+
+The task limits learn from the tasks with status merged whose `merged` event lies in the 14 days, one group each
+(they do not depend on the model), rounded up to an integer before the 10% rule; no line from `run` without samples:
+  round_rail          p95 * 2 of the `implemented` events after the task's last `spec_amended` (the rounds of
+                      the revision that merged, the quantity the rail limits)
+  spec_max_lines      p90 * 1.25 of the body lines of the task's spec.md (a spec that does not parse is skipped)
+  spec_max_guarantees p90 * 1.25 of its guarantees
+These samples are capped by the current limits (a task over the rail escalates, a spec over a size limit is
+refused), so the values rise only through the factor; when every recent task merges in one round, round_rail falls
+to 2, its rail minimum.
 """
 
 from __future__ import annotations
 
-from . import events, store, tunables
+import math
+
+from . import events, spec, store, tunables
 
 OUTCOME = {"implement": "implemented", "contract": "contract_reviewed", "architect": "spec_amended",
            "intent": "intent_reviewed", "review": "reviewed"}
@@ -77,6 +89,36 @@ def _verifications(now: float) -> list[float]:
     return out
 
 
+def _merged(now: float) -> tuple[list[float], list[float], list[float]]:
+    """Rounds of the last revision, spec body lines and spec guarantees of the tasks with status merged whose
+    `merged` event lies within the last 14 days (lines and guarantees only of a spec.md that parses)."""
+    since = now - 14 * 86400
+    rounds: list[float] = []
+    lines: list[float] = []
+    guarantees: list[float] = []
+    for t in store.all_tasks():
+        if t.status is not store.Status.MERGED:
+            continue
+        n, merged = 0, False
+        for e in events.for_task(t.id):
+            if e.type == "implemented":
+                n += 1
+            elif e.type == "spec_amended":
+                n = 0
+            elif e.type == "merged":
+                merged = e.ts >= since
+        if not merged:
+            continue
+        rounds.append(n)
+        try:
+            s = spec.parse((t.dir / "spec.md").read_text())
+        except (OSError, ValueError):  # SpecError is a ValueError
+            continue
+        lines.append(len(s.body.splitlines()))
+        guarantees.append(len(s.guarantees))
+    return rounds, lines, guarantees
+
+
 def _by_model(calls: list[tuple[str, list[str], float]], kinds: tuple[str, ...]) -> dict[str, list[float]]:
     """Model name -> wall times of the `calls` of `kinds`; a call counts for each name of its step."""
     out: dict[str, list[float]] = {}
@@ -100,7 +142,8 @@ def _clamped(name: str, v: float) -> float:
 
 
 def _one(name: str, groups: dict[str, list[float]], q: float, factor: float, what: str, dry_run: bool,
-         now: float) -> str:
+         now: float, unit: str = " s", ceil: bool = False) -> str:
+    """One line for `name`: the `q` quantile of the largest group times `factor` (rounded up with `ceil`)."""
     t = tunables.REGISTRY[name]
     enough = {m: _quantile(s, q) for m, s in sorted(groups.items()) if len(s) >= t.min_samples}
     if not enough:
@@ -108,18 +151,19 @@ def _one(name: str, groups: dict[str, list[float]], q: float, factor: float, wha
         return f"{name}: unchanged ({n} {what} in 14 days, {t.min_samples} needed)"
     model = max(enough, key=lambda m: enough[m])
     x, n = enough[model], len(groups[model])
-    new, old = _clamped(name, x * factor), tunables.value(name)
+    asked = math.ceil(x * factor) if ceil else x * factor
+    new, old = _clamped(name, asked), tunables.value(name)
     if len(enough) == 1:
-        evidence = f"p{round(q * 100)} of {n} {what} in 14 days: {round(x)} s"
+        evidence = f"p{round(q * 100)} of {n} {what} in 14 days: {round(x)}{unit}"
     else:
-        evidence = (f"p{round(q * 100)} of {n} {what} of {model} in 14 days: {round(x)} s; "
+        evidence = (f"p{round(q * 100)} of {n} {what} of {model} in 14 days: {round(x)}{unit}; "
                     f"the largest of {len(enough)} models")
     if abs(new - old) <= 0.1 * old:
         return f"{name}: unchanged at {old} ({evidence}; {new:g} is within 10%)"
     if dry_run:
         return f"{name}: would move {old} -> {new:g} ({evidence})"
     try:
-        v = tunables.learn(name, x * factor, evidence, n, now=now)
+        v = tunables.learn(name, asked, evidence, n, now=now)
     except ValueError as e:
         return f"{name}: unchanged ({e})"
     return f"{name}{MOVED}{old} -> {v:g} ({evidence})"
@@ -135,4 +179,10 @@ def run(now: float, dry_run: bool = False) -> list[str]:
     if verifications:  # no line when no verification finished in the window
         lines.append(_one("verify_timeout_s", {"verify": verifications}, 0.95, 2.0, "finished verifications",
                           dry_run, now))
+    rounds, spec_lines, guarantees = _merged(now)
+    for name, d, q, factor, unit in (("round_rail", rounds, 0.95, 2.0, " rounds"),
+                                     ("spec_max_lines", spec_lines, 0.90, 1.25, " body lines"),
+                                     ("spec_max_guarantees", guarantees, 0.90, 1.25, " guarantees")):
+        if d:  # no line when no merged task gave a sample
+            lines.append(_one(name, {"merged": d}, q, factor, "merged tasks", dry_run, now, unit=unit, ceil=True))
     return lines
