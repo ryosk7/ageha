@@ -1,20 +1,11 @@
 {
-  "_comment": "Harness self-change policy. A human decides changes to what produces the verdict: the merge policy and its inputs, what reviewers are told and what may block (agents.py, decide.py, decisions.py, roadmap.py, prrecord.py), the verification entry points, the gates and the fakes the regression suite runs on (Makefile, evals/**, models.json and this file are judges by agentkit/policy.py already), and the user's own instructions. Everything else merges automatically after verify, the hidden acceptance checks and an independent review.",
+  "_comment": "Harness self-change policy (D-0062). A human decides changes to what judges a change: the merge policy and its file, the verification entry point and its checks, the gate hooks and the fakes the tests run on, agentkit.json, and the user's own instructions (Makefile, evals/**, models.json and this file are judges by agentkit/policy.py already; decisions, roadmaps and the agents' brief by its DECISION_GLOBS). Everything else, the pipeline's own code included, merges automatically after verify, the hidden acceptance checks and an independent review.",
   "human_review": [
     "agentkit/policy.py",
     "agentkit/verify.py",
-    "agentkit/spec.py",
-    "agentkit/task.py",
-    "agentkit/reviewers.py",
-    "agentkit/fit.py",
     "agentkit.json",
     "hooks/*_gate.py",
     "tests/fake_*.py",
-    "instructions/**",
-    "agentkit/agents.py",
-    "agentkit/decide.py",
-    "agentkit/decisions.py",
-    "agentkit/roadmap.py",
-    "agentkit/prrecord.py"
+    "instructions/**"
   ]
 }
