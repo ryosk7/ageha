@@ -472,10 +472,11 @@ def _recast(t: Task, cast: fit.Team, role: str, err: "agents.AgentError") -> boo
             gone = set(out) | queue.busy_models(t.id)
             # The whole cast is taken anew, never spliced: fit.team keeps its roles independent of each other (the
             # reviewer outside the implementer's family, the architect never the contract reviewer). A model that
-            # has amended this task's spec never becomes the contract reviewer that judges the amendment.
+            # has amended this task's spec never becomes the contract reviewer that judges the amendment, unless
+            # self-review is allowed (registry.self_review_allowed, D-0064): then each call is a fresh context.
             new = _available_cast(gone)
             authors = set(t.context.get("amended_by", []))
-            if new.contract.name in authors:
+            if new.contract.name in authors and not registry.self_review_allowed():
                 judge = _available_cast(gone | authors).contract
                 new = _available_cast(gone, {"contract": judge.name})
             if getattr(new, role) is None:

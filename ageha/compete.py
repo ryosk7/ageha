@@ -66,7 +66,7 @@ def main(argv: list[str]) -> int:
         print(say("The implementer model handles only one request at a time, so competing gains nothing "
                   "(concurrency in models.json)."), file=sys.stderr)
         return 2
-    fit.team(models, roles)
+    fit.team(models, roles, self_review=registry.self_review_allowed())
     run_argv = ["-C", a.dir, *(["--base", a.base] if a.base else []), *(["--mode", a.mode] if a.mode else []),
                 str(a.spec)]
     with ThreadPoolExecutor(max_workers=n) as pool:

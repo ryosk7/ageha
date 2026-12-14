@@ -191,8 +191,10 @@ def _same_model(a: Model, b: Model) -> bool:
 def team(models: dict[str, Model], roles: dict[str, str] | None = None, self_review: bool = False) -> Team:
     """The pipeline's cast for one task. Explicit role pins win; unpinned roles are derived from traits
     (the reviewer avoids the implementer's family: shared blind spots). `self_review`
-    (registry.self_review_allowed, D-0063): a model pinned to review its own work or its own amendment is
-    accepted; each call is a fresh context. Derived roles still avoid the same model."""
+    (registry.self_review_allowed: `independence: "session"`, D-0064, or the `self_review_until` opt-in, D-0063):
+    a model may review its own work or its own amendment, each call in a fresh context. A pin to that effect is
+    accepted, and a derived role falls back to the same model only when no other model can take it: the reviewer
+    is then the implementer, the architect the contract reviewer."""
     pinned = _resolve_pins(models, roles)
     impl = pinned["implement"]
     if impl is None:
@@ -203,13 +205,20 @@ def team(models: dict[str, Model], roles: dict[str, str] | None = None, self_rev
                                                               if not _same_model(m, impl)}):
             del pool[impl.name]
             if not able("implement", pool):
+                reviewers = {m.name: m for m in able("review", models)}
+                if self_review and able("implement", reviewers):
+                    # no other model can review any implementer: one that can review its own work implements
+                    impl = implementer(reviewers)
+                    break
                 raise NoModel(f"ageha: no model can take the role review (needs {NEEDS['review']}) besides the "
                               "implementer; a model never reviews its own work")
             impl = implementer(pool)
     contract = pinned["contract"] or judge("contract", models)
-    reviewer = pinned["review"] or judge("review", {k: m for k, m in models.items() if not _same_model(m, impl)},
-                                            avoid_family=impl.family)
-    if _same_model(reviewer, impl) and not (self_review and pinned["review"] is not None):
+    others = {k: m for k, m in models.items() if not _same_model(m, impl)}
+    if self_review and not able("review", others):
+        others = models  # no other model can review: the implementer reviews its own work, in a fresh context
+    reviewer = pinned["review"] or judge("review", others, avoid_family=impl.family)
+    if _same_model(reviewer, impl) and not self_review:
         raise NoModel(f"ageha: role 'review' is pinned to {reviewer.name!r}, which is the same model as the "
                       f"implementer {impl.name!r}; a model never reviews its own work")
     architect = pinned["architect"]
@@ -217,6 +226,8 @@ def team(models: dict[str, Model], roles: dict[str, str] | None = None, self_rev
         raise NoModel(f"ageha: role 'architect' is pinned to {architect.name!r}, which also reviews the spec; "
                       "a model never reviews its own amendment")
     others = {k: m for k, m in models.items() if not _same_model(m, contract)}
+    if self_review and not able("architect", others):
+        others = models  # no other model can amend: the contract reviewer may, in a fresh context
     if architect is None and able("architect", others):
         # the architect answers the contract reviewer's findings: another model, of another family if one can,
         # judges its amendments
