@@ -1286,6 +1286,12 @@ def _finalize_remote(t: Task, spec: Spec, approved_by_human: bool, report: bool 
     t.human_reasons = _prepare(t, spec, onto) + _unavailable_reasons(t)
     head = gitutil.rev(wt, "HEAD")
     gitutil.git(wt, "push", "-q", "--force-with-lease", "origin", f"HEAD:refs/heads/{t.branch}")
+    if not t.pr_url:  # reuse an open PR of the branch against t.base (an earlier pass may have opened it)
+        found = _gh("pr", "list", "--head", t.branch, "--base", t.base, "--state", "open", "--json", "url",
+                    "--jq", ".[0].url // empty", cwd=wt, check=False)
+        if found.returncode == 0 and found.stdout.strip():
+            t.pr_url = found.stdout.strip()
+            t.save()
     if not t.pr_url:
         body = _pr_body(t)
         t.pr_url = _gh("pr", "create", "--base", t.base, "--head", t.branch, "--title", spec.title,
