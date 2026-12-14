@@ -145,7 +145,7 @@ class RoundGraphShapeTest(unittest.TestCase):
     def test_compiled_graph_has_exactly_the_round_nodes_and_edges(self):
         g = graph.build(None).get_graph()
         self.assertEqual({n for n in g.nodes if n not in ("__start__", "__end__")},
-                         {"prepare", "implement", "verify", "intent", "review", "decide", "finish"})
+                         {"prepare", "implement", "verify", "intent", "review", "decide", "finish", "await_human"})
         self.assertEqual({(e.source, e.target) for e in g.edges}, {
             ("__start__", "prepare"), ("prepare", "implement"), ("prepare", "__end__"),
             ("implement", "verify"), ("implement", "implement"), ("implement", "finish"),
@@ -153,7 +153,7 @@ class RoundGraphShapeTest(unittest.TestCase):
             ("intent", "review"), ("intent", "implement"), ("intent", "finish"),
             ("review", "decide"),
             ("decide", "implement"), ("decide", "finish"),
-            ("finish", "__end__"),
+            ("finish", "__end__"), ("finish", "await_human"), ("await_human", "__end__"),
         })
 
     def test_round_routes_reject_a_step_outside_their_row(self):
