@@ -11,7 +11,8 @@
   ageha recheck [ID]           put tasks waiting for a human through the current gate again (no approval implied)
   ageha discard ID             drop a task (its work is kept as a patch)
   ageha history ID             the task's recorded events
-  ageha stats                  outcomes, revert rate, recurring findings
+  ageha stats                  outcomes, revert rate, recurring findings; `flow [--days N] [--json]`: lead time,
+                               time per phase, send-backs, the bottleneck and the wait for the person
   ageha import                 load tasks from before the event log into it
   ageha resume ID [--spec S]   continue a stopped task's saved work (optionally with an amended spec)
   ageha queue [add SPEC [-C DIR] [--base B] [--after ID ...] | drop ID | fill]
@@ -37,6 +38,7 @@ import io
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from agentkit import cli as agentkit_cli
@@ -88,6 +90,21 @@ def cmd_team(argv: list[str]) -> int:
         print(json.dumps([asdict(r) for r in rows], indent=2))
         return 0
     for line in team.lines(rows):
+        print(line)
+    return 0
+
+
+def cmd_flow(argv: list[str]) -> int:
+    from agentkit import flow
+    ap = argparse.ArgumentParser(prog="ageha flow")
+    ap.add_argument("--days", type=float, default=7)
+    ap.add_argument("--json", action="store_true", dest="as_json")
+    args = ap.parse_args(argv)
+    sm = flow.summary(store.all_tasks(), time.time() - args.days * 86400)
+    if args.as_json:
+        print(json.dumps(sm, indent=2))
+        return 0
+    for line in flow.lines(sm, args.days):
         print(line)
     return 0
 
@@ -395,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(rest[0] if rest else None)
     if cmd == "team":
         return cmd_team(rest)
+    if cmd == "flow":
+        return cmd_flow(rest)
     if cmd == "watch":
         from . import tui
         ids = [a for a in rest if not a.startswith("-")]
