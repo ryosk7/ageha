@@ -297,6 +297,35 @@ def cmd_priority(argv: list[str]) -> int:
     return 0
 
 
+def cmd_replay_review(argv: list[str]) -> int:
+    """Replay past code reviews with MODEL (D-0063): how often it blocks where a past reviewer did, and how often
+    it blocks work that merged. Writes one JSON line per case under the state dir."""
+    import time
+    from agentkit import registry, replay
+    ap = argparse.ArgumentParser(prog="ageha replay-review")
+    ap.add_argument("model")
+    ap.add_argument("--limit", type=int, default=10)
+    args = ap.parse_args(argv)
+    models = registry.load()
+    if args.model not in models:
+        print(f"ageha replay-review: unknown model {args.model} (known: {', '.join(sorted(models))})",
+              file=sys.stderr)
+        return 2
+    out = store.ROOT / "replay" / f"{args.model}-{int(time.time())}.jsonl"
+    print(out)
+
+    def line(r: dict) -> None:
+        verdict = f"error: {r['error']}" if r["error"] is not None else (
+            f"blocked ({len(r['replay_blocking'])})" if r["replay_blocking"] else "approved")
+        print(f"{r['kind']:6}  {r['task_id']} round {r['round']}: {verdict} "
+              f"(past blocking: {len(r['past_blocking'])}, {r['seconds']}s)")
+
+    counts = replay.run(models[args.model], replay.cases(args.limit), out, line)
+    print(f"caught cases blocked: {counts['caught_blocked']}/{counts['caught_run']}; clean cases blocked: "
+          f"{counts['clean_blocked']}/{counts['clean_run']}; errors: {counts['errors']}")
+    return 0
+
+
 def _id_index(cmd: str, rest: list[str]) -> int | None:
     """Where the task id is in `rest` for the commands that take one id."""
     if cmd in ("discard", "status", "approve", "history", "watch"):
@@ -392,6 +421,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_queue(rest)
     if cmd == "priority":
         return cmd_priority(rest)
+    if cmd == "replay-review":
+        return cmd_replay_review(rest)
     if cmd == "deps":
         from . import deps
         return deps.main(rest)
