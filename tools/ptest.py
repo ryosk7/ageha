@@ -7,6 +7,10 @@ interpreter in its own process group, with cwd DIR, `sys.path` and `sys.argv` as
 environment unchanged and SIGINT at its default disposition. A discovery process first collects every test id
 serial discovery would run; at the end the ids the workers ran must be exactly those.
 
+A module with more than the tunable `test_shard_size` tests is split into shards of consecutive ids in discovery
+order, each run by its own worker (tag `MODULE#k`). Shards are independent processes: each imports the module and
+runs setUpModule/setUpClass of its own tests, so a test must not rely on state an earlier test left behind.
+
 The worker count is `AGEHA_TEST_WORKERS` when set (tests, a one-off diagnosis), else the tunable
 `test_workers_per_cpu` times `os.cpu_count()` (D-0044); with `--facts` every run that ends appends its measurement
 to FACTS_DIR/test_runs.jsonl for the learner.
@@ -117,8 +121,18 @@ def _load(name: str):
     return loader.loadTestsFromModule(sys.modules[name], pattern=PATTERN)
 
 
-def _run_module(name: str, out_path: str) -> None:
+def _run_module(name: str, out_path: str, *only: str) -> None:
+    """Run module `name`, or with `only` just those of its tests, in discovery order. An id not found is not run,
+    so the runner's check reports it as missing."""
     suite = _load(name)
+    if only:
+        wanted = collections.Counter(only)
+        kept = []
+        for t in _flatten(suite):
+            if wanted[t.id()] > 0:
+                wanted[t.id()] -= 1
+                kept.append(t)
+        suite = unittest.TestSuite(kept)
     ids = [t.id() for t in _flatten(suite)]
     stream = io.StringIO()
     result = unittest.TextTestRunner(stream=stream, verbosity=0).run(suite)  # unittest's own result handling
@@ -134,7 +148,7 @@ def _run_module(name: str, out_path: str) -> None:
 
 
 def child(role: str, args: list[str]) -> None:
-    """Entry point of a worker (`run MODULE OUT`) or of the discovery process (`discover OUT`), started by BOOT."""
+    """Entry point of a worker (`run MODULE OUT [ID...]`) or of the discovery process (`discover OUT`), started by BOOT."""
     _as_reference()
     if role == "discover":
         _discover(*args)
@@ -144,10 +158,8 @@ def child(role: str, args: list[str]) -> None:
 
 # --- the runner -------------------------------------------------------------------------------------------------
 
-def worker_count(facts: str | None) -> int:
-    override = os.environ.get("AGEHA_TEST_WORKERS")
-    if override:
-        return max(1, int(override))
+def _tunable(name: str, facts: str | None):
+    """A tunable's value, read from FACTS_DIR when `--facts` is given."""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if root not in sys.path:
         sys.path.insert(0, root)  # the runner's own process only; workers are fresh interpreters
@@ -156,13 +168,31 @@ def worker_count(facts: str | None) -> int:
     if facts is not None:
         os.environ["AGEHA_FACTS_DIR"] = facts
     try:
-        per_cpu = tunables.value("test_workers_per_cpu")
+        return tunables.value(name)
     finally:  # workers get the runner's environment unchanged
         if saved is None:
             os.environ.pop("AGEHA_FACTS_DIR", None)
         else:
             os.environ["AGEHA_FACTS_DIR"] = saved
-    return max(1, round(os.cpu_count() * per_cpu))
+
+
+def worker_count(facts: str | None) -> int:
+    override = os.environ.get("AGEHA_TEST_WORKERS")
+    if override:
+        return max(1, int(override))
+    return max(1, round(os.cpu_count() * _tunable("test_workers_per_cpu", facts)))
+
+
+def units(plan: list, size: int) -> list[tuple[str, str, list[str]]]:
+    """(tag, module, ids) per worker: a module with more than `size` ids becomes ceil(n / size) shards of
+    consecutive ids, tagged `module#k`; any other module is one unit tagged with its name."""
+    out = []
+    for name, ids in plan:
+        if len(ids) <= size:
+            out.append((name, name, ids))
+        else:
+            out.extend((f"{name}#{k}", name, ids[i:i + size]) for k, i in enumerate(range(0, len(ids), size)))
+    return out
 
 
 def descendants(pid: int) -> list[int]:
@@ -187,12 +217,12 @@ def descendants(pid: int) -> list[int]:
 
 
 class Run:
-    def __init__(self, d: str, workers: int):
-        self.dir, self.workers = d, workers
+    def __init__(self, d: str, workers: int, shard_size: int | None = None):
+        self.dir, self.workers, self.shard_size = d, workers, shard_size  # None: one worker per module
         self.tmp = tempfile.mkdtemp(prefix="ptest-")
-        self.running: dict[int, tuple[str, subprocess.Popen]] = {}  # pid -> (module or "" for discovery, process)
+        self.running: dict[int, tuple[str, subprocess.Popen]] = {}  # pid -> (unit tag or "" for discovery, process)
         self.modules = self.tests = 0
-        self.names: list[str] = []  # the modules to run, known once discovery is done
+        self.names: list[str] = []  # the tags of the units to run, known once discovery is done
 
     def _spawn(self, tag: str, args: list[str]) -> None:
         base = os.path.join(self.tmp, tag or "discovery")
@@ -239,15 +269,17 @@ class Run:
             return 1
         plan = [(name, ids) for name, ids in plan if ids]
         expected = collections.Counter(i for _, ids in plan for i in ids)
-        self.modules, self.names = len(plan), [name for name, _ in plan]
-        queue = sorted(plan, key=lambda m: -len(m[1]))  # the biggest modules first, so none starts last
+        work = units(plan, self.shard_size) if self.shard_size else [(name, name, ids) for name, ids in plan]
+        self.modules, self.names = len(plan), [tag for tag, _, _ in work]
+        queue = sorted(work, key=lambda u: -len(u[2]))  # the biggest units first, so none starts last
         ran: collections.Counter = collections.Counter()
         totals = collections.Counter()
         reports = []
         while queue or self.running:
             while queue and len(self.running) < self.workers:
-                name, _ = queue.pop(0)
-                self._spawn(name, ["run", name, os.path.join(self.tmp, name + ".json")])
+                tag, module, ids = queue.pop(0)
+                only = ids if tag != module else []  # a whole module runs as discovery loads it
+                self._spawn(tag, ["run", module, os.path.join(self.tmp, tag + ".json"), *only])
             name, code = self._wait()
             self._replay(name)
             res = self._result(name)
@@ -357,7 +389,7 @@ def main(argv: list[str]) -> int:
             return 2
         d = os.path.abspath(a.dir)
         workers = worker_count(a.facts)
-        run = Run(d, workers)
+        run = Run(d, workers, int(_tunable("test_shard_size", a.facts)))
         status = run.go()
         signal.signal(signal.SIGINT, _while_stopping)  # the run is over; its status stands
         interrupted = False

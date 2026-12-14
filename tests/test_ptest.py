@@ -343,6 +343,89 @@ class WorkersAndRecordTest(Fixture):
         self.assertEqual(self.records(), [])
 
 
+def _load_ptest():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_ptest_under_test", PTEST)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+class ShardTest(Fixture):
+    def many(self, name: str, n: int, failing: int | None = None) -> None:
+        body = "".join(
+            f"    def test_{i:02d}(self):\n"
+            f"        with open(os.environ['PTEST_LOG'], 'a') as f: f.write(f'{{os.getpid()}} {{self.id()}}\\n')\n"
+            + (f"        self.assertEqual({i}, -1)\n" if i == failing else "")
+            for i in range(n))
+        (self.dir / name).write_text("import os, unittest\nclass T(unittest.TestCase):\n" + body)
+        self.log = self.tmp / "log"
+        self.env["PTEST_LOG"] = str(self.log)
+
+    def pids(self) -> dict[str, set]:
+        out: dict[str, set] = {}
+        for line in self.log.read_text().splitlines():
+            pid, tid = line.split()
+            out.setdefault(pid, set()).add(tid)
+        return out
+
+    def test_a_big_module_runs_in_shards_of_the_tunable_size(self):  # G1
+        self.many("test_big.py", 50)
+        r = self.ptest()  # the facts dir is empty: the starting value, 20
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(_ran(r.stderr), 50)
+        self.assertIn("1 modules", r.stderr)
+        self.assertEqual(sorted(len(ids) for ids in self.pids().values()), [10, 20, 20])
+        (rec,) = self.records()
+        self.assertEqual((rec["modules"], rec["tests"], rec["ok"]), (1, 50, True))
+
+    def test_the_shard_size_is_read_from_the_facts_dir(self):
+        self.many("test_big.py", 50)
+        with mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(self.facts)}):
+            tunables.learn("test_shard_size", 25, "test", samples=5)
+        r = self.ptest()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(len(ids) for ids in self.pids().values()), [25, 25])
+
+    def test_a_failing_test_inside_a_shard(self):  # G2
+        self.many("test_big.py", 30, failing=25)
+        r = self.ptest()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("FAIL: test_25 (test_big.T.test_25)", r.stderr)
+        self.assertIn("AssertionError: 25 != -1", r.stderr)
+        self.assertEqual(r.stderr.count("FAIL: "), 1)
+        self.assertEqual(_ran(r.stderr), 30)
+        self.assertTrue(r.stderr.rstrip().endswith("FAILED (failures=1)"), r.stderr)
+
+    def test_a_module_that_cannot_be_imported_is_reported_once(self):  # G3
+        self.many("test_big.py", 30)
+        self.write("test_bad.py", "import no_such_module_anywhere\n")
+        with mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(self.facts)}):
+            tunables.learn("test_shard_size", 5, "test", samples=5)
+        r = self.ptest()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.count("ERROR: test_bad (unittest.loader._FailedTest.test_bad)"), 1, r.stderr)
+        self.assertEqual(_ran(r.stderr), 31)
+        self.assertTrue(r.stderr.rstrip().endswith("FAILED (errors=1)"), r.stderr)
+
+    def test_units_split_only_modules_bigger_than_the_size_into_consecutive_ids(self):
+        ptest = _load_ptest()
+        ids = [f"m.T.test_{i}" for i in range(25)]
+        self.assertEqual(ptest.units([("m", ids), ("s", ["s.T.test_x"])], 20),
+                         [("m#0", "m", ids[:20]), ("m#1", "m", ids[20:]), ("s", "s", ["s.T.test_x"])])
+        self.assertEqual(ptest.units([("m", ids)], 25), [("m", "m", ids)])
+
+    def test_finished_tests_sums_the_result_of_every_shard(self):
+        ptest = _load_ptest()
+        run = ptest.Run(str(self.dir), 2)
+        self.addCleanup(run.cleanup)
+        run.names = [tag for tag, _, _ in ptest.units([("m", [f"m.T.test_{i}" for i in range(25)])], 20)]
+        for tag, n in zip(run.names, (20, 5)):
+            Path(run.tmp, tag + ".json").write_text(json.dumps({"run": n}))
+        self.assertEqual(sorted(os.listdir(run.tmp)), ["m#0.json", "m#1.json"])
+        self.assertEqual(run.finished_tests(), 25)
+
+
 class SubreaperTest(Fixture):
     REFUSE = textwrap.dedent("""
         import errno, importlib.util, os, sys
