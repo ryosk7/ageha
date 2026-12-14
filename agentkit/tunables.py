@@ -59,6 +59,10 @@ _ALL = (
     Tunable("decisions_prompt_max_chars", 16000, (2000, 100000), "ledger length the agents' context allows"),
     Tunable("codepack_chars", 24000, (4000, 120000), "source of the named code in the implementer's first prompt "
             "against the reads and searches it still made (agentkit/codepack.py)"),
+    Tunable("codepack_window_share", 0.08, (0.02, 0.3), "the share of the implementer's learned context window, in "
+            "tokens times 4 characters, that the context pack may use", integer=False),
+    Tunable("codepack_min_chars", 4000, (1000, 24000), "the smallest context pack worth sending, against the reads "
+            "and searches an implementer with a small window still made"),
     # what observation needs before it judges (agentkit/observe.py)
     Tunable("calibration_min_blocking", 5, (2, 100), "blocking findings before a reviewer's calibration is judged"),
     Tunable("reliability_min_reviews", 3, (2, 100), "reviews before a model's output reliability is judged"),
