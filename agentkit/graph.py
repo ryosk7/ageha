@@ -51,6 +51,9 @@ class TaskState(TypedDict, total=False):
     resume_task_id: str | None
     step: Step
     round: dict  # task.round_values after the last round node (pipeline-graph/S3)
+    budget: int | None
+    brief: str | None
+    context: str
 
 
 @dataclass
@@ -136,7 +139,9 @@ def _node_prepare(state: TaskState, config: RunnableConfig) -> dict:
     rt.budget, rt.brief, rt.context = budget, brief, context
     if stopped is not None:
         return {"outcome": "contract_rejected", "exit_code": stopped}
-    return {"outcome": "ready", "conflicts": conflicts}
+    # budget, brief and context into the state too (pipeline-graph/S3): a task interrupted before its first
+    # round starts its continued implement with them, taken from the checkpoint
+    return {"outcome": "ready", "conflicts": conflicts, "budget": budget, "brief": brief, "context": context}
 
 
 def _step_update(ended: taskmod.RoundEnd | None) -> dict:
@@ -237,16 +242,39 @@ def build(checkpointer):
     return g.compile(checkpointer=checkpointer)
 
 
-def run_task(rt: Runtime, db_path: Path) -> dict:
-    """Run one task through the compiled StateGraph with its per-task SQLite checkpointer."""
+def run_task(rt: Runtime, db_path: Path, continue_: bool = False) -> dict:
+    """Run one task through the compiled StateGraph with its per-task SQLite checkpointer.
+
+    With continue_, resume a task whose run process died (pipeline-graph/S3): the budget, brief, context and
+    round come back out of the checkpoint's values and the run starts from the checkpoint's next node, so
+    finished agent calls are never paid for twice. `{"exit_code": None}` when there is nothing to continue."""
     with open_saver(db_path) as saver:
         if rt.on_start is None:
             rt.on_start = saver.mark_started
         app = build(saver)
-        initial: TaskState = {"task_id": rt.task.id, "resumed_from": rt.task.resumed_from}
         # every legitimate run fits: each round node once a round, up to the round rail's top value of rounds per
         # spec revision and the redesign rail's top value of redesigns, plus prepare, finish and one spare
         rounds = tunables.REGISTRY["round_rail"].rail[1] * (tunables.REGISTRY["redesign_rail"].rail[1] + 1)
         config = {"configurable": {"thread_id": rt.task.id, "runtime": rt},
                   "recursion_limit": len(ROUND_NODES) * rounds + 3}
-        return app.invoke(initial, config, durability="sync")
+        if not continue_:
+            initial: TaskState = {"task_id": rt.task.id, "resumed_from": rt.task.resumed_from}
+            return app.invoke(initial, config, durability="sync")
+        snap = app.get_state(config)
+        # an empty next (no checkpoint yet) or one naming a node this graph does not have (a checkpoint from an
+        # earlier graph shape) is nothing to continue: the caller falls back to a new task
+        node_names = {"prepare", *ROUND_NODES, "finish"}
+        if not snap.next or not all(name in node_names for name in snap.next):
+            return {"exit_code": None}
+        values = snap.values
+        if "budget" in values:
+            rt.budget = values["budget"]
+        if "brief" in values:
+            rt.brief = values["brief"]
+        if "context" in values:
+            rt.context = values["context"]
+        if values.get("round") is not None:
+            spec = specmod.parse((rt.task.dir / "spec.md").read_text())
+            rt.round = taskmod.round_from_values(rt.task, spec, rt.repo, rt.scratch, rt.models, rt.cast,
+                                                 rt.resume_from, values["round"])
+        return app.invoke(None, config, durability="sync")
