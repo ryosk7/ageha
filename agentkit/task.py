@@ -1426,15 +1426,23 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
 def _prepare(t: Task, spec: Spec, onto: str) -> list[str]:
     """Rebase onto `onto`, re-verify, squash. Returns the policy reasons (empty = may auto-merge)."""
     wt = Path(t.worktree)
-    if subprocess.run(["git", "-C", str(wt), "merge-base", "--is-ancestor", onto, "HEAD"]).returncode != 0:
+    rebased = subprocess.run(["git", "-C", str(wt), "merge-base", "--is-ancestor", onto, "HEAD"]).returncode != 0
+    if rebased:
         p = subprocess.run(["git", "-C", str(wt), *gitutil.identity_args(wt), "rebase", "-q", onto],
                            capture_output=True, text=True)
         if p.returncode != 0:
             subprocess.run(["git", "-C", str(wt), "rebase", "--abort"], capture_output=True)
             raise RebaseConflict(f"rebase onto {onto[:8]} conflicts: {p.stderr.strip()[:300]}")
-    v = verify.run(wt)
-    if not v.ok:
-        raise GateFailure(f"{v.label} fails on the rebased code ({v.summary}):\n{v.tail[-2000:]}")
+    last = t.rounds[-1] if t.rounds else {}
+    if (not rebased and last.get("verify_ok") is True
+            and last.get("tree") == gitutil.git(wt, "rev-parse", "HEAD^{tree}")):
+        # the last round verified exactly this tree and nothing was rebased: verifying it again proves nothing new
+        last["gate_verify"] = f"same tree as round {last.get('round', len(t.rounds))}, not rebased; not run again"
+        t.save()
+    else:
+        v = verify.run(wt)
+        if not v.ok:
+            raise GateFailure(f"{v.label} fails on the rebased code ({v.summary}):\n{v.tail[-2000:]}")
     gitutil.git(wt, "reset", "-q", "--soft", onto)
     gitutil.git(wt, *gitutil.identity_args(wt), "commit", "-q", "--no-verify", "-m",
                 gitutil.with_trailer(_squash_message(t, spec)))
