@@ -5,8 +5,10 @@
                                delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
   ageha team [--json]          every agent's state (working, waiting, owes, resting, idle)
-  ageha learn [--dry-run]      move the agent timeout and the mentor time with the finished calls of 14 days
-                               (--dry-run: compute and print, learn nothing)
+  ageha learn [--dry-run | --history [NAME] | --revert NAME]
+                               move the tunables with the measurements of 14 days (--dry-run: compute and print,
+                               learn nothing; --history: every learned change with its evidence; --revert: move
+                               NAME back to its value before its last change, held for 14 days)
   ageha manager [--dry-run] [--json]  recheck merges that failed because main moved, resume transient stops once,
                                report the rest to chief's inbox (--dry-run: start and write nothing)
   ageha watch [ID [--feed]] [--once]  the agents at work (keys: Enter details, t tab, p pane, i instruct the
@@ -102,9 +104,21 @@ def cmd_learn(argv: list[str]) -> int:
     """The learners (agentkit/learners.py; roadmap adaptive/S2): one line per tunable, moved or why not."""
     from agentkit import learners
     ap = argparse.ArgumentParser(prog="ageha learn")
-    ap.add_argument("--dry-run", action="store_true")
+    one = ap.add_mutually_exclusive_group()
+    one.add_argument("--dry-run", action="store_true")
+    one.add_argument("--history", nargs="?", const="", default=None, metavar="NAME")
+    one.add_argument("--revert", metavar="NAME")
     args = ap.parse_args(argv)
-    for line in learners.run(time.time(), dry_run=args.dry_run):
+    if args.revert is None and args.history is None:
+        lines = learners.run(time.time(), dry_run=args.dry_run)
+    else:
+        try:
+            lines = ([learners.revert(args.revert)] if args.revert is not None
+                     else learners.history(args.history or None))
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 1
+    for line in lines:
         print(line)
     return 0
 
