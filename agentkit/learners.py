@@ -5,6 +5,10 @@ A finished agent call runs from a `step` event of an agent kind to that kind's o
 with no other `step` in between; a call that ended in `stopped`, another step or nothing is not a sample.
   agent_timeout_s  p95 * 1.5 of every finished agent call (the timeout of every role's calls)
   mentor_after_s   p75 of the finished implement calls (the mentor cuts implement calls)
+The values are one per tunable, so they fit the slowest model: the calls are grouped by the model names of their
+`step` event (`who`; a call with several names counts for each, so a review step credits its whole wall time to
+every reviewer, which only pushes the value up; a step without names joins one unnamed group), the statistic is
+taken per group with at least the tunable's `min_samples` calls, and the largest is learned with that group's count.
 A quantile is `sorted(d)[min(n - 1, int(q * n))]`. A value moves only when, clamped to its rail, it differs from
 the current one by more than 10%.
 """
@@ -18,21 +22,43 @@ OUTCOME = {"implement": "implemented", "contract": "contract_reviewed", "archite
 MOVED = ": moved "  # a line of `run` that names a change contains this
 
 
-def durations(now: float) -> dict[str, list[float]]:
-    """Kind -> wall times (s) of the finished agent calls that started within the last 14 days."""
+UNNAMED = "(no model)"  # the group of calls whose step event names no model
+
+
+def _calls(now: float) -> list[tuple[str, list[str], float]]:
+    """(kind, model names, wall time in s) of the finished agent calls that started within the last 14 days."""
     since = now - 14 * 86400
-    out: dict[str, list[float]] = {}
+    out: list[tuple[str, list[str], float]] = []
     for t in store.all_tasks():
-        open_kind, start = None, 0.0
+        open_kind, who, start = None, [UNNAMED], 0.0
         for e in events.for_task(t.id):
             if e.type == "step":
                 kind = e.payload.get("kind")
                 open_kind, start = (kind, e.ts) if kind in OUTCOME and e.ts >= since else (None, 0.0)
+                who = list(dict.fromkeys(e.payload.get("who") or [])) or [UNNAMED]
             elif e.type == "stopped":
                 open_kind = None
             elif open_kind is not None and e.type == OUTCOME[open_kind]:
-                out.setdefault(open_kind, []).append(e.ts - start)
+                out.append((open_kind, who, e.ts - start))
                 open_kind = None
+    return out
+
+
+def durations(now: float) -> dict[str, list[float]]:
+    """Kind -> wall times (s) of the finished agent calls that started within the last 14 days."""
+    out: dict[str, list[float]] = {}
+    for kind, _, d in _calls(now):
+        out.setdefault(kind, []).append(d)
+    return out
+
+
+def _by_model(calls: list[tuple[str, list[str], float]], kinds: tuple[str, ...]) -> dict[str, list[float]]:
+    """Model name -> wall times of the `calls` of `kinds`; a call counts for each name of its step."""
+    out: dict[str, list[float]] = {}
+    for kind, who, d in calls:
+        if kind in kinds:
+            for m in who:
+                out.setdefault(m, []).append(d)
     return out
 
 
@@ -48,14 +74,21 @@ def _clamped(name: str, v: float) -> float:
     return float(round(v)) if t.integer else v
 
 
-def _one(name: str, samples: list[float], q: float, factor: float, what: str, dry_run: bool, now: float) -> str:
+def _one(name: str, groups: dict[str, list[float]], q: float, factor: float, what: str, dry_run: bool,
+         now: float) -> str:
     t = tunables.REGISTRY[name]
-    n = len(samples)
-    if n < t.min_samples:
+    enough = {m: _quantile(s, q) for m, s in sorted(groups.items()) if len(s) >= t.min_samples}
+    if not enough:
+        n = max((len(s) for s in groups.values()), default=0)
         return f"{name}: unchanged ({n} {what} in 14 days, {t.min_samples} needed)"
-    x = _quantile(samples, q)
+    model = max(enough, key=lambda m: enough[m])
+    x, n = enough[model], len(groups[model])
     new, old = _clamped(name, x * factor), tunables.value(name)
-    evidence = f"p{round(q * 100)} of {n} {what} in 14 days: {round(x)} s"
+    if len(enough) == 1:
+        evidence = f"p{round(q * 100)} of {n} {what} in 14 days: {round(x)} s"
+    else:
+        evidence = (f"p{round(q * 100)} of {n} {what} of {model} in 14 days: {round(x)} s; "
+                    f"the largest of {len(enough)} models")
     if abs(new - old) <= 0.1 * old:
         return f"{name}: unchanged at {old} ({evidence}; {new:g} is within 10%)"
     if dry_run:
@@ -69,7 +102,7 @@ def _one(name: str, samples: list[float], q: float, factor: float, what: str, dr
 
 def run(now: float, dry_run: bool = False) -> list[str]:
     """One line per tunable: moved, or why not. With `dry_run` nothing is learned."""
-    d = durations(now)
-    calls = [s for kind in OUTCOME for s in d.get(kind, [])]
-    return [_one("agent_timeout_s", calls, 0.95, 1.5, "finished agent calls", dry_run, now),
-            _one("mentor_after_s", d.get("implement", []), 0.75, 1.0, "finished implement calls", dry_run, now)]
+    calls = _calls(now)
+    return [_one("agent_timeout_s", _by_model(calls, tuple(OUTCOME)), 0.95, 1.5, "finished agent calls", dry_run, now),
+            _one("mentor_after_s", _by_model(calls, ("implement",)), 0.75, 1.0, "finished implement calls", dry_run,
+                 now)]
