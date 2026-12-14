@@ -9,7 +9,8 @@ while two vendors were out at once; and nothing told chief that its own specs ke
 ## Steps
 
 ### S1: Every agent's state in one place
-status: todo
+status: done
+pr: 40
 purpose: One reader gives the state of every agent, whatever its role, chief included: running, waiting (and on
   what), resting, stopped (and why) or idle, read from what the tasks, the chat and the runtimes already record;
   the dashboard and the chat show it.
