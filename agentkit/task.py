@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import agents, codepack, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
+from . import agents, codepack, config, decide, decisions, human, modelfacts, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -709,6 +709,21 @@ _CODE_HEADER = ("\n\nCODE THE SPEC NAMES (as in your worktree when this task sta
                 "it):\n")
 
 
+def _pack_limit(model: registry.Model) -> int:
+    """Characters of packed source for this implementer: a share of the context window learned for it (a window a
+    server reported on overflow, else what its CLI stated), never below codepack_min_chars nor above
+    codepack_chars; codepack_chars when nothing is learned (models/S4)."""
+    cap = tunables.value("codepack_chars")
+    try:
+        s = modelfacts.summary(modelfacts.scope(model))
+    except (OSError, ValueError):
+        return cap
+    w = s.error_n_ctx or s.stated_context_window
+    if not isinstance(w, int) or w <= 0:
+        return cap
+    return min(cap, max(tunables.value("codepack_min_chars"), int(w * 4 * tunables.value("codepack_window_share"))))
+
+
 def _traced_prompt(state: RoundState) -> str:
     """The prompt as the trace records it: the packed repository source stays local (D-0044), only its size is
     noted."""
@@ -748,7 +763,7 @@ def _round_start(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[st
     # Repository source is private (D-0044): it is packed only for an implementer whose data stays local.
     prompt = base_prompt
     if cast.implementer.egress is False:
-        code = codepack.pack(spec.visible, wt, tunables.value("codepack_chars"))
+        code = codepack.pack(spec.visible, wt, _pack_limit(cast.implementer))
         if code:
             prompt = base_prompt + _CODE_HEADER + code
     n = 0
