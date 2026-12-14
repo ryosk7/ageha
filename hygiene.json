@@ -51,6 +51,7 @@
       "status",
       "watch",
       "team",
+      "manager",
       "approve",
       "recheck",
       "discard",

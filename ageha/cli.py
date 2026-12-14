@@ -5,6 +5,8 @@
                                delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
   ageha team [--json]          every agent's state (working, waiting, owes, resting, idle)
+  ageha manager [--dry-run] [--json]  recheck merges that failed because main moved, resume transient stops once,
+                               report the rest to chief's inbox (--dry-run: start and write nothing)
   ageha watch [ID [--feed]] [--once]  the agents at work (keys: Enter details, t tab, p pane, i instruct the
                                implementer), one task, or its agents' live actions
   ageha approve [ID]           review and approve waiting tasks: a summary, then y / N / q
@@ -91,6 +93,25 @@ def cmd_team(argv: list[str]) -> int:
         return 0
     for line in team.lines(rows):
         print(line)
+    return 0
+
+
+def cmd_manager(argv: list[str]) -> int:
+    """The manager's mechanical sweep (agentkit/manager.py; roadmap team/S2)."""
+    from agentkit import manager
+    ap = argparse.ArgumentParser(prog="ageha manager")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", action="store_true", dest="as_json")
+    args = ap.parse_args(argv)
+    actions = manager.sweep(time.time(), act=not args.dry_run)
+    if args.as_json:
+        print(json.dumps(actions, indent=2, ensure_ascii=False))
+        return 0
+    for a in actions:
+        print(f"{a['task']}  {a['action']}: {a['why']}")
+    for a in actions:
+        if "inbox" in a:
+            print(json.dumps(a["inbox"], ensure_ascii=False))
     return 0
 
 
@@ -432,6 +453,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(rest[0] if rest else None)
     if cmd == "team":
         return cmd_team(rest)
+    if cmd == "manager":
+        return cmd_manager(rest)
     if cmd == "flow":
         return cmd_flow(rest)
     if cmd == "roadmap":

@@ -88,6 +88,12 @@ _ALL = (
     Tunable("optimizer_fetch_limit", 20000, (1000, 500000), "trace observations a week of work produces"),
     Tunable("optimizer_top", 5, (1, 50), "rows of the optimizer report that led to an accepted proposal"),
     Tunable("optimizer_max_proposals", 3, (1, 20), "proposals per run the person or the gates accepted"),
+    # the manager's sweep (agentkit/manager.py; roadmap team/S2)
+    Tunable("manager_resumes_max", 1, (0, 3), "resumes the manager started in one task's chain against the "
+            "resumed tasks that merged"),
+    Tunable("manager_overdue_s", 2940, (900, 7200), "time since the last event of running tasks that still "
+            "finished, against those that had stalled"),
+    Tunable("manager_starts_max", 4, (1, 8), "rechecks and resumes started per sweep against the machine's load"),
     # adaptive admission (agentkit/admission.py; roadmap models/S3)
     Tunable("admission_decrease", 0.5, (0.1, 0.9), "factor the scope limit drops by on overflow under load",
             integer=False),

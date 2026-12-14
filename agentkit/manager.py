@@ -1,0 +1,139 @@
+"""The manager's mechanical sweep (roadmap team/S2, D-0050): the rules that need no judgement.
+
+Over every task that is not superseded, the first matching rule decides:
+  wait     an error/rate_limited task while one of its team models rests: nothing at all
+  recheck  needs_human/gate_failure because main moved or a run was flaky, once per task: `ageha recheck`
+  resume   an error task stopped for a transient reason, with its worktree, under the resume cap counted over
+           its `resumed_from` chain: `ageha resume`
+  report   anything else that is neither merged, discarded nor running, and running tasks with no event for
+           too long: one inbox line per task and status (store.ROOT/manager/inbox.jsonl) for chief to route
+A start is a detached `ageha` process with a `managed` event on the task; with act False nothing is started or
+written. The manager never approves or discards.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+from . import events, rexui, store, task, tunables
+from .store import Status, Task
+
+RECHECK_MARKS = ("Base branch was modified", "fails on the rebased code")
+RESUME_REASONS = frozenset({"timeout", "interrupted", "agent_error", "unavailable", "rate_limited"})
+
+
+def _dir() -> Path:
+    return store.ROOT / "manager"
+
+
+def inbox_path() -> Path:
+    return _dir() / "inbox.jsonl"
+
+
+def inbox() -> list[dict]:
+    try:
+        lines = inbox_path().read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(d, dict):
+            out.append(d)
+    return out
+
+
+def _managed(task_id: str, action: str) -> int:
+    return sum(1 for e in events.for_task(task_id) if e.type == "managed" and e.payload.get("action") == action)
+
+
+def _chain_resumes(t: Task, by_id: dict[str, Task]) -> int:
+    """Resumes the manager started on this task and on every earlier task it continues."""
+    n, seen, cur = 0, set(), t
+    while cur is not None and cur.id not in seen:
+        seen.add(cur.id)
+        n += _managed(cur.id, "resume")
+        cur = by_id.get(cur.resumed_from) if cur.resumed_from else None
+    return n
+
+
+def _rests(t: Task, now: float) -> bool:
+    return bool(set(t.team.values()) & set(task.resting(now)))
+
+
+def _last_activity(t: Task) -> float:
+    evs = events.for_task(t.id)
+    return evs[-1].ts if evs else t.updated
+
+
+def _rule(t: Task, by_id: dict[str, Task], now: float) -> tuple[str, str] | None:
+    """(action, why) of the first rule that matches, or None (wait, or nothing to do)."""
+    if t.status in (Status.MERGED, Status.DISCARDED):
+        return None
+    if t.status is Status.RUNNING:
+        idle = now - _last_activity(t)
+        if idle > tunables.value("manager_overdue_s"):
+            return "report", f"running with no event for {int(idle)}s"
+        return None
+    if t.status is Status.ERROR and t.stop_reason == "rate_limited" and _rests(t, now):
+        return None
+    if (t.status is Status.NEEDS_HUMAN and t.stop_reason == "gate_failure"
+            and any(m in (t.message or "") for m in RECHECK_MARKS) and not _managed(t.id, "recheck")):
+        return "recheck", "main moved or a flaky run: rebase and verify again"
+    if (t.status is Status.ERROR and t.stop_reason in RESUME_REASONS and t.worktree and Path(t.worktree).is_dir()
+            and _chain_resumes(t, by_id) < tunables.value("manager_resumes_max")):
+        return "resume", f"stopped for a transient reason ({t.stop_reason})"
+    return "report", f"{t.status.value}" + (f" ({t.stop_reason})" if t.stop_reason else "")
+
+
+def _start(t: Task, action: str) -> None:
+    _dir().mkdir(parents=True, exist_ok=True)
+    with open(_dir() / f"{t.short}.log", "ab") as log:
+        subprocess.Popen([rexui.AGEHA, action, t.id], stdin=subprocess.DEVNULL, stdout=log,
+                         stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def _append_inbox(line: dict) -> None:
+    _dir().mkdir(parents=True, exist_ok=True)
+    with open(inbox_path(), "a") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
+def sweep(now: float, act: bool) -> list[dict]:
+    """One dict per action (`task` short id, `action`, `why`); a report also carries its `inbox` line, which is
+    appended only when the task's last inbox line has another status (or there is none) and `act` is True."""
+    tasks = store.all_tasks()
+    by_id = {t.id: t for t in tasks}
+    superseded = task.successors(tasks)
+    last_status = {d.get("task"): d.get("status") for d in inbox()}
+    starts, out = 0, []
+    for t in tasks:
+        if t.id in superseded:
+            continue
+        rule = _rule(t, by_id, now)
+        if rule is None:
+            continue
+        action, why = rule
+        if action == "report":
+            if last_status.get(t.short) == t.status.value:
+                continue
+            line = {"task": t.short, "status": t.status.value, "stop_reason": t.stop_reason,
+                    "message": (t.message or "")[:300], "ts": now}
+            if act:
+                _append_inbox(line)
+            last_status[t.short] = t.status.value
+            out.append({"task": t.short, "action": action, "why": why, "inbox": line})
+            continue
+        if starts >= tunables.value("manager_starts_max"):
+            continue
+        starts += 1
+        if act:
+            _start(t, action)
+            events.append(t.id, "managed", action=action, why=why)
+        out.append({"task": t.short, "action": action, "why": why})
+    return out
