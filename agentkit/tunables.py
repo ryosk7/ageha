@@ -94,6 +94,8 @@ _ALL = (
     Tunable("manager_overdue_s", 2940, (900, 7200), "time since the last event of running tasks that still "
             "finished, against those that had stalled"),
     Tunable("manager_starts_max", 4, (1, 8), "rechecks and resumes started per sweep against the machine's load"),
+    Tunable("manager_window_s", 86400, (3600, 604800), "age of the last activity of stopped tasks that someone "
+            "still picked up, against those left on purpose"),
     # adaptive admission (agentkit/admission.py; roadmap models/S3)
     Tunable("admission_decrease", 0.5, (0.1, 0.9), "factor the scope limit drops by on overflow under load",
             integer=False),

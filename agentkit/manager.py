@@ -1,6 +1,7 @@
 """The manager's mechanical sweep (roadmap team/S2, D-0050): the rules that need no judgement.
 
-Over every task that is not superseded, the first matching rule decides:
+Over every task that is not superseded and whose last activity lies within `manager_window_s` (older ones were
+left on purpose or replaced; the boundary counts as recent), the first matching rule decides:
   wait     an error/rate_limited task while one of its team models rests: nothing at all
   recheck  needs_human/gate_failure because main moved or a run was flaky, once per task: `ageha recheck`
   resume   an error task stopped for a transient reason, with its worktree, under the resume cap counted over
@@ -71,6 +72,13 @@ def _last_activity(t: Task) -> float:
     return evs[-1].ts if evs else t.updated
 
 
+def _recent(t: Task, now: float) -> bool:
+    """Its last activity (`updated` or its last event, whichever is later) is no older than the window."""
+    evs = events.for_task(t.id)
+    last = max(t.updated, evs[-1].ts) if evs else t.updated
+    return last >= now - tunables.value("manager_window_s")
+
+
 def _rule(t: Task, by_id: dict[str, Task], now: float) -> tuple[str, str] | None:
     """(action, why) of the first rule that matches, or None (wait, or nothing to do)."""
     if t.status in (Status.MERGED, Status.DISCARDED):
@@ -113,7 +121,7 @@ def sweep(now: float, act: bool) -> list[dict]:
     last_status = {d.get("task"): d.get("status") for d in inbox()}
     starts, out = 0, []
     for t in tasks:
-        if t.id in superseded:
+        if t.id in superseded or not _recent(t, now):
             continue
         rule = _rule(t, by_id, now)
         if rule is None:

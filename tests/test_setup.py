@@ -111,6 +111,77 @@ class SetupTest(unittest.TestCase):
         self.setup._pass_k(apply=True)
         self.assertEqual(list((self.base / "systemd").iterdir()), [])
 
+    def test_manager_timer_is_opt_in_follows_the_overlay_and_goes_away_with_it(self):
+        step = self.setup._manager(apply=True)
+        self.assertEqual(step.name, "manager timer")
+        self.assertIn("off", step.detail)
+        self.assertIn('"manager"', step.detail)
+        self.assertFalse((self.base / "systemd").exists())
+        models = json.loads(self.overlay.read_text())["models"]
+        self.overlay.write_text(json.dumps({"models": models, "manager": {"on_calendar": "*:0/10"}}))
+        self.assertFalse(self.setup._manager(apply=False).ok)
+        self.assertTrue(self.setup._manager(apply=True).ok)
+        service = (self.base / "systemd" / "ageha-manager.service").read_text()
+        self.assertIn(f"ExecStart={self.base / 'bin' / 'ageha'} manager\n", service)
+        self.assertIn("Environment=AGENT_TO_AGENT=1", service)
+        self.assertIn("OnCalendar=*:0/10", (self.base / "systemd" / "ageha-manager.timer").read_text())
+        self.assertTrue(self.setup._manager(apply=False).ok)  # idempotent
+        self.assertIn("off", self.setup._pass_k(apply=False).detail)  # the pass^k timer stays off
+        self.write_overlay(models)
+        self.assertFalse(self.setup._manager(apply=False).ok)
+        self.setup._manager(apply=True)
+        self.assertEqual(list((self.base / "systemd").iterdir()), [])
+
+    def test_removing_the_manager_timer_leaves_the_pass_k_timer(self):
+        models = json.loads(self.overlay.read_text())["models"]
+        both = {"pass_k": {"on_calendar": "Sun 03:00"}, "manager": {"on_calendar": "*:0/10"}}
+        self.overlay.write_text(json.dumps({"models": models, **both}))
+        self.assertTrue(self.setup._pass_k(apply=True).ok)
+        self.assertTrue(self.setup._manager(apply=True).ok)
+        self.overlay.write_text(json.dumps({"models": models, "pass_k": both["pass_k"]}))
+        self.setup._manager(apply=True)
+        self.assertEqual(sorted(p.name for p in (self.base / "systemd").iterdir()),
+                         ["ageha-pass-k.service", "ageha-pass-k.timer"])
+        self.assertTrue(self.setup._pass_k(apply=False).ok)
+
+    def test_timers_off_and_removed_are_passing_steps(self):
+        # an off or removed timer must not make `ageha setup` exit 1 for everyone who has not opted in
+        models = json.loads(self.overlay.read_text())["models"]
+        for step in (self.setup._pass_k, self.setup._manager):
+            for apply in (False, True):
+                off = step(apply=apply)
+                self.assertTrue(off.ok, off)
+                self.assertTrue(off.detail.startswith("off (opt-in"), off)
+        self.overlay.write_text(json.dumps({"models": models, "pass_k": {"on_calendar": "Sun 03:00"},
+                                            "manager": {"on_calendar": "*:0/10"}}))
+        self.assertTrue(self.setup._pass_k(apply=True).ok)
+        self.assertTrue(self.setup._manager(apply=True).ok)
+        self.write_overlay(models)
+        for step in (self.setup._pass_k, self.setup._manager):
+            removed = step(apply=True)
+            self.assertEqual((removed.ok, removed.detail), (True, "removed (not in the overlay)"))
+            self.assertTrue(step(apply=True).ok)
+        self.assertEqual(list((self.base / "systemd").iterdir()), [])
+
+    def test_pass_k_service_defaults_to_k_3(self):
+        models = json.loads(self.overlay.read_text())["models"]
+        self.overlay.write_text(json.dumps({"models": models, "pass_k": {"on_calendar": "Sun 03:00"}}))
+        step = self.setup._pass_k(apply=True)
+        self.assertEqual((step.ok, step.detail), (True, "installed: Sun 03:00, k=3"))
+        service = (self.base / "systemd" / "ageha-pass-k.service").read_text()
+        self.assertEqual(service, "[Unit]\nDescription=ageha pass^k probe with the real models (ageha eval --real)\n\n"
+                                  "[Service]\nType=oneshot\nEnvironment=AGENT_TO_AGENT=1\n"
+                                  f"ExecStart={self.base / 'bin' / 'ageha'} eval --real -k 3\n")
+
+    def test_a_timer_without_on_calendar_is_not_ok(self):
+        models = json.loads(self.overlay.read_text())["models"]
+        self.overlay.write_text(json.dumps({"models": models, "pass_k": {"k": 2}, "manager": {"k": 1}}))
+        for step, key in ((self.setup._pass_k, "pass_k"), (self.setup._manager, "manager")):
+            got = step(apply=True)
+            self.assertFalse(got.ok)
+            self.assertIn(f"{key}.on_calendar", got.detail)
+        self.assertFalse((self.base / "systemd").exists())
+
     def test_deps_are_pinned_exactly(self):
         d = self.setup.deps()
         self.assertTrue(all(v and v[0].isdigit() for v in d["python"].values()))
