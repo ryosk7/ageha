@@ -1173,7 +1173,8 @@ def _round_review(state: RoundState) -> RoundEnd | None:
     state.t.save()
     events.append(state.t.id, "reviewed", round=state.n, verdict=state.review["verdict"], reviewers=state.review.get("reviewers"),
                   blocking=decide.blocking_count(state.rnd), findings=state.review["findings"],
-                  unavailable=state.review.get("unavailable"))
+                  unavailable=state.review.get("unavailable"), diff_lines=state.review.get("diff_lines"),
+                  extra_review=state.rnd.get("extra_review"))
     return None
 
 
@@ -1403,7 +1404,8 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
     extra = reviewers.chosen(models, cast.reviewer, cast.implementer)
     ch = gitutil.changes(wt, t.base_sha)
     extra_globs = policy.parse_extra_globs(_base_policy_text(repo, t.base_sha))
-    risks = policy.risk_reasons(ch, gitutil.diff(wt, t.base_sha), spec.allowed_paths, extra_globs)
+    diff = gitutil.diff(wt, t.base_sha)
+    risks = policy.risk_reasons(ch, diff, spec.allowed_paths, extra_globs)
     ran_before = any(r.get("extra_review", {}).get("ran") for r in t.rounds if r is not rnd)
     run_extra = bool(extra) and (when_ == "always" or bool(risks) or ran_before)
     if run_extra:
@@ -1467,6 +1469,7 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
                 spec.guarantees, decision_ids)[cast.reviewer.name]
             tracing.annotate(output=results[key])
     review =reviewers.merge(cast.reviewer.name, primary, results)
+    review["diff_lines"] = policy._diff_line_count(diff)  # the samples of the risk_diff_lines learner
     for name, why in review.get("unavailable", {}).items():
         _say(f"round {n}: reviewer {name} unavailable: {why}")
     if not gitutil.is_clean(wt):

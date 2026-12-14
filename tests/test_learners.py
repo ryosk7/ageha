@@ -352,6 +352,91 @@ class LearnersTest(unittest.TestCase):
         self.merged_task(rounds=3, merged_at=edge - 1)
         self.assertEqual(learners._merged(NOW)[0], [2])
 
+    SENSITIVE = {"ran": True, "reasons": ["sensitive path: x"]}
+
+    def reviewed(self, diff_lines=None, blocking_by: str = "B", extra_review=SENSITIVE, at: float = NOW - 3600):
+        """One task with one `reviewed` event: primary reviewer A, extra reviewer B, a blocking finding of
+        `blocking_by` and a minor one of the other; `diff_lines` and `extra_review` left out when None."""
+        self.n += 1
+        tid = f"r{self.n:03d}"
+        Task(id=tid, repo="/r", base="main", base_sha="0", mode="local", title=tid, status=Status.MERGED,
+             created=at).save()
+        findings = [{"severity": "blocking", "reviewer": blocking_by, "detail": "x"},
+                    {"severity": "minor", "reviewer": "A" if blocking_by != "A" else "B", "detail": "y"}]
+        payload = {"round": 1, "verdict": "request_changes", "reviewers": ["A", "B"], "findings": findings}
+        if diff_lines is not None:
+            payload["diff_lines"] = diff_lines
+        if extra_review is not None:
+            payload["extra_review"] = extra_review
+        self.ev(tid, at, "reviewed", **payload)
+
+    def test_g2_g5_extra_reviewers_blocking_findings_move_the_risk_limit_to_their_p10(self):
+        for d in range(50, 501, 50):  # 10 samples
+            self.reviewed(d)
+        for d in range(1, 20):
+            self.reviewed(d, blocking_by="A")  # only the primary found a blocking issue: no sample
+        self.assertEqual(sorted(learners._extra_blocking_diffs(NOW)), list(range(50, 501, 50)))
+        lines = learners.run(NOW)
+        # p10 = sorted[int(0.1 * 10)] = 100
+        self.assertEqual(tunables.value("risk_diff_lines"), 100)
+        (r,) = tunables.audit("risk_diff_lines")
+        self.assertEqual((r["old"], r["new"], r["samples"]), (200, 100, 10))
+        self.assertEqual(r["evidence"], "p10 of 10 diffs with an extra reviewer's blocking finding in 14 days: "
+                                        "100 lines")
+        self.assertIn(f"risk_diff_lines{learners.MOVED}200 -> 100", lines[-1])
+
+    def test_g1_the_reviewed_event_carries_the_diff_size_and_the_extra_review(self):
+        review = {"verdict": "approve", "findings": [], "reviewers": ["A"], "diff_lines": 42}
+        state = mock.Mock(rnd={"extra_review": self.SENSITIVE}, n=1, t=mock.Mock(id="tx"))
+        with mock.patch.object(task, "_review_round", return_value=review), \
+                mock.patch.object(task.tracing, "annotate_round"):
+            self.assertIsNone(task._round_review(state))
+        (e,) = [e for e in events.for_task("tx") if e.type == "reviewed"]
+        self.assertEqual((e.payload["diff_lines"], e.payload["extra_review"]), (42, self.SENSITIVE))
+
+    def test_g3_events_without_diff_lines_are_ignored(self):
+        for _ in range(10):
+            self.reviewed()
+        self.assertEqual(learners._extra_blocking_diffs(NOW), [])
+        self.assertFalse(any(line.startswith("risk_diff_lines") for line in learners.run(NOW)))
+        self.assertEqual(tunables.value("risk_diff_lines"), 200)
+
+    def test_g5_missing_extra_review_is_not_a_sample(self):
+        self.reviewed(100, extra_review=None)
+        self.assertEqual(learners._extra_blocking_diffs(NOW), [])
+
+    def test_g5_extra_review_that_did_not_run_is_not_a_sample(self):
+        self.reviewed(100, extra_review={"ran": False, "reasons": []})
+        self.reviewed(100, extra_review={"ran": False, "reasons": ["sensitive path: x"]})
+        self.assertEqual(learners._extra_blocking_diffs(NOW), [])
+
+    def test_g5_a_diff_size_reason_alone_is_not_a_sample(self):
+        self.reviewed(300, extra_review={"ran": True, "reasons": ["diff size: 300 added/removed lines (more than 200)"]})
+        self.assertEqual(learners._extra_blocking_diffs(NOW), [])
+
+    def test_g5_ran_in_an_earlier_round_alone_is_not_a_sample(self):
+        self.reviewed(100, extra_review={"ran": True, "reasons": ["ran in an earlier round"]})
+        self.assertEqual(learners._extra_blocking_diffs(NOW), [])
+
+    def test_g5_a_blocking_finding_only_from_the_primarys_second_session_is_not_a_sample(self):
+        self.reviewed(100, blocking_by="A#2")
+        self.assertEqual(learners._extra_blocking_diffs(NOW), [])
+
+    def test_g6_a_diff_size_reason_beside_an_independent_one_is_a_sample_above_the_limit(self):
+        self.reviewed(300, extra_review={"ran": True, "reasons": [
+            "diff size: 300 added/removed lines (more than 200)", "sensitive path: x"]})
+        self.assertEqual(learners._extra_blocking_diffs(NOW), [300])
+
+    def test_risk_limit_samples_need_the_window_and_enough_of_them(self):
+        self.reviewed(100, at=NOW - 15 * 86400)
+        self.assertEqual(learners._extra_blocking_diffs(NOW), [])
+        for _ in range(tunables.REGISTRY["risk_diff_lines"].min_samples - 1):
+            self.reviewed(50)
+        need = tunables.REGISTRY["risk_diff_lines"].min_samples
+        self.assertIn(f"risk_diff_lines: unchanged ({need - 1} diffs with an extra reviewer's blocking finding in "
+                      f"14 days, {need} needed)", learners.run(NOW)[-1])
+        self.assertEqual(tunables.value("risk_diff_lines"), 200)
+
     def test_the_manager_sweep_runs_the_learners_and_says_only_when_something_moved(self):
         err = io.StringIO()
         with mock.patch.object(task, "resting", return_value={}), redirect_stderr(err):
