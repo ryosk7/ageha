@@ -13,12 +13,14 @@ purpose: `ageha run` drives the existing phases (context, contract, rounds, fina
   is. Built on top of the approval module (chat/S1), after it merges.
 
 ### S2: The round as nodes
-status: todo
+status: done
+pr: 56
 purpose: One round is split into nodes (implement, verify, intent, review, decide) with typed edges, so the
   graph, not nested code, says what follows what; stops stay the typed stops of today.
 
 ### S3: Resume from the checkpoint
-status: todo
+status: done
+pr: 85
 purpose: A task whose process died (crash, reboot, a killed tab) continues from its last finished node with
   `ageha resume ID`, and stale tasks are resumed or cleaned up by themselves (D-0030, D-0032); finished agent
   calls are never paid for twice.

@@ -16,7 +16,8 @@ pr: 25
 purpose: Every call records its observation; `ageha models` shows what has been seen per endpoint.
 
 ### S3: Adaptive admission
-status: todo
+status: done
+pr: 67
 purpose: Calls to one endpoint wait their turn across ageha processes; the allowed concurrency drops on
   overflow under load and grows back after successes.
 

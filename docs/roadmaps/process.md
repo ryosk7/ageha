@@ -64,12 +64,14 @@ purpose: Resuming with the same spec and base carries the latest reviewed head a
   review converges instead of restarting.
 
 ### S10: Queue and recovery
-status: todo
+status: done
+pr: 48
 purpose: The next step starts when one ends, within each endpoint's learned capacity (roadmap models).
   Picking up stopped steps without waiting for a person moved to the manager (team/S2, D-0050).
 
 ### S11: Short task ids
-status: todo
+status: done
+pr: 68
 purpose: The person names a task by a short id like a git short hash; every command that takes a task id
   accepts it, and what the person reads shows it first (D-0059).
 
