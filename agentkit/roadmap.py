@@ -133,3 +133,73 @@ def prompt_section(r: Roadmap, step_id: str) -> str:
             f"Other steps: {others}\n"
             "Judge the work by this purpose and the goal, not only by the letter of the spec: a task serves the "
             "step when it moves the step forward; it need not complete the step.\n\n")
+
+
+# ---------------------------------------------------------------- progress derived from the task records (D-0065)
+
+STOPPED = ("escalated", "contract_rejected", "error")
+_SPEC_ROADMAP = re.compile(r"^roadmap:\s*['\"]?([^'\"\s#]+)", re.M)
+
+
+def _task_step(t) -> tuple[str, str] | None:
+    """(roadmap, step) named by the `roadmap:` front-matter line of the task's spec.md, or None."""
+    try:
+        text = (t.dir / "spec.md").read_text()
+    except (OSError, UnicodeDecodeError):
+        return None
+    end = text.find("\n---", 4)
+    if not text.startswith("---\n") or end < 0:
+        return None
+    m = _SPEC_ROADMAP.search(text[4:end])
+    ref = REF.match(m.group(1)) if m else None
+    return (ref.group(1), ref.group(2)) if ref else None
+
+
+def _merged_key(entry: str) -> tuple:
+    """PR numbers first, by value; then commits and ids, by text."""
+    return (0, int(entry), "") if entry.isdigit() else (1, 0, entry)
+
+
+def progress(roadmaps: dict[str, Roadmap], tasks) -> list[dict]:
+    """One dict per step of every roadmap, in file order: the status written in the file next to the tasks that
+    merged, run or stopped for the step (from their specs' `roadmap:` line), and the status derived from them."""
+    from . import store
+    steps = {(r.name, s.id) for r in roadmaps.values() for s in r.steps}
+    named = [(t, ref) for t in tasks if (ref := _task_step(t)) in steps]
+    merged_at: dict[str, list[float]] = {}
+    for t, _ in named:
+        if t.status == "merged":
+            merged_at.setdefault(t.title, []).append(t.created)
+    out = []
+    for r in roadmaps.values():
+        for s in r.steps:
+            merged, running, stopped = [], [], []
+            for t in (t for t, ref in named if ref == (r.name, s.id)):
+                if t.status == "merged":
+                    if t.pr_url:
+                        merged.append(t.pr_url.rstrip("/").rsplit("/", 1)[-1])
+                    else:
+                        merged.append(t.merge_commit[:7] if t.merge_commit else store.short_id(t.id))
+                elif t.status == "running":
+                    running.append(store.short_id(t.id))
+                elif t.status in STOPPED and not any(c > t.created for c in merged_at.get(t.title, [])):
+                    stopped.append(store.short_id(t.id))
+            merged.sort(key=_merged_key)
+            derived = "done" if s.status == "done" else "doing" if merged or running else s.status
+            out.append({"roadmap": r.name, "step": s.id, "title": s.title, "written": s.status,
+                        "merged": merged, "running": running, "stopped": stopped, "derived": derived})
+    return out
+
+
+def progress_lines(rows: list[dict]) -> list[str]:
+    """`name/Sn  derived  (written)  title  merged: #a #b  running: id  stopped: id`, empty parts omitted."""
+    lines = []
+    for row in rows:
+        parts = [f"{row['roadmap']}/{row['step']}", row["derived"], f"({row['written']})", row["title"]]
+        if row["merged"]:
+            parts.append("merged: " + " ".join(f"#{m}" if m.isdigit() else m for m in row["merged"]))
+        for key in ("running", "stopped"):
+            if row[key]:
+                parts.append(f"{key}: " + " ".join(row[key]))
+        lines.append("  ".join(parts))
+    return lines
