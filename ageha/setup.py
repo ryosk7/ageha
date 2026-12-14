@@ -11,6 +11,8 @@ What it manages, and why each piece exists:
 - workmux's update check stays off (updates go through `ageha deps`)
 - the scheduled pass^k probe (`ageha eval --real`), a systemd user timer, only when the overlay sets
   "pass_k": {"on_calendar": "Sun 03:00", "k": 3}: every run calls real models and may cost money, so it is opt-in
+- the scheduled manager sweep (`ageha manager`, roadmap team/S2), a systemd user timer, only when the overlay sets
+  "manager": {"on_calendar": "*:0/10"}: it starts rechecks and resumes, so it is opt-in too
 It never touches credentials, never upgrades anything that is not pinned in deps.json, and reports every change.
 """
 
@@ -38,6 +40,7 @@ WORKMUX_CONFIG = HOME / ".config/workmux/config.yaml"
 SYSTEMD = Path(os.environ.get("AGEHA_SYSTEMD_DIR") or HOME / ".config/systemd/user")
 SYSTEMCTL = os.environ.get("AGEHA_SYSTEMCTL", "systemctl")
 PASS_K_UNIT = "ageha-pass-k"
+MANAGER_UNIT = "ageha-manager"
 
 AGENT_LAUNCHER = ROOT / "bin/ageha-agent"
 LINKS = {"ageha": ROOT / "bin/ageha", "agent-task": ROOT / "bin/agent-task", "agent-trace": ROOT / "bin/agent-trace",
@@ -193,45 +196,64 @@ def _connections() -> list[Step]:
     return steps
 
 
-def pass_k_units(cfg: dict) -> dict[str, str]:
-    k = int(cfg.get("k", 3))
+def _units(unit: str, description: str, exec_args: str, on_calendar: str) -> dict[str, str]:
     return {
-        f"{PASS_K_UNIT}.service": "[Unit]\nDescription=ageha pass^k probe with the real models (ageha eval --real)\n\n"
-                                  f"[Service]\nType=oneshot\nEnvironment=AGENT_TO_AGENT=1\n"
-                                  f"ExecStart={BIN / 'ageha'} eval --real -k {k}\n",
-        f"{PASS_K_UNIT}.timer": f"[Unit]\nDescription=Run {PASS_K_UNIT}.service on schedule\n\n"
-                                f"[Timer]\nOnCalendar={cfg['on_calendar']}\nPersistent=true\n\n"
-                                "[Install]\nWantedBy=timers.target\n",
+        f"{unit}.service": f"[Unit]\nDescription={description}\n\n"
+                           f"[Service]\nType=oneshot\nEnvironment=AGENT_TO_AGENT=1\n"
+                           f"ExecStart={BIN / 'ageha'} {exec_args}\n",
+        f"{unit}.timer": f"[Unit]\nDescription=Run {unit}.service on schedule\n\n"
+                         f"[Timer]\nOnCalendar={on_calendar}\nPersistent=true\n\n"
+                         "[Install]\nWantedBy=timers.target\n",
     }
 
 
-def _pass_k(apply: bool) -> Step:
-    cfg = registry.overlay().get("pass_k")
-    timer = SYSTEMD / f"{PASS_K_UNIT}.timer"
+def pass_k_units(cfg: dict) -> dict[str, str]:
+    k = int(cfg.get("k", 3))
+    return _units(PASS_K_UNIT, "ageha pass^k probe with the real models (ageha eval --real)",
+                  f"eval --real -k {k}", cfg["on_calendar"])
+
+
+def manager_units(cfg: dict) -> dict[str, str]:
+    return _units(MANAGER_UNIT, "ageha manager sweep (ageha manager)", "manager", cfg["on_calendar"])
+
+
+def _timer(apply: bool, name: str, key: str, units_of, summary) -> Step:
+    """A systemd user timer that exists only while the overlay sets `key` (with `on_calendar`)."""
+    cfg = registry.overlay().get(key)
+    current = units_of({"on_calendar": "-"})
+    timer = SYSTEMD / next(n for n in current if n.endswith(".timer"))
     if not cfg:
         if timer.exists():
             if not apply:
-                return Step("pass^k timer", False, "installed but no longer in the overlay; setup removes it")
+                return Step(name, False, "installed but no longer in the overlay; setup removes it")
             subprocess.run([SYSTEMCTL, "--user", "disable", "--now", timer.name], capture_output=True)
-            for name in pass_k_units({"on_calendar": "-"}):
-                (SYSTEMD / name).unlink(missing_ok=True)
-            return Step("pass^k timer", True, "removed (not in the overlay)")
-        return Step("pass^k timer", True, f'off (opt-in: "pass_k" in {registry.overlay_path()})')
+            for n in current:
+                (SYSTEMD / n).unlink(missing_ok=True)
+            return Step(name, True, "removed (not in the overlay)")
+        return Step(name, True, f'off (opt-in: "{key}" in {registry.overlay_path()})')
     if "on_calendar" not in cfg:
-        return Step("pass^k timer", False, f'set pass_k.on_calendar in {registry.overlay_path()}')
-    units = pass_k_units(cfg)
+        return Step(name, False, f'set {key}.on_calendar in {registry.overlay_path()}')
+    units = units_of(cfg)
     stale = [n for n, body in units.items() if not (SYSTEMD / n).is_file() or (SYSTEMD / n).read_text() != body]
     if not stale:
-        return Step("pass^k timer", True, f"{cfg['on_calendar']}, k={cfg.get('k', 3)}")
+        return Step(name, True, summary(cfg))
     if not apply:
-        return Step("pass^k timer", False, f"{', '.join(stale)} missing or out of date")
+        return Step(name, False, f"{', '.join(stale)} missing or out of date")
     SYSTEMD.mkdir(parents=True, exist_ok=True)
     for n in stale:
         (SYSTEMD / n).write_text(units[n])
     subprocess.run([SYSTEMCTL, "--user", "daemon-reload"], capture_output=True)
     p = subprocess.run([SYSTEMCTL, "--user", "enable", "--now", timer.name], capture_output=True, text=True)
-    return Step("pass^k timer", p.returncode == 0,
-                f"installed: {cfg['on_calendar']}, k={cfg.get('k', 3)}" if p.returncode == 0 else p.stderr.strip())
+    return Step(name, p.returncode == 0, f"installed: {summary(cfg)}" if p.returncode == 0 else p.stderr.strip())
+
+
+def _pass_k(apply: bool) -> Step:
+    return _timer(apply, "pass^k timer", "pass_k", pass_k_units,
+                  lambda cfg: f"{cfg['on_calendar']}, k={cfg.get('k', 3)}")
+
+
+def _manager(apply: bool) -> Step:
+    return _timer(apply, "manager timer", "manager", manager_units, lambda cfg: str(cfg["on_calendar"]))
 
 
 def run(apply: bool) -> list[Step]:
@@ -246,6 +268,7 @@ def run(apply: bool) -> list[Step]:
         steps.append(Step("venv", False, f"{type(e).__name__}: {e}"))
     steps.append(_workmux())
     steps.append(_pass_k(apply))
+    steps.append(_manager(apply))
     return steps
 
 

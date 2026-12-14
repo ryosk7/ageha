@@ -35,8 +35,12 @@ class ManagerTest(unittest.TestCase):
         self._rest.start()
         self.worktree = self.root / "wt"
         self.worktree.mkdir()
+        # task records and events are stamped at NOW, so they lie inside the manager's window of recent tasks
+        self._clock = mock.patch.object(store.time, "time", return_value=NOW)
+        self._clock.start()
 
     def tearDown(self):
+        self._clock.stop()
         self._rest.stop()
         self.popen.stop()
         self._env.stop()
@@ -184,6 +188,30 @@ class ManagerTest(unittest.TestCase):
         self.assertEqual(manager.sweep(last + overdue, True), [])  # exactly at the limit: not yet overdue
         got = manager.sweep(last + overdue + 1, True)
         self.assertEqual([(a["task"], a["action"]) for a in got], [(t.short, "report")])
+
+    def test_only_recent_tasks_are_resumed_or_reported(self):
+        window = manager.tunables.value("manager_window_s")
+        a = self.task("a", Status.ERROR, "timeout")
+        b = self.task("b", Status.ESCALATED, "design")
+        self.assertEqual(manager.sweep(NOW + 2 * 86400, True), [])  # stopped two days ago: left alone
+        self.assertEqual(manager.sweep(NOW + window + 1, True), [])
+        self.started.assert_not_called()
+        self.assertFalse(manager.inbox_path().exists())
+        got = manager.sweep(NOW + window, False)  # exactly at the window: still recent
+        self.assertEqual(sorted((d["task"], d["action"]) for d in got),
+                         sorted([(a.short, "resume"), (b.short, "report")]))
+        got = manager.sweep(NOW + 3600, True)  # stopped an hour ago: handled as today
+        self.assertEqual(sorted((d["task"], d["action"]) for d in got),
+                         sorted([(a.short, "resume"), (b.short, "report")]))
+        self.assertEqual(self.managed("a"), ["resume"])
+        self.assertEqual([d["task"] for d in manager.inbox()], [b.short])
+
+    def test_a_later_event_keeps_a_task_recent(self):
+        t = self.task("a", Status.ESCALATED, "design")
+        with mock.patch.object(events.time, "time", return_value=NOW + 2 * 86400):
+            events.append("a", "step", kind="note")
+        got = manager.sweep(NOW + 2 * 86400 + 60, False)
+        self.assertEqual([(d["task"], d["action"]) for d in got], [(t.short, "report")])
 
     def test_superseded_tasks_are_skipped(self):
         self.task("a", Status.ERROR, "timeout")
