@@ -3,6 +3,7 @@
 echo "$*" >> "$FAKE_DIR/gh.log"
 case "$1 $2" in
   "auth status") exit 0 ;;
+  "pr list") [ -n "$FAKE_GH_EXISTING" ] && echo "$FAKE_GH_EXISTING"; exit 0 ;;
   "pr create") echo "https://github.com/o/r/pull/1" ;;
   "pr checks")
     case "${FAKE_GH_CHECKS:-pass}" in
