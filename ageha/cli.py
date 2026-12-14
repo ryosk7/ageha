@@ -352,7 +352,25 @@ def cmd_priority(argv: list[str]) -> int:
         print(say("Recorded."))
     elif not moments:
         print(say("No priority review is due."))
+    else:
+        _print_constraint_question(now)
     return 0
+
+
+def _print_constraint_question(now: float) -> None:
+    """D-0064: a due review also asks which constraint costs the most now; the flow numbers are its evidence.
+    Written to stderr so stdout stays the moment lines."""
+    import sqlite3
+
+    from agentkit import flow
+    print("Design question: which constraint costs the most now, and is it still needed? (D-0064)", file=sys.stderr)
+    try:
+        flow_lines = flow.lines(flow.summary(store.all_tasks(), now - 7 * 86400), 7)
+    except (OSError, ValueError, sqlite3.Error) as e:
+        print(f"  (flow numbers unavailable: {e})", file=sys.stderr)
+        return
+    for line in flow_lines:
+        print("  " + line, file=sys.stderr)
 
 
 def cmd_replay_review(argv: list[str]) -> int:
