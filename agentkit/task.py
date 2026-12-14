@@ -24,7 +24,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import admission, agents, codepack, config, decide, decisions, human, modelfacts, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
+from . import admission, agents, codepack, config, decide, decisions, human, modelfacts, mutation,prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -1063,6 +1063,18 @@ def _round_verify(state: RoundState) -> RoundEnd | None:
         state.rnd["changed_tests"] = list(strength.tests)
         events.append(state.t.id, "verified", round=state.n, ok=strength.catches, label="tests on the original code",
                       summary=strength.detail)
+    if strength is not None and strength.catches:
+        m = mutation.run(state.wt, state.t.base_sha, strength.tests)
+        if m is not None:
+            if m.survivors:
+                state.rnd["mutant_survivors"] = [{"description": s.description, "file": s.file, "line": s.line}
+                                                 for s in m.survivors]
+            # every outcome is recorded with its wall times: the measurements mutant_timeout_s is learned from
+            events.append(state.t.id, "verified", round=state.n, ok=not m.survivors, label="mutation testing",
+                          summary=(f"{len(m.survivors)} of {m.run} mutants survived" if m.survivors
+                                   else f"{m.killed} of {m.run} mutants killed"),
+                          mutants=m.run, killed=m.killed, timed_out=m.timed_out,
+                          baseline_s=round(m.baseline_s, 3), slowest_s=round(m.slowest_s, 3))
     return None
 
 
@@ -1362,6 +1374,8 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
           who=[cast.reviewer.name] + (names if run_extra else []))
     if rnd.get("tests_catch_change") is False:
         follow_up += agents.weak_tests_section(tuple(rnd.get("changed_tests", ())), spec.guarantees)
+    if rnd.get("mutant_survivors"):
+        follow_up += agents.surviving_mutants_section(rnd["mutant_survivors"])
     review_prompt = agents.code_review_prompt(spec.visible, t.base_sha, v.label, scratch, brief, follow_up,
                                               spec.guarantees, context, decision_ids)
     with tracing.phase(f"round {n}: review ({cast.reviewer.name})", "evaluator",

@@ -422,6 +422,14 @@ def weak_tests_section(tests: tuple[str, ...], guarantees: tuple[str, ...] = ())
             " If the spec is behaviour-preserving (a refactor), it is expected; ignore it.")
 
 
+def surviving_mutants_section(survivors: list[dict]) -> str:
+    """The mutants of the changed lines that the change's own tests pass on (agentkit/mutation.py)."""
+    listed = "; ".join(f"{s['file']}:{s['line']} {s['description']}" for s in survivors)
+    return ("\n\nMeasured, not opinion: these mutants of the changed lines pass the change's tests: " + listed + ". "
+            "A survivor in behaviour a declared guarantee covers is a blocking finding (basis acceptance-criterion, "
+            "the guarantee's id; the mutant is the reproduction); one in behaviour no guarantee covers is minor.")
+
+
 GUARANTEE_PARAGRAPH = ('guarantee: if the spec has a `## Guarantees` section, a blocking finding with basis '
                        'acceptance-criterion or spec must name, in "guarantee", the id of the guarantee it breaks '
                        '(for example "G2"), and its reproduction must show that guarantee failing. A difference '
