@@ -7,6 +7,8 @@ not answer, or a spec it could not get accepted: stop_reason contract_rejected),
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import difflib
 import hashlib
 import json
@@ -645,6 +647,42 @@ class RoundState:
     v: verify.Result | None = None
     d: decide.Decision | None = None
     review: dict | None = None
+
+
+def round_values(s: RoundState) -> dict:
+    """The round's values as plain JSON data for the graph checkpoint (pipeline-graph/S3): what a later node
+    needs to rebuild the round after a crash. `rev_rounds` is kept as positions in `s.t.rounds` (records matched
+    by identity), `task_context` is the Task's context a node may have changed without saving the Task."""
+    rev_rounds = (None if s.rev_rounds is None
+                  else [i for i, r in enumerate(s.t.rounds) if any(r is x for x in s.rev_rounds)])
+    return copy.deepcopy({
+        "n": s.n, "prompt": s.prompt, "base_prompt": s.base_prompt, "brief": s.brief, "context": s.context,
+        "budget": s.budget, "conflicts": list(s.conflicts), "decision_ids": list(s.decision_ids),
+        "review": s.review, "v": dataclasses.asdict(s.v) if s.v is not None else None,
+        "d": dataclasses.asdict(s.d) if s.d is not None else None, "rnd": s.rnd, "rev_rounds": rev_rounds,
+        "task_context": s.t.context,
+    })
+
+
+def round_from_values(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[str, registry.Model],
+                      cast: fit.Team, resume_from: Task | None, values: dict) -> RoundState:
+    """Rebuild a round from `round_values` (pipeline-graph/S3). `t` is the run's Task as saved; its last round
+    record is the checkpoint's round, replaced by the checkpoint's copy (which has the fields a node set without
+    saving), so the rebuilt `rnd` is `t.rounds[-1]` as in a live run. `t.rounds` is only appended to, so the
+    saved positions of `rev_rounds` are stable."""
+    values = copy.deepcopy(values)
+    t.context = values["task_context"]
+    rnd = None
+    if values["rnd"] is not None:
+        t.rounds[-1] = values["rnd"]
+        rnd = t.rounds[-1]
+    rev_rounds = None if values["rev_rounds"] is None else [t.rounds[i] for i in values["rev_rounds"]]
+    return RoundState(t=t, spec=spec, repo=repo, scratch=scratch, models=models, cast=cast, resume_from=resume_from,
+                      budget=values["budget"], brief=values["brief"], context=values["context"],
+                      conflicts=values["conflicts"], wt=Path(t.worktree), decision_ids=tuple(values["decision_ids"]),
+                      base_prompt=values["base_prompt"], prompt=values["prompt"], n=values["n"], rnd=rnd,
+                      rev_rounds=rev_rounds, v=verify.Result(**values["v"]) if values["v"] is not None else None,
+                      d=decide.Decision(**values["d"]) if values["d"] is not None else None, review=values["review"])
 
 
 @dataclass
