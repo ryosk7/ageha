@@ -2,6 +2,7 @@
 
 A spec names the places to change as a Python file path followed by a function or class name. `pack` hands the
 source of those top-level definitions to the implementer up front, so it starts editing instead of searching.
+`changed` packs a change for a local reviewer: the diff and the top-level definitions it touches.
 """
 
 from __future__ import annotations
@@ -9,8 +10,11 @@ from __future__ import annotations
 import ast
 import io
 import re
+import subprocess
 import tokenize
 from pathlib import Path
+
+from . import tunables
 
 _SECTIONS = ("## What to change", "## Tests to change")
 _FALLBACK = "## What to build"
@@ -146,3 +150,83 @@ def pack(spec_text: str, worktree: Path, limit: int) -> str:
     if left:  # the list of left-out names (with the blank line that opens it) is the only text over `limit`
         out += ("\n\n" if out else "") + "\n".join(left)
     return out
+
+
+def _git(worktree: Path, *args: str) -> bytes:
+    return subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, check=True).stdout
+
+
+def _changed_lines(worktree: Path, base: str) -> dict[str, set[int]]:
+    """Path -> the HEAD line numbers added or changed since the merge base, for each changed `.py` file."""
+    out: dict[str, set[int]] = {}
+    path = None
+    # explicit prefixes: the parse below must not depend on the user's diff.noprefix or diff.mnemonicPrefix
+    raw = _git(worktree, "-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--src-prefix=a/",
+               "--dst-prefix=b/", f"{base}...HEAD")
+    for line in raw.decode("utf-8", "replace").splitlines():
+        if line.startswith("+++ "):
+            name = line[6:].rstrip("\t")  # git ends the name with a tab when it holds a space
+            path = name if line.startswith("+++ b/") and name.endswith(".py") else None
+        elif line.startswith("@@") and path is not None:
+            m = re.match(r"@@ -\S+ \+(\d+)(?:,(\d+))? @@", line)
+            if m:
+                start, count = int(m.group(1)), int(m.group(2) or 1)
+                out.setdefault(path, set()).update(range(start, start + count))
+    return out
+
+
+def _touched(worktree: Path, path: str, lines: set[int]) -> list[str]:
+    """`### path: name` and the source of each top-level function or class of the HEAD version of `path` whose
+    span (from its first decorator) holds one of `lines`; [] when the file cannot be read or parsed."""
+    try:
+        raw = _git(worktree, "show", f"HEAD:{path}")
+        src = raw.decode(tokenize.detect_encoding(io.BytesIO(raw).readline)[0])
+        tree = ast.parse(src)
+    except (subprocess.CalledProcessError, UnicodeDecodeError, LookupError, SyntaxError, ValueError):
+        return []
+    blocks = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+        if not any(first <= n <= node.end_lineno for n in lines):
+            continue
+        span = ast.Pass(lineno=first, col_offset=0, end_lineno=node.end_lineno, end_col_offset=node.end_col_offset)
+        segment = ast.get_source_segment(src, span)
+        if segment is not None:
+            blocks.append(f"### {path}: {node.name}\n{segment}")
+    return blocks
+
+
+def changed(worktree: Path, base: str, limit: int) -> str:
+    """The output of `git diff base...HEAD`, then the source of every top-level function or class of a changed
+    `.py` file whose span holds an added or changed line, each under `### path: name`. At most `limit`
+    characters: the diff counts towards it and is cut at a line boundary, with a note that counts too, when it
+    alone is longer; the
+    definitions that do not fit are left out from the first one that does not, and a last line
+    `(truncated: N more definitions)` says how many."""
+    diff = _git(worktree, "diff", "--no-color", f"{base}...HEAD").decode("utf-8", "replace")
+    if len(diff) > limit:
+        note = "(diff truncated: run `git diff` for the rest)\n"
+        cut = diff.rfind("\n", 0, max(limit - len(note), 0))
+        diff = diff[:cut + 1] + note
+    blocks = [b for path, lines in sorted(_changed_lines(worktree, base).items())
+              for b in _touched(worktree, path, lines)]
+    out, size = [diff.rstrip("\n")], len(diff)
+    for i, block in enumerate(blocks):
+        if size + 2 + len(block) > limit:
+            out.append(f"(truncated: {len(blocks) - i} more definitions)")
+            break
+        out.append(block)
+        size += 2 + len(block)
+    return "\n\n".join(out)
+
+
+def for_reviewer(model, worktree: Path, base: str) -> str:
+    """What a reviewer's prompt gets appended: for a model whose data stays on this machine (`egress` False) the
+    diff and the changed functions, so a slow local reviewer starts reviewing instead of exploring; "" for any
+    other model, which never receives packed code."""
+    if getattr(model, "egress", True) is not False:
+        return ""
+    return ("\n\nThe diff and the changed functions, packed for you (read more only where needed):\n"
+            + changed(worktree, base, tunables.value("codepack_chars")))

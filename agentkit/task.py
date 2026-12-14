@@ -1380,8 +1380,11 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
                                               spec.guarantees, context, decision_ids)
     with tracing.phase(f"round {n}: review ({cast.reviewer.name})", "evaluator",
                        **tracing.metadata(reviewer=cast.reviewer.name, round=n)):
-        primary = _call(t, cast, "reviewer", lambda m: agents.review_code(
-            m, wt, review_prompt, t.dir / "logs" / f"review-{n}.txt", scratch, spec.guarantees, decision_ids))
+        def review(m):  # `m` is the model called: after a re-cast, the replacement
+            prompt = review_prompt + codepack.for_reviewer(m, wt, t.base_sha)
+            return agents.review_code(m, wt, prompt, t.dir / "logs" / f"review-{n}.txt", scratch,
+                                      spec.guarantees, decision_ids)
+        primary = _call(t, cast, "reviewer", review)
         tracing.annotate(output=primary)
     # A second opinion that cannot be asked (its model resting or out of service, or it became the primary
     # reviewer in a re-cast) is recorded as unavailable, never dropped: merge then needs a human, as for any
