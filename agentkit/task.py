@@ -110,13 +110,13 @@ RESTING = "out of service (resting or unavailable in this task)"
 def _unavailable_reasons(t: Task) -> list[str]:
     """A configured reviewer that could not review the final round: merged must mean all of them approved,
     except a resting one when a reviewer of another family than the implementer's reviewed (D-0061), or, while
-    self-review is allowed (D-0063), when any configured reviewer reviewed."""
+    self-review is allowed (D-0063), when two independent sessions reviewed (D-0064 item 2)."""
     last = (t.rounds[-1].get("review") or {}) if t.rounds else {}
     models = registry.load()
     impl = models.get(t.team.get("implementer", ""))
     other_family = impl is not None and any(
         n in models and models[n].family != impl.family for n in last.get("reviewers", []))
-    other_family = other_family or (bool(last.get("reviewers")) and registry.self_review_allowed())
+    other_family = other_family or (len(last.get("reviewers", [])) >= 2 and registry.self_review_allowed())
     return [f"configured reviewer {name} could not review: {why}" for name, why in last.get("unavailable", {}).items()
             if not (why == RESTING and other_family)]
 
@@ -1401,7 +1401,17 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
             tracing.annotate(output=results, level="WARNING" if any(isinstance(r, str) for r in results.values()) else None)
     elif extra and not run_extra:
         _say(f"round {n}: extra reviewers skipped (low risk)")
-    review = reviewers.merge(cast.reviewer.name, primary, results)
+    if registry.self_review_allowed() and not any(isinstance(r, dict) for r in results.values()):
+        # no reviewer of another session reviewed: the same model reviews again in a fresh session (D-0064 item 2)
+        key = f"{cast.reviewer.name}#2"
+        _say(f"round {n}: second independent session ({key})")
+        with tracing.phase(f"round {n}: review ({key})", "evaluator",
+                           **tracing.metadata(reviewers=[key], round=n)):
+            results[key] = reviewers.review_extra(
+                [cast.reviewer], wt, review_prompt + "\n\n" + agents.SECOND_LENS, t.dir / "logs", n, scratch,
+                spec.guarantees, decision_ids)[cast.reviewer.name]
+            tracing.annotate(output=results[key])
+    review =reviewers.merge(cast.reviewer.name, primary, results)
     for name, why in review.get("unavailable", {}).items():
         _say(f"round {n}: reviewer {name} unavailable: {why}")
     if not gitutil.is_clean(wt):
