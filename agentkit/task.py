@@ -519,6 +519,36 @@ def _call(t: Task, cast: fit.Team, role: str, fn):
                 raise
 
 
+def _graph_call(task: Task, repo: Path, start: str, scratch: Path, models: dict[str, registry.Model],
+                cast: fit.Team, resume_from: Task | None, continue_: bool = False) -> int | None:
+    """The graph run with the signal handling `run` and `continue_task` share (pipeline-graph/S3): SIGTERM and
+    SIGHUP stop the task as interrupted, an agent or gate error as a typed stop. Returns the run's exit code,
+    or None when a continued run had nothing to continue (its checkpoint is empty or from an earlier graph)."""
+    from . import graph
+    rt = None
+    previous = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        rt = graph.Runtime(task=task, repo=repo, start=start, scratch=scratch, models=models, cast=cast,
+                           resume_from=resume_from)
+        db = task.dir / "graph.sqlite"
+        out = graph.run_task(rt, db, continue_=True) if continue_ else graph.run_task(rt, db)
+    except Interrupted as e:
+        return _stop(rt.task if rt else task, "interrupted", Status.ERROR, f"interrupted by {e}; work saved, worktree kept")
+    except agents.AgentError as e:
+        return _stop(rt.task if rt else task, e.kind, Status.ERROR, f"AgentError: {e}")
+    except (gitutil.GitError, GateFailure, OSError, config.ConfigError, sqlite3.Error) as e:
+        return _stop(rt.task if rt else task, "gate_failure" if isinstance(e, GateFailure) else "error", Status.ERROR,
+                     f"{type(e).__name__}: {e}")
+    finally:
+        for s, h in previous.items():
+            signal.signal(s, h)
+    if out.get("resume_task_id"):  # a rebase conflict during the merge gate: the new task takes over
+        return resume(out["resume_task_id"], None)
+    if out["exit_code"] is None:
+        return None
+    return int(out["exit_code"])
+
+
 def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_from: Task | None = None,
         over_budget: str = "") -> int:
     """resume_from: a stopped task whose work continues here, carried onto the base as it is now.
@@ -565,35 +595,21 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     _say(f"task {t.id} ({mode}) on {base}@{base_sha[:8]}; state: {t.dir}")
     tracing.begin(t.id, spec.title, mode).open_root("agent-task run", "agent", input=spec.visible,
                                                    **tracing.metadata(repo=str(repo), base=base))
-    rt = None
-    previous = {s: signal.signal(s, _on_signal) for s in (signal.SIGTERM, signal.SIGHUP)}
-    try:
-        from . import graph
-        rt = graph.Runtime(task=t, repo=repo, start=start, scratch=scratch, models=models,
-                           cast=cast, resume_from=resume_from)
-        out = graph.run_task(rt, t.dir / "graph.sqlite")
-    except Interrupted as e:
-        return _stop(rt.task if rt else t, "interrupted", Status.ERROR, f"interrupted by {e}; work saved, worktree kept")
-    except agents.AgentError as e:
-        return _stop(rt.task if rt else t, e.kind, Status.ERROR, f"AgentError: {e}")
-    except (gitutil.GitError, GateFailure, OSError, config.ConfigError, sqlite3.Error) as e:
-        return _stop(rt.task if rt else t, "gate_failure" if isinstance(e, GateFailure) else "error", Status.ERROR,
-                     f"{type(e).__name__}: {e}")
-    finally:
-        for s, h in previous.items():
-            signal.signal(s, h)
-    if out.get("resume_task_id"):
-        return resume(out["resume_task_id"], None)
-    return int(out["exit_code"])
+    return _graph_call(t, repo, start, scratch, models, cast, resume_from)
 
 
 def _prepare_phase(t: Task, spec: Spec, repo: Path, start: str, scratch: Path, cast: fit.Team,
                    resume_from: Task | None = None) -> tuple[int | None, str | None, str, list[str], int | None]:
     """Graph `prepare` node: worktree, context, cast, carried work, contract review.
     Returns (budget, brief, context, conflicts, contract_rejected_exit_code)."""
-    made = worktrees.create(repo, t.branch, t.id, start, store.ROOT / "worktrees" / t.id)
-    t.worktree, t.workmux = made.path, made.handle
-    t.save()
+    if t.worktree and Path(t.worktree).is_dir():
+        # a prepare continued after the process died (pipeline-graph/S3): the worktree is already on its
+        # branch; creating it again would fail on a branch that exists
+        pass
+    else:
+        made = worktrees.create(repo, t.branch, t.id, start, store.ROOT / "worktrees" / t.id)
+        t.worktree, t.workmux = made.path, made.handle
+        t.save()
     wt = Path(t.worktree)
     rexui.open_task(t)
     budget = config.get("task_token_budget")  # read before any model runs: a broken settings file costs nothing
@@ -1577,12 +1593,80 @@ def discard(task_id: str) -> int:
 RESUMABLE = (Status.ESCALATED, Status.ERROR, Status.NEEDS_HUMAN)
 
 
+def _reconcile_stale(t: Task) -> None:
+    """One running task whose process is gone (killed without a chance to record it) becomes a typed stop."""
+    _save_patch(t)
+    t.stop_reason = "interrupted"
+    t.finish(Status.ERROR, "the run process disappeared without recording a result; work saved")
+    events.append(t.id, "stopped", reason="interrupted", status="error", message=t.message,
+                  final_patch=t.final_patch, reconciled=True)
+    rexui.finish(t)
+
+
+def _cast_from_team(team: dict[str, str | None], models: dict[str, registry.Model]) -> fit.Team:
+    """The cast a task recorded in its `team`, rebuilt from the current registry (pipeline-graph/S3): a name
+    that is no longer in the registry stops here, naming it, before the task is touched."""
+    picked = []
+    for role in ROLE_FIELDS:
+        name = team.get(role)
+        if name is None:
+            if role in ("implementer", "contract", "reviewer"):
+                raise SystemExit(f"agent-task: the task's {role} is not recorded in its team; it cannot continue")
+            picked.append(None)
+            continue
+        m = models.get(name)
+        if m is None:
+            raise SystemExit(f"agent-task: {name} (the task's {role}) is no longer in the registry; "
+                             f"the task cannot continue (known: {', '.join(sorted(models))})")
+        picked.append(m)
+    return fit.Team(*picked)
+
+
+def continue_task(t: Task) -> int:
+    """pipeline-graph/S3: a task whose run process died continues the same task from its last finished node:
+    the cast is rebuilt from the task's record and the graph runs on from its checkpoint, so the agent calls
+    that already ran are not paid for again. When the checkpoint has nothing left to run, the work starts over
+    in a new task, as `resume` always did (that task's prepare retires this one as superseded)."""
+    models = registry.load()
+    cast = _cast_from_team(t.team, models)  # before the task is touched: a gone name stops here, naming it
+    resume_from = store.load(t.resumed_from) if t.resumed_from else None
+    t.status = Status.RUNNING
+    t.pid = os.getpid()
+    t.save()
+    events.append(t.id, "continued", cast=t.team, resumed_from=t.resumed_from)
+    from .spec import parse
+    spec = parse((t.dir / "spec.md").read_text())
+    tracing.begin(t.id, t.title, t.mode).open_root("agent-task continue", "agent", input=spec.visible,
+                                                   **tracing.metadata(repo=str(t.repo), base=t.base))
+    _say(f"task {t.id}: continuing from its checkpoint; state: {t.dir}")
+    code = _graph_call(t, gitutil.toplevel(Path(t.repo)), t.base_sha, t.dir / "scratch", models, cast, resume_from,
+                       continue_=True)
+    if code is None:  # nothing to continue: the new-task path, not resume again (no recursion)
+        return _resume_new_task(t, None, "")
+    return code
+
+
 def resume(task_id: str, spec: Spec | None, over_budget: str = "") -> int:
-    """Continue a stopped task's work in a new task (same base), optionally with an amended spec."""
+    """Continue a stopped task's work in a new task (same base), optionally with an amended spec.
+
+    A task whose run process died (status ERROR, stop_reason interrupted) whose worktree and checkpoint are
+    still in place continues the same task from its last finished node instead (pipeline-graph/S3)."""
     old = store.load(task_id)
+    if old.status is Status.RUNNING and ((old.pid is not None and not store.pid_alive(old.pid))
+                                         or (old.pid is None and time.time() - old.updated > tunables.value("legacy_stale_s"))):
+        _reconcile_stale(old)  # a run whose machine crashed or rebooted: resumable without `ageha status` first
+    if (old.status is Status.ERROR and old.stop_reason == "interrupted" and old.worktree and Path(old.worktree).is_dir()
+            and (old.dir / "graph.sqlite").is_file() and spec is None):
+        return continue_task(old)
     if old.status not in RESUMABLE or not old.branch or gitutil.git(Path(old.repo), "rev-parse", "--verify", "-q",
                                                                   f"refs/heads/{old.branch}", check=False) == "":
         raise SystemExit(f"agent-task: {task_id} ({old.status.value}) has no kept work to resume")
+    return _resume_new_task(old, spec, over_budget)
+
+
+def _resume_new_task(old: Task, spec: Spec | None, over_budget: str) -> int:
+    """The new-task resume path: spec, budget and cast checks, the old PR closed, and the work carried into a
+    new task. `continue_task` falls back here when its checkpoint has nothing left to run."""
     from .spec import parse
     spec = spec or parse((old.dir / "spec.md").read_text())
     check_budget(gitutil.toplevel(Path(old.repo)), spec, old, over_budget)  # before the old PR is closed
@@ -1613,12 +1697,7 @@ def reconcile_stale() -> list[str]:
     for t in store.all_tasks():
         legacy_idle = t.pid is None and time.time() - t.updated > tunables.value("legacy_stale_s")  # tasks from before `pid`
         if t.status is Status.RUNNING and (legacy_idle or (t.pid and not store.pid_alive(t.pid))):
-            _save_patch(t)
-            t.stop_reason = "interrupted"
-            t.finish(Status.ERROR, "the run process disappeared without recording a result; work saved")
-            events.append(t.id, "stopped", reason="interrupted", status="error", message=t.message,
-                          final_patch=t.final_patch, reconciled=True)
-            rexui.finish(t)
+            _reconcile_stale(t)
             fixed.append(t.id)
     rexui.reap()  # a pane whose task was reconciled earlier where Rex could not be reached
     return fixed
