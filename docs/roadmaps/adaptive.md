@@ -11,7 +11,8 @@ purpose: How many tasks and model calls run at once is decided from each endpoin
   S10); no one-at-a-time rule remains.
 
 ### S2: Limits learned from history
-status: todo
+status: done
+pr: 111
 purpose: Round limits, agent and verify timeouts, task size and the extra-review trigger start from today's
   values and move with the record (whether findings still fall, how long similar work took), each change
   logged with its evidence.
