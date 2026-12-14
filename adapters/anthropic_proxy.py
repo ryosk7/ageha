@@ -93,6 +93,79 @@ def content_shape(body: bytes) -> str:
     return " | ".join(out)
 
 
+def applied_budget(body: bytes) -> int:
+    """thinking.budget_tokens of the body actually forwarded; 0 if thinking is absent or not enabled."""
+    try:
+        t = json.loads(body).get("thinking")
+        b = t.get("budget_tokens") if isinstance(t, dict) and t.get("type") == "enabled" else 0
+        return b if isinstance(b, int) else 0
+    except Exception:
+        return 0
+
+
+class OutputCount:
+    """How a response's output splits into thinking, text and tool input (counts only, never content)."""
+
+    DELTA = {"thinking_delta": ("thinking", "thinking_chars"), "text_delta": ("text", "text_chars"),
+             "input_json_delta": ("partial_json", "tool_input_chars")}
+
+    def __init__(self, thinking_budget: int):
+        self.c = {"thinking_chars": 0, "text_chars": 0, "tool_input_chars": 0, "output_tokens": 0}
+        self.blocks: dict[str, int] = {}
+        self.budget = thinking_budget
+
+    def _block(self, t):
+        self.blocks[str(t)] = self.blocks.get(str(t), 0) + 1
+
+    def _tokens(self, usage):
+        if isinstance(usage, dict) and isinstance(usage.get("output_tokens"), int):
+            self.c["output_tokens"] = usage["output_tokens"]
+
+    def feed_sse(self, line: bytes) -> None:
+        if not line.startswith(b"data:"):
+            return
+        try:
+            ev = json.loads(line[5:])
+        except Exception:
+            return
+        if not isinstance(ev, dict):
+            return
+        kind = ev.get("type")
+        if kind == "content_block_delta" and isinstance(ev.get("delta"), dict):
+            d = ev["delta"]
+            field, key = self.DELTA.get(d.get("type"), (None, None))
+            if key and isinstance(d.get(field), str):
+                self.c[key] += len(d[field])
+        elif kind == "content_block_start" and isinstance(ev.get("content_block"), dict):
+            self._block(ev["content_block"].get("type"))
+        elif kind == "message_delta":
+            self._tokens(ev.get("usage"))
+
+    def feed_json(self, body: bytes) -> None:
+        try:
+            d = json.loads(body)
+        except Exception:
+            return
+        if not isinstance(d, dict):
+            return
+        for b in d.get("content") or []:
+            if not isinstance(b, dict):
+                continue
+            t = b.get("type")
+            self._block(t)
+            if t == "thinking" and isinstance(b.get("thinking"), str):
+                self.c["thinking_chars"] += len(b["thinking"])
+            elif t == "text" and isinstance(b.get("text"), str):
+                self.c["text_chars"] += len(b["text"])
+            elif t == "tool_use" and "input" in b:
+                self.c["tool_input_chars"] += len(json.dumps(b["input"], ensure_ascii=False, separators=(",", ":")))
+        self._tokens(d.get("usage"))
+
+    def line(self) -> str:
+        out = dict(self.c, blocks=self.blocks, thinking_budget=self.budget)
+        return "output: %s\n" % json.dumps(out, separators=(",", ":"))
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
@@ -142,6 +215,11 @@ class Handler(BaseHTTPRequestHandler):
             if k.lower() not in ("transfer-encoding", "connection"):
                 self.send_header(k, v)
         self.end_headers()
+        count = None
+        if method == "POST" and "/v1/messages" in self.path and resp.status < 400:
+            count = OutputCount(applied_budget(body))
+            sse = "text/event-stream" in (resp.getheader("content-type") or "")
+        buffered, count_err = [], None
         while True:
             try:
                 line = resp.readline()
@@ -151,7 +229,21 @@ class Handler(BaseHTTPRequestHandler):
                 break
             self.wfile.write(line)
             self.wfile.flush()
+            if count is not None:
+                try:
+                    count.feed_sse(line) if sse else buffered.append(line)
+                except Exception as e:
+                    count, count_err = None, e
         conn.close()
+        if count is not None:
+            try:
+                if not sse:
+                    count.feed_json(b"".join(buffered))
+                sys.stderr.write(count.line())
+            except Exception as e:
+                count_err = e
+        if count_err is not None:
+            sys.stderr.write("output count failed: %s\n" % type(count_err).__name__)
 
 
 def main():
