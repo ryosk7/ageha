@@ -17,6 +17,10 @@ from agentkit.text import say
 
 from . import views
 
+# The terminal channel merges in a forked child after the human check; tests that assert the merge synchronously
+# patch this off.
+BACKGROUND_MERGE = True
+
 REFUSAL = "ageha approve is run by a person in a terminal (such as a Rex pane). Agents cannot approve."
 
 
@@ -45,25 +49,28 @@ def candidates(task_id: str | None = None) -> list[Task]:
     escalated = [t for t in tasks
                  if t.status.value == "escalated" and t.id not in superseded
                  and t.worktree and Path(t.worktree).is_dir()]
-    return waiting(tasks) + escalated
+    return [t for t in waiting(tasks) + escalated if not task.merging(t)]
 
 
 @dataclass(frozen=True)
 class Result:
     """What an approval came out as. `task` is reloaded after the merge attempt."""
-    kind: str  # "merged", "conflict" or "failed"
+    kind: str  # "merged", "conflict", "failed" or "background" (the merge runs on in a forked child)
     code: int
     task: Task
 
 
-def approve(task_id: str, via: str, report: bool = True) -> Result:
+def approve(task_id: str, via: str, report: bool = True, background: bool = False) -> Result:
     """Approve one task through the merge entry point and classify the outcome.
 
     `conflict` is not a failure: the base moved with a conflicting change, so the approval came
-    back at once, nothing merged, and the task is handed back to the implementer.
+    back at once, nothing merged, and the task is handed back to the implementer. `background`: the merge was
+    started and is not classified, since it has not finished.
     """
-    code = task.approve(task_id, via=via, report=report)
+    code = task.approve(task_id, via=via, report=report, background=background)
     t = store.load(task_id)
+    if background and code == 0:
+        return Result(kind="background", code=0, task=t)
     if t.status.value == "needs_human" and t.stop_reason == "rebase_conflict":
         return Result(kind="conflict", code=code, task=t)
     return Result(kind="merged" if code == 0 else "failed", code=code, task=t)
@@ -145,7 +152,9 @@ def review(task_id: str | None = None, *, via: str = "terminal", ask=input, out=
             emit(say("Not approved (left as is)."))
             continue
         try:
-            result = approve(t.id, via, report=report)
+            # `background` is passed only when set, so the foreground call keeps its exact shape
+            background = via == "terminal" and BACKGROUND_MERGE
+            result = approve(t.id, via, report=report, **({"background": True} if background else {}))
         except human.NotHuman:
             # the merge entry point refused (G1): same refusal and exit code as above
             emit(say(REFUSAL), file=stderr)
@@ -179,6 +188,9 @@ def review(task_id: str | None = None, *, via: str = "terminal", ask=input, out=
             emit(say("Approved, but {base} moved and conflicts with this change. "
                      "Hand it back to the implementer with `ageha resume {task_id}` (or ask your orchestrator).",
                      base=result.task.base, task_id=result.task.id))
+            continue
+        if result.kind == "background":
+            emit(say("Approved. Merging in the background; `ageha watch` shows its progress."))
             continue
         if result.kind == "merged":
             emit(say("Merged."))
