@@ -22,5 +22,6 @@ purpose: Calls to one endpoint wait their turn across ageha processes; the allow
   overflow under load and grows back after successes.
 
 ### S4: Size work to learned limits
-status: todo
+status: done
+pr: 113
 purpose: Task size and compaction follow the learned context window rather than a CLI's guess.
