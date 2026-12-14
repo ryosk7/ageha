@@ -5,6 +5,8 @@
                                delegate a spec (the implementer agent implements, reviewers check, the policy gates the merge)
   ageha status [ID]            tasks with their state and the next step (repairs stale "running" records)
   ageha team [--json]          every agent's state (working, waiting, owes, resting, idle)
+  ageha learn [--dry-run]      move the agent timeout and the mentor time with the finished calls of 14 days
+                               (--dry-run: compute and print, learn nothing)
   ageha manager [--dry-run] [--json]  recheck merges that failed because main moved, resume transient stops once,
                                report the rest to chief's inbox (--dry-run: start and write nothing)
   ageha watch [ID [--feed]] [--once]  the agents at work (keys: Enter details, t tab, p pane, i instruct the
@@ -92,6 +94,17 @@ def cmd_team(argv: list[str]) -> int:
         print(json.dumps([asdict(r) for r in rows], indent=2))
         return 0
     for line in team.lines(rows):
+        print(line)
+    return 0
+
+
+def cmd_learn(argv: list[str]) -> int:
+    """The learners (agentkit/learners.py; roadmap adaptive/S2): one line per tunable, moved or why not."""
+    from agentkit import learners
+    ap = argparse.ArgumentParser(prog="ageha learn")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+    for line in learners.run(time.time(), dry_run=args.dry_run):
         print(line)
     return 0
 
@@ -471,6 +484,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(rest[0] if rest else None)
     if cmd == "team":
         return cmd_team(rest)
+    if cmd == "learn":
+        return cmd_learn(rest)
     if cmd == "manager":
         return cmd_manager(rest)
     if cmd == "flow":

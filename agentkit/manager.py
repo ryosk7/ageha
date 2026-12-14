@@ -16,9 +16,10 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
-from . import events, rexui, store, task, tunables
+from . import events, learners, rexui, store, task, tunables
 from .store import Status, Task
 
 RECHECK_MARKS = ("Base branch was modified", "fails on the rebased code")
@@ -144,4 +145,19 @@ def sweep(now: float, act: bool) -> list[dict]:
             _start(t, action)
             events.append(t.id, "managed", action=action, why=why)
         out.append({"task": t.short, "action": action, "why": why})
+    if act:
+        _learn(now)
     return out
+
+
+def _learn(now: float) -> None:
+    """The learners once per sweep (roadmap adaptive/S2): their lines are printed only when a value moved; a
+    failure is one line and never stops the sweep. Both go to stderr, so `ageha manager --json` stays JSON."""
+    try:
+        lines = learners.run(now)
+    except Exception as e:  # noqa: BLE001 - a learner's failure must not stop the sweep
+        print(f"learners failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return
+    if any(learners.MOVED in line for line in lines):
+        for line in lines:
+            print(line, file=sys.stderr)
