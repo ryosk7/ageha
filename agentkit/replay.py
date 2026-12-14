@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Callable, NamedTuple
 
-from . import agents, store
+from . import agents, codepack, store
 from . import spec as specmod
 from .registry import Model
 
@@ -99,6 +99,7 @@ def run(model: Model, cases: list[Case], out: Path,
                 s = specmod.parse(c.spec_text)
                 prompt = agents.code_review_prompt(s.visible, c.base_sha, c.verify_label, scratch, None, "",
                                                    s.guarantees)
+                prompt += codepack.for_reviewer(model, wt, c.base_sha)
                 review = agents.review_code(model, wt, prompt, Path(tmp) / "review.txt", scratch, s.guarantees)
                 line["replay_blocking"] = _blocking(review)
             except agents.AgentError as e:
