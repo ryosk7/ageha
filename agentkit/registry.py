@@ -128,9 +128,10 @@ def roles() -> dict[str, str]:
 
 
 def self_review_until() -> float:
-    """Until when (epoch seconds) a pinned model may review its own work and its own amendment, each call in a
-    fresh context: the overlay's `self_review_until`, an ISO-8601 time with its zone. The person's temporary
-    opt-in for when no other model can review (D-0063); 0 when unset, so the default is never."""
+    """Until when (epoch seconds) a model may review its own work and its own amendment, each call in a fresh
+    context (pinned, or derived when no other model can take the role: fit.team): the overlay's
+    `self_review_until`, an ISO-8601 time with its zone. The person's temporary opt-in for when no other model
+    can review (D-0063); 0 when unset, so the default is never. `independence: "session"` allows it lastingly."""
     raw = overlay().get("self_review_until")
     if raw is None:
         return 0.0
@@ -144,6 +145,22 @@ def self_review_until() -> float:
     return at.timestamp()
 
 
+INDEPENDENCE = ("model", "session")
+
+
+def independence() -> str:
+    """How review independence is counted: the overlay's `independence`, "model" when unset (a model never reviews
+    its own work or its own amendment), or "session" (D-0064: the same model may implement, review, amend and
+    mentor, each call in a fresh context with no implementer transcript)."""
+    raw = overlay().get("independence", "model")
+    if raw not in INDEPENDENCE:
+        raise SystemExit(f"ageha: overlay 'independence' must be \"model\" or \"session\", not {raw!r}")
+    return raw
+
+
 def self_review_allowed(now: float | None = None) -> bool:
+    """True under `independence: "session"`, else before `self_review_until`."""
+    if independence() == "session":
+        return True
     return (time.time() if now is None else now) < self_review_until()
 
