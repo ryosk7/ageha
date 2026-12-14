@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -1577,6 +1578,31 @@ def _pr_body(t: Task) -> str:
 
 # ---------------------------------------------------------------- human actions
 
+APPROVAL_TOKEN = "approval.token"  # in the task's dir: written by `approve` alone, for one resume of `await_human`
+
+
+def _approve_through_graph(t: Task, via: str, report: bool) -> int:
+    """Resume the task's `await_human` interrupt (pipeline-graph/S4) with a one-time token written for this approval.
+
+    The token shows that this code path, after the human check in `approve`, resumed the graph; it is not a
+    security boundary (any process of the same user can write the file). The human-only guarantee is
+    `human.human_terminal()` in `approve`. An error or signal during the merge propagates as from `_finalize`;
+    the interrupt stays pending and a later approval resumes it with a new token."""
+    from . import graph
+    path = t.dir / APPROVAL_TOKEN
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    token = secrets.token_hex(32)
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(token)
+    os.replace(tmp, path)
+    try:
+        out = graph.resume_approval(t, {"approved_via": via, "token": token, "report": report})
+    finally:
+        path.unlink(missing_ok=True)
+    return int(out["exit_code"])
+
+
 def approve(task_id: str, via: str = "terminal", report: bool = True) -> int:
     # The human check is here, at the merge entry point, so every approval path goes through it.
     # A refusal opens no tracing root and records nothing: it comes before store.load.
@@ -1603,9 +1629,12 @@ def approve(task_id: str, via: str = "terminal", report: bool = True) -> int:
             f"agent-task: {task_id} has no worktree; discard it (`ageha discard {task_id}`) "
             f"or resume it (`ageha resume {task_id}`)"
         )
+    from . import graph
     from .spec import parse
     tracing.begin(t.id, t.title, t.mode).open_root("agent-task approve", "chain")
     events.append(t.id, "approved", via=via)
+    if graph.pending_approval(t):  # the task waits as a graph interrupt: the merge runs in the graph
+        return _approve_through_graph(t, via, report)
     return _finalize(t, parse((t.dir / "spec.md").read_text()), approved_by_human=True, report=report)
 
 
@@ -1662,7 +1691,12 @@ def continue_task(t: Task) -> int:
     """pipeline-graph/S3: a task whose run process died continues the same task from its last finished node:
     the cast is rebuilt from the task's record and the graph runs on from its checkpoint, so the agent calls
     that already ran are not paid for again. When the checkpoint has nothing left to run, the work starts over
-    in a new task, as `resume` always did (that task's prepare retires this one as superseded)."""
+    in a new task, as `resume` always did (that task's prepare retires this one as superseded). A task waiting
+    for the person (an `await_human` interrupt, pipeline-graph/S4) is not continued: only `approve` resumes it."""
+    from . import graph
+    if graph.pending_approval(t):
+        _say(f"task {t.id} waits for a human approval (`ageha approve {t.id}`); nothing to continue")
+        return EXIT[Status.NEEDS_HUMAN]
     models = registry.load()
     cast = _cast_from_team(t.team, models)  # before the task is touched: a gone name stops here, naming it
     resume_from = store.load(t.resumed_from) if t.resumed_from else None

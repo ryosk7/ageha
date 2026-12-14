@@ -6,6 +6,9 @@ decide; the edges, not a loop, say what follows what:
   START -> prepare -> implement -> verify -> intent -> review -> decide -> finish -> END
   (on contract rejection: prepare -> END; a round that goes on to the next one: -> implement; a round that
   ends the task's rounds: -> finish)
+Step S4 (roadmap pipeline-graph/S4): a task the policy holds for the person waits after `finish` as an
+interrupt in `await_human`; only `task.approve` (after its human check) resumes it, to merge:
+  finish -> await_human (interrupt; resumed by `task.approve`) -> END
 
 The graph state holds only plain JSON-serialisable data; non-serialisable runtime objects (paths,
 models, cast, live Task reference) travel through `config["configurable"]["runtime"]` and never enter
@@ -15,6 +18,7 @@ the checkpoint. LangSmith tracing is forced off before LangGraph is imported; La
 from __future__ import annotations
 
 import contextlib
+import hmac
 import sqlite3
 import sys
 from collections.abc import Callable, Iterator, Sequence
@@ -32,6 +36,7 @@ langgraph_env.disable_langsmith()
 
 from langgraph.checkpoint.sqlite import SqliteSaver  # noqa: E402
 from langgraph.graph import END, START, StateGraph  # noqa: E402
+from langgraph.types import Command, interrupt  # noqa: E402
 
 
 # What a round node's part returned: None (on to the round's next part), RoundEnd(result=None) (the next
@@ -183,6 +188,32 @@ def _node_finish(state: TaskState, config: RunnableConfig) -> dict:
     )
 
 
+def _route_after_finish(state: TaskState) -> str:
+    """A task the policy holds for the person (needs_human with human reasons) waits in `await_human`."""
+    t = store.load(state["task_id"])
+    if t.status is taskmod.Status.NEEDS_HUMAN and t.human_reasons:
+        return "await_human"
+    return END
+
+
+def _node_await_human(state: TaskState) -> dict:
+    """The task waits here as an interrupt until `task.approve` resumes it with the token it wrote for this
+    approval; then the merge runs as an approved one. Reads only the graph state and the resume value.
+
+    The token proves that the `task.approve` code path ran, not that a person acted: any process of the same
+    user could write the token file. That a human approves rests on `human.human_terminal()` in `task.approve`,
+    which comes before the token is written; the token only keeps other code paths from resuming by mistake."""
+    t = store.load(state["task_id"])
+    value = interrupt({"task": t.id, "reasons": t.human_reasons})
+    token_file = t.dir / taskmod.APPROVAL_TOKEN
+    expected = token_file.read_text() if token_file.is_file() else ""
+    given = value.get("token") if isinstance(value, dict) else None
+    if not expected or not isinstance(given, str) or not hmac.compare_digest(given, expected):
+        raise taskmod.GateFailure("resumed without a human approval")
+    spec = specmod.parse((t.dir / "spec.md").read_text())
+    return {"exit_code": taskmod._finalize(t, spec, approved_by_human=True, report=bool(value.get("report", True)))}
+
+
 def _route_after_prepare(state: TaskState) -> str:
     outcome = state.get("outcome")
     if outcome == "ready":
@@ -234,12 +265,41 @@ def build(checkpointer):
     for name, node in ROUND_NODES.items():
         g.add_node(name, node)
     g.add_node("finish", _node_finish)
+    g.add_node("await_human", _node_await_human)
     g.add_edge(START, "prepare")
     g.add_conditional_edges("prepare", _route_after_prepare, {"implement": "implement", END: END})
     for name, row in ROUND_EDGES.items():
         g.add_conditional_edges(name, ROUND_ROUTES[name], row)
-    g.add_edge("finish", END)
+    g.add_conditional_edges("finish", _route_after_finish, {"await_human": "await_human", END: END})
+    g.add_edge("await_human", END)
     return g.compile(checkpointer=checkpointer)
+
+
+def _thread(t: Task) -> dict:
+    return {"configurable": {"thread_id": t.id}}
+
+
+def pending_approval(t: Task) -> bool:
+    """Whether the task's checkpoint waits in `await_human` (an approval not yet resumed, or one that failed)."""
+    db = t.dir / "graph.sqlite"
+    if not db.is_file():  # a task from before the graph: opening the saver would create the file
+        return False
+    with open_saver(db) as saver:
+        return "await_human" in build(saver).get_state(_thread(t)).next
+
+
+def resume_approval(t: Task, value: dict) -> dict:
+    """Resume the task's `await_human` interrupt with `value` (only `task.approve` calls this). No signal handling
+    and no stop mapping: an error raised during the merge propagates to the caller, and the interrupt stays."""
+    with open_saver(t.dir / "graph.sqlite") as saver:
+        app, cfg = build(saver), _thread(t)
+        if any(task.name == "await_human" and task.error for task in app.get_state(cfg).tasks):
+            # an earlier approval failed inside the node: LangGraph keeps that approval's resume value with the
+            # task and would hand it to the node again. The wait starts over from a fresh checkpoint after
+            # `finish`, so this approval's value is the one the node gets.
+            app.update_state(cfg, None, as_node="finish")
+            app.invoke(None, cfg, durability="sync")
+        return app.invoke(Command(resume=value), cfg, durability="sync")
 
 
 def run_task(rt: Runtime, db_path: Path, continue_: bool = False) -> dict:
@@ -261,6 +321,8 @@ def run_task(rt: Runtime, db_path: Path, continue_: bool = False) -> dict:
             initial: TaskState = {"task_id": rt.task.id, "resumed_from": rt.task.resumed_from}
             return app.invoke(initial, config, durability="sync")
         snap = app.get_state(config)
+        if "await_human" in snap.next:  # waits for the person: only `task.approve` resumes it, never a continue
+            return {"exit_code": taskmod.EXIT[taskmod.Status.NEEDS_HUMAN]}
         # an empty next (no checkpoint yet) or one naming a node this graph does not have (a checkpoint from an
         # earlier graph shape) is nothing to continue: the caller falls back to a new task
         node_names = {"prepare", *ROUND_NODES, "finish"}
