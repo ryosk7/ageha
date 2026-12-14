@@ -50,6 +50,7 @@ class TaskState(TypedDict, total=False):
     exit_code: int | None
     resume_task_id: str | None
     step: Step
+    round: dict  # task.round_values after the last round node (pipeline-graph/S3)
 
 
 @dataclass
@@ -156,12 +157,13 @@ def _node_implement(state: TaskState, config: RunnableConfig) -> dict:
             t, spec, rt.repo, rt.scratch, rt.models, rt.cast, rt.resume_from,
             rt.budget, rt.brief, rt.context, list(state.get("conflicts") or ()),
         )
-    return _step_update(taskmod._round_implement(rt.round))
+    return {**_step_update(taskmod._round_implement(rt.round)), "round": taskmod.round_values(rt.round)}
 
 
 def _round_node(part: Callable[[taskmod.RoundState], taskmod.RoundEnd | None]) -> Callable[..., dict]:
     def node(state: TaskState, config: RunnableConfig) -> dict:
-        return _step_update(part(_runtime(config).round))
+        rs = _runtime(config).round
+        return {**_step_update(part(rs)), "round": taskmod.round_values(rs)}
     return node
 
 
