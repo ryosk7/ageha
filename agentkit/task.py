@@ -285,8 +285,17 @@ def redesign_budget(repo: Path, ref: str) -> str:
     """Why a new task on roadmap step `ref` is over budget ("" when it is within)."""
     name, _ = ref.split("/", 1)
     key, keys = _repo_key(str(repo)), {}
-    failed = [t for t in store.all_tasks() if t.rounds and t.stop_reason in DESIGN_STOPS
-              and t.status is not Status.MERGED
+    tasks = store.all_tasks()
+    by_id = {t.id: t for t in tasks}
+    continued = set()  # tasks whose work a merged task carries on: not failed redesigns
+    for t in tasks:
+        if t.status is Status.MERGED:
+            prev = t.resumed_from
+            while prev in by_id and prev not in continued and prev != t.id:
+                continued.add(prev)
+                prev = by_id[prev].resumed_from
+    failed = [t for t in tasks if t.rounds and t.stop_reason in DESIGN_STOPS
+              and t.status is not Status.MERGED and t.id not in continued
               and str(t.context.get("roadmap", "")).split("/", 1)[0] == name
               and _cached(keys, t.repo) == key]
     on_step = sum(1 for t in failed if t.context.get("roadmap") == ref)
