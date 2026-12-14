@@ -22,7 +22,8 @@ purpose: The manager bot checks every agent's state on a schedule, finds what st
   resumes (D-0050).
 
 ### S3: HR staffs every role
-status: todo
+status: done
+pr: 108
 purpose: Before a task starts, HR makes sure every role it needs has someone, chosen from the record,
   availability and independence, and finds a substitute when a model rests or hits a limit, so no task stops
   for want of an architect or a reviewer. A role the person pinned changes only as a temporary substitute.
