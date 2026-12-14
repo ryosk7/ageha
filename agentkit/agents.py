@@ -296,14 +296,48 @@ def brief_section(brief: str | None) -> str:
 
 
 def implement(model: Model, worktree: Path, prompt: str, log_path: Path, resume: str | None = None,
-              pane: panes.Host | None = None) -> Reply:
+              pane: panes.Host | None = None, timeout_s: int | None = None) -> Reply:
+    """timeout_s: replaces the configured agent timeout when given (the mentor's check, agentkit/task.py)."""
     s = fit.settings(model, "implement")
     system = IMPLEMENTER_PROMPT
     if s.diff_limit:
         system += (f"\n- Keep the diff within about {s.diff_limit} changed lines. If the spec needs clearly more, "
                    "consult with kind `too-big` instead of implementing part of it.")
     return call(model, Request(prompt, worktree, log_path, access="edit", system=system, resume=resume,
-                               thinking_budget=s.thinking_budget, timeout_s=s.timeout_s, pane=pane))
+                               thinking_budget=s.thinking_budget,
+                               timeout_s=s.timeout_s if timeout_s is None else timeout_s, pane=pane))
+
+
+MENTOR_PROMPT = """An implementer working on the task spec below ran past the time the task should take. You are its MENTOR:
+read the spec, what the implementer did so far (its tool calls) and its diff, and tell it how to finish.
+Give at most ten concrete next steps: which file and function to change and how, and what to stop doing
+(loops, dead ends, work outside the spec). Do not edit anything; you only advise.
+
+SPEC:
+{spec}
+
+PROGRESS (the implementer's tool calls so far, oldest first):
+{progress}
+
+DIFF SO FAR:
+{diff}
+"""
+MENTOR_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["advice"],
+                 "properties": {"advice": {"type": "string"}}}
+
+
+def mentor(model: Model, cwd: Path, spec_text: str, progress: str, diff: str, log_path: Path) -> str:
+    """A mentor's advice to an implementer that ran past the mentor time: at most ten concrete next steps.
+    `cwd` holds no repository file: the mentor reads only what the prompt gives it."""
+    s = fit.settings(model, "architect")
+    reply = call(model, Request(MENTOR_PROMPT.format(spec=spec_text, progress=progress, diff=diff or "(no change)"),
+                                cwd, log_path, schema=MENTOR_SCHEMA, access="read", system=ENGLISH_REPLIES,
+                                thinking_budget=s.thinking_budget,
+                                timeout_s=min(s.timeout_s, tunables.value("mentor_timeout_s"))))
+    advice = reply.structured.get("advice") if isinstance(reply.structured, dict) else None
+    if not isinstance(advice, str):
+        raise AgentError(f"{model.name} returned no advice; see {log_path}", "unavailable")
+    return advice
 
 
 def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dict, log_path: Path,
