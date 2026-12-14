@@ -6,8 +6,8 @@ atomically; store.ROOT/queue/<id>.md is the spec as it was queued, <id>.log the 
 An entry is `queued`, then `starting` (a slot is reserved: `dispatcher`, `launcher`, the `cast` it was
 admitted with), then `started` (its task record exists: `task`), or `failed` (`reason`, and `exit`, `log`
 when known), or `dropped`. `fill` starts the oldest ready entries while fewer than the `max_running_tasks`
-tunable run and every endpoint (modelfacts.scope) of the candidate cast has room (its `concurrency` in
-models.json). Triggers: a task's report (task._report), a launcher's end, `ageha queue add` and
+tunable run and every endpoint (modelfacts.scope) of the candidate cast has room (the limit admission has learned for
+it, else its `concurrency` in models.json). Triggers: a task's report (task._report), a launcher's end, `ageha queue add` and
 `ageha queue fill`. The lock is not reentrant: the functions that take it
 are never called while it is held.
 """
@@ -25,7 +25,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import events, gitutil, modelfacts, registry, rexui, store, tunables
+from . import admission, events, gitutil, modelfacts, registry, rexui, store, tunables
 from . import spec as specmod
 from .store import Status
 
@@ -186,10 +186,19 @@ def _scopes(names, models: dict) -> set[str]:
 
 
 def _capacity(models: dict) -> dict[str, int]:
+    """Tasks each scope may hold: the limit admission has learned for it (adaptive/S1), else the lowest configured
+    `concurrency` of its models. Admission state that cannot be read leaves the configured caps."""
     cap: dict[str, int] = {}
     for m in models.values():
         s = modelfacts.scope(m)
         cap[s] = min(cap.get(s, m.concurrency), m.concurrency)
+    try:
+        learned = admission.status()
+    except (OSError, ValueError, admission.Timeout):
+        return cap
+    for row in learned:
+        if row["scope"] in cap:
+            cap[row["scope"]] = row["limit"]
     return cap
 
 
