@@ -23,6 +23,13 @@ The task limits learn from the tasks with status merged whose `merged` event lie
 These samples are capped by the current limits (a task over the rail escalates, a spec over a size limit is
 refused), so the values rise only through the factor; when every recent task merges in one round, round_rail falls
 to 2, its rail minimum.
+
+  risk_diff_lines     p10 of the `diff_lines` of the `reviewed` events in the 14 days whose extra review ran for a
+                      reason other than `diff size:` or `ran in an earlier round` (independent of the current limit,
+                      so the value can fall as well as rise) and found a blocking issue from a reviewer that is neither
+                      the primary (the first of `reviewers`) nor its second session (`#2`); no line without samples.
+                      Under `extra_review_when=always`, rounds over the limit record only `diff size:` and are no
+                      samples, so in that mode the value can only fall (a later task may record the run mode).
 """
 
 from __future__ import annotations
@@ -119,6 +126,33 @@ def _merged(now: float) -> tuple[list[float], list[float], list[float]]:
     return rounds, lines, guarantees
 
 
+def _limit_reason(r) -> bool:
+    """An extra-review reason that depends on risk_diff_lines: the size limit itself, or a round continuing one."""
+    return str(r).startswith("diff size:") or r == "ran in an earlier round"
+
+
+def _extra_blocking_diffs(now: float) -> list[float]:
+    """`diff_lines` of the `reviewed` events within the last 14 days whose extra review ran for a reason
+    independent of risk_diff_lines and that carry a blocking finding of an extra reviewer (not the primary, the
+    first of `reviewers`, nor its second session `<name>#2`)."""
+    since = now - 14 * 86400
+    out: list[float] = []
+    for t in store.all_tasks():
+        for e in events.for_task(t.id):
+            p = e.payload
+            if e.type != "reviewed" or e.ts < since or type(p.get("diff_lines")) is not int:
+                continue
+            extra = p.get("extra_review")
+            if not (isinstance(extra, dict) and extra.get("ran")
+                    and any(not _limit_reason(r) for r in extra.get("reasons") or [])):
+                continue
+            primary = (p.get("reviewers") or [None])[0]
+            if any(f.get("severity") == "blocking" and f.get("reviewer") not in (None, primary)
+                   and not str(f.get("reviewer")).endswith("#2") for f in p.get("findings") or []):
+                out.append(p["diff_lines"])
+    return out
+
+
 def _by_model(calls: list[tuple[str, list[str], float]], kinds: tuple[str, ...]) -> dict[str, list[float]]:
     """Model name -> wall times of the `calls` of `kinds`; a call counts for each name of its step."""
     out: dict[str, list[float]] = {}
@@ -185,4 +219,8 @@ def run(now: float, dry_run: bool = False) -> list[str]:
                                      ("spec_max_guarantees", guarantees, 0.90, 1.25, " guarantees")):
         if d:  # no line when no merged task gave a sample
             lines.append(_one(name, {"merged": d}, q, factor, "merged tasks", dry_run, now, unit=unit, ceil=True))
+    diffs = _extra_blocking_diffs(now)
+    if diffs:  # no line when no extra review found a blocking issue in the window
+        lines.append(_one("risk_diff_lines", {"extra": diffs}, 0.10, 1.0, "diffs with an extra reviewer's blocking "
+                          "finding", dry_run, now, unit=" lines"))
     return lines

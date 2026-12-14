@@ -201,6 +201,12 @@ class ReviewRoundTest(Repo):
                                                                      self.base)])
         self.assertIn("### m.py: f", prompts[0])
 
+    def test_g1_the_review_carries_the_rounds_diff_size(self):
+        review = self.round(model("c"), lambda *a: APPROVE)
+        diff = task.gitutil.diff(self.repo, self.base)
+        self.assertEqual(review["diff_lines"], task.policy._diff_line_count(diff))
+        self.assertEqual(review["diff_lines"], 6)  # a = 1 -> a = 2, and four added lines for g
+
     def test_g5_recast_reviewer_with_egress_gets_todays_prompt(self):
         local, cloud = model("q", egress=False), model("c", egress=True)
         calls = []
