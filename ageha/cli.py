@@ -312,17 +312,17 @@ def cmd_replay_review(argv: list[str]) -> int:
               file=sys.stderr)
         return 2
     out = store.ROOT / "replay" / f"{args.model}-{int(time.time())}.jsonl"
-    print(out)
+    print(out, flush=True)
 
     def line(r: dict) -> None:
         verdict = f"error: {r['error']}" if r["error"] is not None else (
             f"blocked ({len(r['replay_blocking'])})" if r["replay_blocking"] else "approved")
         print(f"{r['kind']:6}  {r['task_id']} round {r['round']}: {verdict} "
-              f"(past blocking: {len(r['past_blocking'])}, {r['seconds']}s)")
+              f"(past blocking: {len(r['past_blocking'])}, {r['seconds']}s)", flush=True)
 
     counts = replay.run(models[args.model], replay.cases(args.limit), out, line)
     print(f"caught cases blocked: {counts['caught_blocked']}/{counts['caught_run']}; clean cases blocked: "
-          f"{counts['clean_blocked']}/{counts['clean_run']}; errors: {counts['errors']}")
+          f"{counts['clean_blocked']}/{counts['clean_run']}; errors: {counts['errors']}", flush=True)
     return 0
 
 

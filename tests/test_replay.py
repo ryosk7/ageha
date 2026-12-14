@@ -188,6 +188,26 @@ class ReplayTest(unittest.TestCase):
         self.assertIn("caught cases blocked: 0/1", printed[-1])
         self.assertIn("clean cases blocked: 0/1", printed[-1])
 
+    def test_cli_output_reaches_a_file_while_the_run_goes_on(self):
+        from ageha import cli
+        log = Path(self.tmp.name) / "stdout.log"
+        seen = []
+
+        def fake_run(model, cases, out, line):
+            line({"kind": "caught", "task_id": "t1", "round": 0, "past_blocking": ["x"], "replay_blocking": [],
+                  "error": None, "seconds": 1.0})
+            seen.append((out, log.read_text()))
+            return {"caught_blocked": 0, "caught_run": 1, "clean_blocked": 0, "clean_run": 0, "errors": 0}
+
+        with open(log, "w") as f, redirect_stdout(f), \
+                mock.patch.object(registry, "load", return_value={"m1": object()}), \
+                mock.patch.object(replay, "cases", return_value=[]), \
+                mock.patch.object(replay, "run", side_effect=fake_run):
+            self.assertEqual(cli.cmd_replay_review(["m1"]), 0)
+        out, text = seen[0]
+        self.assertEqual(text.splitlines()[0], str(out))
+        self.assertIn("t1 round 0: approved", text)
+
 
 if __name__ == "__main__":
     unittest.main()
