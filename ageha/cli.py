@@ -109,6 +109,26 @@ def cmd_flow(argv: list[str]) -> int:
     return 0
 
 
+def cmd_roadmap(argv: list[str]) -> int:
+    """Each step's progress derived from the task records, next to the status written in the file (D-0065)."""
+    from agentkit import gitutil, roadmap
+    ap = argparse.ArgumentParser(prog="ageha roadmap")
+    ap.add_argument("--json", action="store_true", dest="as_json")
+    args = ap.parse_args(argv)
+    try:
+        repo = gitutil.toplevel(Path.cwd())
+    except gitutil.GitError:
+        print("ageha roadmap: run it inside a git repository (it reads docs/roadmaps there)", file=sys.stderr)
+        return 2
+    rows = roadmap.progress(roadmap.load_dir(repo / roadmap.DIR), _tasks())
+    if args.as_json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for line in roadmap.progress_lines(rows):
+        print(line)
+    return 0
+
+
 def cmd_approve(task_id: str | None, ask=input) -> int:
     return approval.review(task_id, via="terminal", ask=ask)
 
@@ -414,6 +434,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_team(rest)
     if cmd == "flow":
         return cmd_flow(rest)
+    if cmd == "roadmap":
+        return cmd_roadmap(rest)
     if cmd == "watch":
         from . import tui
         ids = [a for a in rest if not a.startswith("-")]
