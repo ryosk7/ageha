@@ -39,14 +39,18 @@ class LearnersTest(unittest.TestCase):
         with mock.patch.object(events.time, "time", return_value=ts):
             events.append(tid, type_, **payload)
 
-    def call(self, kind: str, seconds: float, outcome: str | None = None, start: float = NOW - 86400):
+    def call(self, kind: str, seconds: float, outcome: str | None = None, start: float = NOW - 86400,
+             who: list[str] | None = None):
         """One task with one agent call of `kind` that lasted `seconds` and ended with `outcome` (default: the
-        kind's outcome event)."""
+        kind's outcome event); `who` names the models on the step event (none by default)."""
         self.n += 1
         tid = f"t{self.n:03d}"
         Task(id=tid, repo="/r", base="main", base_sha="0", mode="local", title=tid, status=Status.MERGED,
              created=start).save()
-        self.ev(tid, start, "step", kind=kind)
+        if who is None:
+            self.ev(tid, start, "step", kind=kind)
+        else:
+            self.ev(tid, start, "step", kind=kind, who=who)
         self.ev(tid, start + seconds, outcome or learners.OUTCOME[kind])
 
     def test_g1_finished_implement_calls_move_both_values_with_their_evidence(self):
@@ -113,6 +117,55 @@ class LearnersTest(unittest.TestCase):
         learners.run(NOW)
         self.assertGreaterEqual(tunables.value("agent_timeout_s"), 700)
         self.assertLess(tunables.value("mentor_after_s"), 700)
+
+    def test_g1_the_slowest_model_with_enough_calls_sets_the_values(self):
+        for _ in range(30):
+            self.call("implement", 300, who=["A"])
+        for _ in range(10):
+            self.call("implement", 3000, who=["B"])
+        lines = learners.run(NOW)
+        self.assertEqual(tunables.value("agent_timeout_s"), 4500)  # B's p95 3000 * 1.5
+        self.assertEqual(tunables.value("mentor_after_s"), 3000)  # B's p75
+        (a,) = tunables.audit("agent_timeout_s")
+        (m,) = tunables.audit("mentor_after_s")
+        self.assertEqual(a["samples"], 10)
+        self.assertEqual(a["evidence"],
+                         "p95 of 10 finished agent calls of B in 14 days: 3000 s; the largest of 2 models")
+        self.assertEqual(m["evidence"],
+                         "p75 of 10 finished implement calls of B in 14 days: 3000 s; the largest of 2 models")
+        self.assertIn("agent_timeout_s: moved 3600 -> 4500 (p95 of 10 finished agent calls of B", lines[0])
+
+    def test_g2_a_model_with_too_few_calls_is_left_out(self):
+        for _ in range(30):
+            self.call("implement", 300, who=["A"])
+        for _ in range(3):
+            self.call("implement", 3000, who=["B"])
+        learners.run(NOW)
+        self.assertEqual(tunables.value("agent_timeout_s"), 450)  # A's p95 300 * 1.5
+        (a,) = tunables.audit("agent_timeout_s")
+        self.assertEqual((a["new"], a["samples"]), (450, 30))
+        self.assertEqual(a["evidence"], "p95 of 30 finished agent calls in 14 days: 300 s")
+
+    def test_no_model_with_enough_calls_names_the_largest_group(self):
+        for _ in range(4):
+            self.call("implement", 300, who=["A"])
+        for _ in range(3):
+            self.call("implement", 3000, who=["B"])
+        lines = learners.run(NOW)
+        self.assertEqual(tunables.audit(), [])
+        need = tunables.REGISTRY["agent_timeout_s"].min_samples
+        self.assertEqual(lines[0], f"agent_timeout_s: unchanged (4 finished agent calls in 14 days, {need} needed)")
+
+    def test_a_call_with_several_names_counts_for_each_and_unnamed_calls_form_one_group(self):
+        for _ in range(10):
+            self.call("review", 2000, who=["A", "B"])
+            self.call("review", 1000)
+        lines = learners.run(NOW)
+        self.assertEqual(tunables.value("agent_timeout_s"), 3000)
+        (a,) = tunables.audit("agent_timeout_s")
+        self.assertEqual(a["evidence"],
+                         "p95 of 10 finished agent calls of A in 14 days: 2000 s; the largest of 3 models")
+        self.assertIn("mentor_after_s: unchanged (0 finished implement calls", lines[1])
 
     def test_dry_run_learns_nothing(self):
         for s in range(100, 2001, 100):
