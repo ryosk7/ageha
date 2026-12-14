@@ -48,7 +48,8 @@ purpose: A change merges without the person when two independent reviewers of di
   for the person, who is told after each auto merge and can revert it at once (D-0051). Comes first.
 
 ### S7: Fast approval and merge
-status: todo
+status: done
+pr: 114
 purpose: An approval returns at once and the merge runs in the background with its progress in the dashboard;
   tests run in parallel, and a verification is not repeated when the base has not moved (D-0051). Comes second.
 
