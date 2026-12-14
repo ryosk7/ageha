@@ -30,17 +30,23 @@ to 2, its rail minimum.
                       the primary (the first of `reviewers`) nor its second session (`#2`); no line without samples.
                       Under `extra_review_when=always`, rounds over the limit record only `diff size:` and are no
                       samples, so in that mode the value can only fall (a later task may record the run mode).
+
+`revert` (`ageha learn --revert NAME`) moves a tunable back to its value before its last change, audited like any
+change; for 14 days after a revert, the sample window, `run` holds that tunable, so it is not re-learned from the
+samples the person rejected. `history` (`ageha learn --history`) lists every audited change with its evidence.
 """
 
 from __future__ import annotations
 
 import math
+import time
 
 from . import events, spec, store, tunables
 
 OUTCOME = {"implement": "implemented", "contract": "contract_reviewed", "architect": "spec_amended",
            "intent": "intent_reviewed", "review": "reviewed"}
 MOVED = ": moved "  # a line of `run` that names a change contains this
+REVERT = "revert of the change at"  # the evidence of a revert starts with this
 
 
 UNNAMED = "(no model)"  # the group of calls whose step event names no model
@@ -175,10 +181,45 @@ def _clamped(name: str, v: float) -> float:
     return float(round(v)) if t.integer else v
 
 
+def _utc(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts))
+
+
+def _line(e: dict) -> str:
+    """One audited change: `<UTC time> <name>: <old> -> <new> (<samples> samples; <evidence>)`."""
+    return (f"{_utc(e.get('at', 0))} {e.get('name')}: {e.get('old')} -> {e.get('new')} "
+            f"({e.get('samples')} samples; {e.get('evidence')})")
+
+
+def history(name: str | None = None) -> list[str]:
+    """One line per audited change, oldest first (of one tunable when `name` is given; ValueError if unknown)."""
+    if name is not None and name not in tunables.REGISTRY:
+        raise ValueError(f"{name}: no such tunable")
+    return [_line(e) for e in tunables.audit(name)]
+
+
+def revert(name: str, now: float | None = None) -> str:
+    """Move `name` back to its value before its last audited change; the revert is audited too, so a second
+    revert goes forward again. Returns the history line of the revert. ValueError on an unknown name or none."""
+    if name not in tunables.REGISTRY:
+        raise ValueError(f"{name}: no such tunable")
+    entries = tunables.audit(name)
+    if not entries:
+        raise ValueError(f"{name}: no learned change to revert")
+    last = entries[-1]
+    tunables.learn(name, last["old"], f"{REVERT} {_utc(last['at'])}: {last['evidence']}",
+                   samples=tunables.REGISTRY[name].min_samples, now=now)
+    return _line(tunables.audit(name)[-1])
+
+
 def _one(name: str, groups: dict[str, list[float]], q: float, factor: float, what: str, dry_run: bool,
          now: float, unit: str = " s", ceil: bool = False) -> str:
     """One line for `name`: the `q` quantile of the largest group times `factor` (rounded up with `ceil`)."""
     t = tunables.REGISTRY[name]
+    last = (tunables.audit(name) or [{}])[-1]  # a revert holds the tunable for the 14 days of the sample window
+    if str(last.get("evidence", "")).startswith(REVERT) and last.get("at", 0) > now - 14 * 86400:
+        return (f"{name}: unchanged at {tunables.value(name)} (reverted at {_utc(last['at'])}; "
+                f"held until {_utc(last['at'] + 14 * 86400)})")
     enough = {m: _quantile(s, q) for m, s in sorted(groups.items()) if len(s) >= t.min_samples}
     if not enough:
         n = max((len(s) for s in groups.values()), default=0)
