@@ -100,6 +100,45 @@ def cmd_team(argv: list[str]) -> int:
     return 0
 
 
+def cmd_merged(argv: list[str]) -> int:
+    """What merged without the person since they last looked (agentkit/autorevert.py; team/S6, D-0051)."""
+    from agentkit import autorevert
+    ap = argparse.ArgumentParser(prog="ageha merged")
+    ap.add_argument("--all", action="store_true", help="the last 7 days; marks nothing as seen")
+    args = ap.parse_args(argv)
+    now = time.time()
+    tasks = autorevert.unseen(now, since=autorevert.week_before(now) if args.all else None)
+    for t in tasks:
+        when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(autorevert.merged_at(t.id)))
+        print(f"{t.short} {when} PR {t.pr_url} {t.title}")
+    if not tasks:
+        print(say("Nothing merged without you since you last looked."))
+    if not args.all:
+        autorevert.mark_seen(now)
+    return 0
+
+
+def cmd_revert(argv: list[str]) -> int:
+    """Revert one change that merged, through a PR merged at once; only a person at a terminal (D-0051)."""
+    from agentkit import autorevert
+    ap = argparse.ArgumentParser(prog="ageha revert")
+    ap.add_argument("id")
+    args = ap.parse_args(argv)
+    try:
+        url = autorevert.revert(args.id)
+    except human.NotHuman as exc:
+        print(say("Cannot revert: {error}", error=exc), file=sys.stderr)
+        return 2
+    except SystemExit as exc:
+        print(say("Cannot revert: {error}", error=exc.code), file=sys.stderr)
+        return 2
+    except KeyError as exc:
+        print(say("Cannot revert: {error}", error=exc.args[0]), file=sys.stderr)
+        return 2
+    print(url)
+    return 0
+
+
 def cmd_learn(argv: list[str]) -> int:
     """The learners (agentkit/learners.py; roadmap adaptive/S2): one line per tunable, moved or why not."""
     from agentkit import learners
@@ -431,7 +470,7 @@ def cmd_replay_review(argv: list[str]) -> int:
 
 def _id_index(cmd: str, rest: list[str]) -> int | None:
     """Where the task id is in `rest` for the commands that take one id."""
-    if cmd in ("discard", "status", "approve", "history", "watch"):
+    if cmd in ("discard", "status", "approve", "history", "watch", "revert"):
         return next((i for i, arg in enumerate(rest) if not arg.startswith("-")), None)
     if cmd == "resume":
         # agent-task resume (agentkit/cli.py) has only options with a value (--spec, --over-budget) besides -h
@@ -500,6 +539,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_team(rest)
     if cmd == "learn":
         return cmd_learn(rest)
+    if cmd == "merged":
+        return cmd_merged(rest)
+    if cmd == "revert":
+        return cmd_revert(rest)
     if cmd == "manager":
         return cmd_manager(rest)
     if cmd == "flow":
