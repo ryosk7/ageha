@@ -43,8 +43,12 @@ class AgehaFixture(RepoFixture):
         self._env.start()
         self._no_trace = mock.patch.object(otlp, "load_config", return_value=None)
         self._no_trace.start()
+        from ageha import approval
+        self._foreground = mock.patch.object(approval, "BACKGROUND_MERGE", False)
+        self._foreground.start()
 
     def tearDown(self):
+        self._foreground.stop()
         self._no_trace.stop()
         self._env.stop()
         self.store.ROOT = self._root

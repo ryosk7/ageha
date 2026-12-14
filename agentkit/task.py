@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import difflib
+import fcntl
 import hashlib
 import json
 import os
@@ -22,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -1657,7 +1660,78 @@ def _approve_through_graph(t: Task, via: str, report: bool) -> int:
     return int(out["exit_code"])
 
 
-def approve(task_id: str, via: str = "terminal", report: bool = True) -> int:
+@contextmanager
+def _merge_lock():
+    """Merges run one at a time: an exclusive flock on a fresh open of merge.lock (so not reentrant)."""
+    store.ROOT.mkdir(parents=True, exist_ok=True)
+    with open(store.ROOT / "merge.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def _last_merge_pid(t: Task) -> int | None:
+    started = [e for e in events.for_task(t.id) if e.type == "merge_started"]
+    return started[-1].payload.get("pid") if started else None
+
+
+def merging(t: Task) -> bool:
+    """The task's last background merge (its `merge_started` pid) is still running. A child of this process that
+    has ended is reaped here, so it does not count as alive while it waits as a zombie."""
+    pid = _last_merge_pid(t)
+    if pid:
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                return False
+        except ChildProcessError:
+            pass  # not a child of this process: another approval session forked it
+    return store.pid_alive(pid)
+
+
+def _merging_refusal(t: Task) -> SystemExit:
+    return SystemExit(f"agent-task: {t.id} is already being merged in the background (pid {_last_merge_pid(t)}); "
+                      "`ageha watch` shows it")
+
+
+def _fork_merge(t: Task, merge) -> int:
+    """Run `merge` in a forked, detached child that logs to logs/merge.log; the parent returns 0 at once.
+    The child always ends with os._exit, so it never unwinds into the caller's stack."""
+    log = t.dir / "logs" / "merge.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.setsid()
+            null = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(null, 0)
+            out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            os.dup2(out, 1)
+            os.dup2(out, 2)
+            code = int(merge())
+        except BaseException as e:  # noqa: BLE001 - the child must reach os._exit whatever happens
+            try:
+                os.write(2, traceback.format_exc().encode())
+                events.append(t.id, "merge_failed", error=f"{type(e).__name__}: {e}")
+            except BaseException:  # noqa: BLE001
+                pass
+            code = 1
+        finally:
+            try:
+                sys.stdout.flush()
+                sys.stderr.flush()
+            except BaseException:  # noqa: BLE001
+                pass
+            os._exit(code)
+    events.append(t.id, "merge_started", pid=pid)
+    return 0
+
+
+def approve(task_id: str, via: str = "terminal", report: bool = True, background: bool = False) -> int:
     # The human check is here, at the merge entry point, so every approval path goes through it.
     # A refusal opens no tracing root and records nothing: it comes before store.load.
     if via not in human.CHANNELS:
@@ -1683,17 +1757,29 @@ def approve(task_id: str, via: str = "terminal", report: bool = True) -> int:
             f"agent-task: {task_id} has no worktree; discard it (`ageha discard {task_id}`) "
             f"or resume it (`ageha resume {task_id}`)"
         )
+    if merging(t):
+        raise _merging_refusal(t)
     from . import graph
     from .spec import parse
     tracing.begin(t.id, t.title, t.mode).open_root("agent-task approve", "chain")
     events.append(t.id, "approved", via=via)
-    if graph.awaits_approval(t):  # the task waits as a graph interrupt: the merge runs in the graph
-        return _approve_through_graph(t, via, report)
-    return _finalize(t, parse((t.dir / "spec.md").read_text()), approved_by_human=True, report=report)
+    through_graph = graph.awaits_approval(t)  # the task waits as a graph interrupt: the merge runs in the graph
+
+    def merge() -> int:
+        with _merge_lock():  # a merge that waited rebases onto the base the one before it advanced
+            if through_graph:
+                return _approve_through_graph(t, via, report)
+            return _finalize(t, parse((t.dir / "spec.md").read_text()), approved_by_human=True, report=report)
+
+    if background:  # after the human check: the person's terminal returns at once
+        return _fork_merge(t, merge)
+    return merge()
 
 
 def discard(task_id: str) -> int:
     t = store.load(task_id)
+    if merging(t):
+        raise _merging_refusal(t)
     stale = t.status is Status.RUNNING and not store.pid_alive(t.pid)
     if (t.status is Status.RUNNING and not stale) or (
             t.status.terminal and not (t.status is Status.ERROR and Path(t.worktree).exists())):
