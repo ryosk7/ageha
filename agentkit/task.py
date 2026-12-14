@@ -21,7 +21,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import agents, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
+from . import agents, codepack, config, decide, decisions, human, prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -645,6 +645,19 @@ class RoundEnd:
     result: dict | None
 
 
+_CODE_HEADER = ("\n\nCODE THE SPEC NAMES (as in your worktree when this task started; read more only if you need "
+                "it):\n")
+
+
+def _traced_prompt(state: RoundState) -> str:
+    """The prompt as the trace records it: the packed repository source stays local (D-0044), only its size is
+    noted."""
+    head = state.base_prompt + _CODE_HEADER
+    if not state.prompt.startswith(head):
+        return state.prompt
+    return head + f"[{len(state.prompt) - len(head)} characters of repository source, not traced]"
+
+
 def _round_start(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[str, registry.Model],
                  cast: fit.Team, resume_from: Task | None, budget: int | None, brief: str | None,
                  context: str, conflicts: list[str]) -> RoundState:
@@ -671,7 +684,13 @@ def _round_start(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[st
                 f"- {f.get('summary', '')}" for f in open_)
     if t.contract["advice"]:
         base_prompt += "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in t.contract["advice"])
+    # the named code goes into the first prompt only, never into base_prompt: later rounds do not resend it.
+    # Repository source is private (D-0044): it is packed only for an implementer whose data stays local.
     prompt = base_prompt
+    if cast.implementer.egress is False:
+        code = codepack.pack(spec.visible, wt, tunables.value("codepack_chars"))
+        if code:
+            prompt = base_prompt + _CODE_HEADER + code
     n = 0
     return RoundState(t=t, spec=spec, repo=repo, scratch=scratch, models=models, cast=cast,
                       resume_from=resume_from, budget=budget, brief=brief, context=context,
@@ -713,17 +732,25 @@ def _round_implement(state: RoundState) -> RoundEnd | None:
     state.t.rounds.append(state.rnd)
     _step(state.t, "implement", f"round {state.n}: implementing ({state.cast.implementer.name})...", round=state.n,
           who=[state.cast.implementer.name])
-    with tracing.phase(f"round {state.n}: implement", "agent", input=state.prompt,
+    with tracing.phase(f"round {state.n}: implement", "agent", input=_traced_prompt(state),
                        **tracing.metadata(agent=state.cast.implementer.name, round=state.n)):
         try:
             first = state.cast.implementer
+            calls = 0
 
             def implement(m: registry.Model):
+                nonlocal calls
+                calls += 1
                 # a model that took over mid-task starts afresh: the whole brief, and the work so far is in
                 # the repository
                 fresh = m is not first
-                p = (f"{state.base_prompt}\n\nThe work so far is in the repository; continue it.\n\n{state.prompt}"
-                     if fresh and not state.prompt.startswith(state.base_prompt) else state.prompt)
+                prompt = state.prompt
+                # the packed source goes out at most once, to the first local implementer: never to a model with
+                # egress (D-0044), never to a replacement after a recast, never again on a later invocation
+                if (m.egress or fresh or calls > 1) and prompt.startswith(state.base_prompt + _CODE_HEADER):
+                    prompt = state.base_prompt
+                p = (f"{state.base_prompt}\n\nThe work so far is in the repository; continue it.\n\n{prompt}"
+                     if fresh and not prompt.startswith(state.base_prompt) else prompt)
                 log = f"implement-{state.n}.txt" if not fresh else f"implement-{state.n}-{m.name}.txt"  # keep the failed one's
                 return agents.implement(m, state.wt, p, state.t.dir / "logs" / log,
                                         resume=state.t.implementer_session if _round_resumable(state) else None,

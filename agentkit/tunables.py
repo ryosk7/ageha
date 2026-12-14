@@ -57,6 +57,8 @@ _ALL = (
     Tunable("risk_diff_lines", 200, (20, 5000), "diff size of the changes whose extra review found a blocking issue"),
     Tunable("brief_max_chars", 6000, (1000, 50000), "brief length the agents' context allows"),
     Tunable("decisions_prompt_max_chars", 16000, (2000, 100000), "ledger length the agents' context allows"),
+    Tunable("codepack_chars", 24000, (4000, 120000), "source of the named code in the implementer's first prompt "
+            "against the reads and searches it still made (agentkit/codepack.py)"),
     # what observation needs before it judges (agentkit/observe.py)
     Tunable("calibration_min_blocking", 5, (2, 100), "blocking findings before a reviewer's calibration is judged"),
     Tunable("reliability_min_reviews", 3, (2, 100), "reviews before a model's output reliability is judged"),
