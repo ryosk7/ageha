@@ -55,7 +55,8 @@ purpose: A PdM bot between chief and the roadmaps orders the steps, splits them 
   deadline learned from similar past work; a task past its deadline is reported to the PdM, which splits,
   narrows or re-plans it (D-0052). It also reviews the order of roadmaps, steps and queued tasks at set moments
   (a step merges, a task stops twice or times out, the models in service change, a new decision, daily) and
-  records why; built early (D-0058).
+  records why; built early (D-0058). Each review also asks which constraint costs the most now and whether it
+  is still needed (D-0064).
 
 ### S9: The improvement bot (SRE)
 status: todo
