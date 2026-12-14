@@ -36,7 +36,8 @@ purpose: HR moves models between roles from their measured performance (findings
   person. New bots are proposed to chief; a model from a vendor ageha does not use yet needs the person (D-0050).
 
 ### S5: chief is managed too
-status: todo
+status: done
+pr: 49
 purpose: The manager reports chief's own record back to chief (specs sent back, specs too big, multi-stage
   specs), and chief checks a spec's size and stages before handing it to the pipeline.
 
