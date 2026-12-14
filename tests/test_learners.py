@@ -238,6 +238,120 @@ class LearnersTest(unittest.TestCase):
         self.assertIn("agent_timeout_s: would move 3600 -> 3000", out.getvalue())
         self.assertEqual(tunables.audit(), [])
 
+    def merged_task(self, rounds: int = 1, spec_text: str | None = None, status: Status = Status.MERGED,
+                    merged_at: float | None = NOW - 3600, before: tuple[str, ...] = ()) -> str:
+        """One task with the events of `before`, `rounds` implemented events, a `merged` event at `merged_at`
+        (none when None) and `spec_text` as its spec.md (none when None)."""
+        self.n += 1
+        tid = f"m{self.n:03d}"
+        t = Task(id=tid, repo="/r", base="main", base_sha="0", mode="local", title=tid, status=status,
+                 created=NOW - 86400)
+        t.save()
+        ts = NOW - 86400
+        for type_ in before:
+            ts += 1
+            self.ev(tid, ts, type_)
+        for _ in range(rounds):
+            ts += 1
+            self.ev(tid, ts, "implemented")
+        if merged_at is not None:
+            self.ev(tid, merged_at, "merged")
+        if spec_text is not None:
+            (t.dir / "spec.md").write_text(spec_text)
+        return tid
+
+    @staticmethod
+    def spec_text(lines: int, guarantees: int) -> str:
+        """A spec whose body has `lines` lines, `guarantees` of them declaring G1..Gn."""
+        body = ["## Guarantees", ""] + [f"- G{i}: holds." for i in range(1, guarantees + 1)]
+        body += [f"filler {i}" for i in range(lines - len(body))]
+        return "---\ntitle: t\nallowed_paths:\n  - a.py\n---\n" + "\n".join(body) + "\n"
+
+    def test_g1_ten_merged_tasks_of_one_to_four_rounds_set_the_round_rail(self):
+        for i in range(10):
+            self.merged_task(rounds=1 + i % 4)  # 1..4 rounds
+        lines = learners.run(NOW)
+        # p95 = sorted[min(9, int(9.5))] = 4 -> 8, the start value: within 10%
+        self.assertEqual(tunables.audit("round_rail"), [])
+        self.assertIn("round_rail: unchanged at 8 (p95 of 10 merged tasks in 14 days: 4 rounds", lines[-1])
+        tunables.learn("round_rail", 20, "an earlier value", 10, now=NOW)
+        lines = learners.run(NOW)
+        self.assertEqual(tunables.value("round_rail"), 8)
+        r = tunables.audit("round_rail")[-1]
+        self.assertEqual((r["old"], r["new"], r["samples"]), (20, 8, 10))
+        self.assertEqual(r["evidence"], "p95 of 10 merged tasks in 14 days: 4 rounds")
+        self.assertIn(f"round_rail{learners.MOVED}20 -> 8", lines[-1])
+
+    def test_g1_ten_merged_tasks_of_one_to_three_rounds_lower_the_round_rail(self):
+        for i in range(10):
+            self.merged_task(rounds=1 + i % 3)  # p95 = 3 -> 6
+        learners.run(NOW)
+        self.assertEqual(tunables.value("round_rail"), 6)
+        (r,) = tunables.audit("round_rail")
+        self.assertEqual((r["new"], r["samples"]), (6, 10))
+        self.assertEqual(r["evidence"], "p95 of 10 merged tasks in 14 days: 3 rounds")
+
+    def test_round_rail_counts_only_the_rounds_after_the_last_amendment(self):
+        for _ in range(10):
+            self.merged_task(rounds=1, before=("implemented",) * 5 + ("spec_amended",))
+        self.assertEqual(learners._merged(NOW)[0], [1] * 10)
+
+    def test_the_round_rail_is_an_integer_rounded_up(self):
+        with mock.patch.object(learners, "_merged", return_value=([1.6] * 10, [], [])):
+            lines = learners.run(NOW, dry_run=True)
+        self.assertIn("round_rail: would move 8 -> 4 ", lines[-1])  # ceil(3.2) = 4, not round(3.2) = 3
+        with mock.patch.object(learners, "_merged", return_value=([1.6] * 10, [], [])):
+            learners.run(NOW)
+        self.assertEqual(tunables.value("round_rail"), 4)
+        self.assertEqual(tunables.audit("round_rail")[0]["asked"], 4)
+
+    def test_g2_spec_sizes_of_merged_tasks_set_the_size_limits(self):
+        for i in range(10):
+            self.merged_task(spec_text=self.spec_text(50 + 5 * i, 3 + i % 6))  # 50..95 lines, 3..8 guarantees
+        self.merged_task(spec_text="no front matter at all\n")  # does not parse: skipped
+        self.merged_task()  # no spec.md: skipped
+        _, spec_lines, guarantees = learners._merged(NOW)
+        self.assertEqual(sorted(spec_lines), list(range(50, 100, 5)))
+        lines = learners.run(NOW)
+        # lines p90 = sorted[9] = 95 -> ceil(118.75) = 119; guarantees sorted 3,3,4,4,5,5,6,7,8,8: p90 = 8 -> 10
+        self.assertEqual(tunables.value("spec_max_lines"), 119)
+        self.assertEqual(tunables.value("spec_max_guarantees"), 10)
+        (sl,) = tunables.audit("spec_max_lines")
+        (sg,) = tunables.audit("spec_max_guarantees")
+        self.assertEqual((sl["old"], sl["new"], sl["samples"]), (160, 119, 10))
+        self.assertEqual(sl["evidence"], "p90 of 10 merged tasks in 14 days: 95 body lines")
+        self.assertEqual((sg["old"], sg["new"], sg["samples"]), (12, 10, 10))
+        self.assertEqual(sg["evidence"], "p90 of 10 merged tasks in 14 days: 8 guarantees")
+        self.assertIn("spec_max_lines: moved 160 -> 119", lines[-2])
+        self.assertIn("spec_max_guarantees: moved 12 -> 10", lines[-1])
+
+    def test_g3_tasks_that_did_not_merge_or_merged_before_the_window_are_not_samples(self):
+        text = self.spec_text(60, 4)
+        for status in (Status.ESCALATED, Status.NEEDS_HUMAN, Status.DISCARDED, Status.ERROR):
+            for _ in range(5):
+                self.merged_task(rounds=4, spec_text=text, status=status)
+        for _ in range(5):
+            self.merged_task(rounds=4, spec_text=text, merged_at=NOW - 15 * 86400)  # merged 15 days ago
+            self.merged_task(rounds=4, spec_text=text, merged_at=None)  # status merged, no merged event
+        self.assertEqual(learners._merged(NOW), ([], [], []))
+        lines = learners.run(NOW)
+        self.assertFalse(any(line.startswith(("round_rail", "spec_max_")) for line in lines), lines)
+        self.assertEqual(tunables.audit(), [])
+
+    def test_the_timeout_learners_do_not_round_up(self):
+        for _ in range(10):
+            self.call("implement", 2000.1)  # 3000.15 rounds to 3000 (not up to 3001); 2000.1 to 2000
+        learners.run(NOW)
+        self.assertEqual(tunables.value("agent_timeout_s"), 3000)
+        self.assertEqual(tunables.value("mentor_after_s"), 2000)
+        self.assertNotEqual(tunables.audit("agent_timeout_s")[0]["asked"], 3001)
+
+    def test_a_task_merged_exactly_14_days_ago_is_a_sample_and_one_second_earlier_is_not(self):
+        edge = NOW - 14 * 86400
+        self.merged_task(rounds=2, merged_at=edge)
+        self.merged_task(rounds=3, merged_at=edge - 1)
+        self.assertEqual(learners._merged(NOW)[0], [2])
+
     def test_the_manager_sweep_runs_the_learners_and_says_only_when_something_moved(self):
         err = io.StringIO()
         with mock.patch.object(task, "resting", return_value={}), redirect_stderr(err):
