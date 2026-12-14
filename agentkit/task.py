@@ -411,13 +411,50 @@ def rest(name: str, message: str, now: float | None = None) -> float:
     return until
 
 
+# The pins the last cast set aside (team/S3), one line each: "<role> pinned to <name>: substituted by <name>
+# (<reason>)". Set by every `_available_cast` and `_queued_cast` call; read only straight after the call.
+last_substitutions: list[str] = []
+
+# Pins that may be set aside, tried in this order, when the pins break independence: the implement and contract
+# pins are never dropped.
+_DROPPABLE = (("review",), ("architect",), ("review", "architect"))
+
+
 def _available_cast(exclude: set[str] = frozenset(), pins: dict[str, str] | None = None) -> fit.Team:
     """The cast from the models in service: resting ones and `exclude` are left out, and so are role pins that
-    name them (the role is then derived from traits among the rest). `pins` add to the configured ones."""
+    name them (the role is then derived from traits among the rest). `pins` add to the configured ones.
+    When the pins break independence (fit.NoModel), the review pin, then the architect pin, then both are set
+    aside and the role is cast as a temporary substitute (`last_substitutions`); when none builds, the
+    original NoModel is raised."""
+    global last_substitutions
+    last_substitutions = []
     out = set(exclude) | set(resting())
     models = {k: m for k, m in registry.load().items() if k not in out}
     roles = {r: n for r, n in {**(registry.roles() or {}), **(pins or {})}.items() if n not in out}
-    return fit.team(models, roles, self_review=registry.self_review_allowed())
+    self_review = registry.self_review_allowed()
+    fit._resolve_pins(models, roles)  # a pin to no such model is a mistake to stop on, never substituted
+    try:
+        return fit.team(models, roles, self_review=self_review)
+    except fit.NoModel as first:
+        after_review = first  # the raise left once the review pin is set aside
+        for drop in _DROPPABLE:
+            if not any(r in roles for r in drop):
+                continue
+            try:
+                cast = fit.team(models, {r: n for r, n in roles.items() if r not in drop}, self_review=self_review)
+            except fit.NoModel as e:
+                if drop == ("review",):
+                    after_review = e
+                continue
+            # each line carries the reason of the raise that set its pin aside: the first one for the review
+            # pin, and for the architect pin set aside with it, the one left once the review pin was gone
+            reason = {"review": first, "architect": after_review if "review" in drop else first}
+            field = {pin: f for f, pin in PIN_KEY.items()}
+            last_substitutions = [f"{r} pinned to {roles[r]}: substituted by {_name(getattr(cast, field[r]))} "
+                                  f"({reason[r]})" for r in drop
+                                  if r in roles and _name(getattr(cast, field[r])) != roles[r]]
+            return cast
+        raise first
 
 
 def _cast_names(cast: fit.Team) -> dict[str, str | None]:
@@ -447,6 +484,15 @@ def _queued_cast(entry: str) -> fit.Team:
         queue.fail(entry, "cast_changed")
         raise SystemExit(f"agent-task: queue entry {entry}: cast_changed (a model it was admitted with is out of "
                          "service)")
+    # the reserved cast is passed as pins, so it substitutes nothing itself: what it set aside at admission
+    # (queue._reserve takes `_available_cast()`) is read against the configured pins
+    global last_substitutions
+    out = resting()
+    configured = registry.roles() or {}
+    last_substitutions = [f"{pin} pinned to {configured[pin]}: substituted by {_name(getattr(cast, f))} "
+                          "(reserved in the queue)" for f, pin in PIN_KEY.items()
+                          if pin in ("review", "architect") and configured.get(pin)
+                          and configured[pin] not in out and configured[pin] != _name(getattr(cast, f))]
     return cast
 
 
@@ -562,6 +608,7 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     size = check_size(spec, over_budget) if resume_from is None or not _same_spec(resume_from, spec) else []
     models = registry.load()
     cast = _queued_cast(entry) if entry else _available_cast()
+    substituted = list(last_substitutions)  # read now: any later cast (queue.busy_models) overwrites it
     base = base or (resume_from.base if resume_from else None) or gitutil.current_branch(repo)
     if not base:
         raise SystemExit("agent-task: repository is on a detached HEAD; pass --base")
@@ -591,6 +638,10 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     events.append(t.id, "task_started", title=spec.title, repo=str(repo), base=base, base_sha=base_sha, mode=mode,
                   spec_digest=pins.digest(spec.raw), pid=t.pid, resumed_from=t.resumed_from, start=start,
                   cast=t.team, below_prior=_below_prior(cast))
+    if substituted:  # a pinned role taken by a temporary substitute (team/S3)
+        events.append(t.id, "substituted", roles=substituted)
+        for line in substituted:
+            _say(line)
     if spent or size:
         events.append(t.id, "budget_override", spent="; ".join(filter(None, [spent, *size])),
                       reason=over_budget.strip())
