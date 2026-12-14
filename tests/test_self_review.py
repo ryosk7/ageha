@@ -182,7 +182,7 @@ class MentorAndMergeTest(OverlayCase):
     def test_resting_reviewer_does_not_hold_a_self_reviewed_merge(self):
         ms = models(a={"family": "f1"}, c={"family": "f2"})
         t = mock.Mock(team={"implementer": "a"},
-                      rounds=[{"review": {"reviewers": ["a"], "unavailable": {"c": task.RESTING}}}])
+                      rounds=[{"review": {"reviewers": ["a", "a#2"], "unavailable": {"c": task.RESTING}}}])
         with mock.patch.object(registry, "load", return_value=ms):
             self.write()
             self.assertEqual(len(task._unavailable_reasons(t)), 1)

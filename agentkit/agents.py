@@ -132,6 +132,11 @@ verdict: "approve" only if there are no blocking findings.
 SPEC:
 {spec}"""
 
+# The second, independent review session by the same model while self-review is allowed (D-0064 item 2).
+SECOND_LENS = ("Another reviewer has already reviewed this change. Review it independently with one aim: find a "
+               "concrete input inside the spec's domain that breaks a guarantee, or a behaviour the spec asks for "
+               "that no test demonstrates. Run the code to check before you report.")
+
 INTENT_PROMPT = """{brief}You review an internal pull request for its PURPOSE, before anyone reviews its code.
 Read the roadmap step and the person's decisions above (when given), the spec below, and the change
 (`git diff --stat {base}...HEAD`, then the diff as needed). Answer one question: is this the right change for
