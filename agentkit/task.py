@@ -361,6 +361,9 @@ def resting(now: float | None = None) -> dict[str, float]:
     return {k: float(v) for k, v in d.items() if isinstance(v, (int, float)) and v > now}
 
 
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
 def _back_at(message: str, now: float) -> float:
     """When a limit message says the model is back ("try again at 2:12 PM", local time; "resets in 2h28m51s"),
     else now + the rest_s tunable."""
@@ -368,6 +371,16 @@ def _back_at(message: str, now: float) -> float:
     if d and any(d.groups()):
         h, mi, s = (int(g or 0) for g in d.groups())
         return now + h * 3600 + mi * 60 + s
+    m = re.search(
+        r"try again at ([A-Z][a-z]{2}) (\d{1,2})(?:st|nd|rd|th)?, (\d{4}) (\d{1,2}):(\d{2})\s*([AP]M)?",
+        message,
+        re.IGNORECASE,
+    )
+    if m and m.group(1).lower() in _MONTHS:  # "try again at Dec 19th, 2026 5:41 AM": that date, local time
+        h, ampm = int(m.group(4)), (m.group(6) or "").upper()
+        h = h % 12 + (12 if ampm == "PM" else 0) if ampm else h
+        mon = _MONTHS.index(m.group(1).lower()) + 1
+        return time.mktime((int(m.group(3)), mon, int(m.group(2)), h, int(m.group(5)), 0, 0, 0, -1))
     m = re.search(r"try again at (\d{1,2}):(\d{2})\s*([AP]M)?", message, re.IGNORECASE)
     if not m:
         return now + tunables.value("rest_s")
