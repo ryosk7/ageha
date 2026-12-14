@@ -55,6 +55,8 @@ _ALL = (
     Tunable("verify_tail_lines", 120, (20, 2000), "output lines an implementer needed to fix a failed verification"),
     Tunable("test_workers_per_cpu", 1.0, (0.25, 4.0), "wall time of `make verify`'s test runs by worker count "
             "(facts dir test_runs.jsonl)", integer=False),
+    Tunable("test_shard_size", 20, (5, 200), "the most tests of one module one worker runs (tools/ptest.py), "
+            "against the wall time of `make verify`'s test runs and the per-module durations (test_runs.jsonl)"),
     # mutation testing of the changed lines (agentkit/mutation.py)
     Tunable("mutants_max", 20, (5, 60), "mutants per round whose results a reviewer used, against the round's "
             "wall time"),
