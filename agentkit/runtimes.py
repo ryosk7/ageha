@@ -805,6 +805,20 @@ def claude_code_env(model: Model, thinking_budget: int = 0, base: dict | None = 
     return env
 
 
+def _learned_window(model: Model) -> int | None:
+    """The context window learned for a model on its own endpoint (a window its server reported on overflow, else
+    what its CLI stated), so Claude Code compacts there rather than at its own guess (models/S4); None when the
+    model has no endpoint or nothing is learned."""
+    if not model.endpoint:
+        return None
+    try:
+        s = modelfacts.summary(modelfacts.scope(model))
+    except (OSError, ValueError):
+        return None
+    w = s.error_n_ctx or s.stated_context_window
+    return w if isinstance(w, int) and w > 0 else None
+
+
 def _claude_code_args(model: Model, req: Request, permission_mode: str, extra_settings: dict | None = None) -> list[str]:
     """Flags shared by a headless call and an interactive session in a pane."""
     cmd = ["--strict-mcp-config"]
@@ -817,10 +831,12 @@ def _claude_code_args(model: Model, req: Request, permission_mode: str, extra_se
         cmd += ["--tools", tools, "--allowedTools", tools]
     for d in req.add_dirs:
         cmd += ["--add-dir", str(d)]
+    window = _learned_window(model)
+    extra = ({"autoCompactWindow": window} if window else {}) | (extra_settings or {})
     if req.access in ("edit", "probe"):
-        cmd += ["--settings", json.dumps({**sandbox_settings(req), **(extra_settings or {})})]
+        cmd += ["--settings", json.dumps({**sandbox_settings(req), **extra})]
     elif req.access == "read":
-        cmd += ["--settings", json.dumps({**read_settings(req), **(extra_settings or {})})]
+        cmd += ["--settings", json.dumps({**read_settings(req), **extra})]
     if model.model_id and not model.endpoint:
         cmd += ["--model", model.model_id]
     if req.resume:
