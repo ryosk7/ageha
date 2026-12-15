@@ -186,6 +186,26 @@ def cmd_env(argv: list[str]) -> int:
     return 0 if all(envcheck.classify(r) == "ok" for r in results) else 1
 
 
+def cmd_browser(argv: list[str]) -> int:
+    """`ageha browser serve [--out DIR]` (agentkit/browser.py; roadmap environment/S6, D-0067): exec the dev server
+    and the headless MCP server in a loopback-only namespace for this repository; `config`: the MCP config JSON."""
+    from agentkit import browser, gitutil
+    ap = argparse.ArgumentParser(prog="ageha browser")
+    ap.add_argument("action", choices=["serve", "config"])
+    ap.add_argument("--out", type=Path)
+    args = ap.parse_args(argv)
+    if args.action == "config":
+        command = str(Path(__file__).resolve().parent.parent / "bin" / "ageha")
+        print(json.dumps({"mcpServers": {"playwright": {"command": command, "args": ["browser", "serve"]}}}))
+        return 0
+    repo = gitutil.toplevel(Path.cwd())
+    out = (args.out or store.ROOT / "browser" / f"{repo.name}-{time.strftime('%Y%m%d-%H%M%S')}").resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    a = browser.argv(repo, out)
+    os.execvp(a[0], a)
+    return 1  # not reached
+
+
 def cmd_hr(argv: list[str]) -> int:
     """HR (agentkit/hr.py; roadmap team/S4): the missed-findings table and the proposals it argues for."""
     from agentkit import hr
@@ -693,6 +713,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_learn(rest)
     if cmd == "env":
         return cmd_env(rest)
+    if cmd == "browser":
+        return cmd_browser(rest)
     if cmd == "hr":
         return cmd_hr(rest)
     if cmd == "merged":

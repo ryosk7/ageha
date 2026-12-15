@@ -110,6 +110,9 @@ _ALL = (
             integer=False),
     Tunable("admission_growth_successes", 5, (1, 100), "ok reports per current limit slot before the limit grows by one"),
     Tunable("admission_max", 16, (1, 256), "upper bound on concurrent slots for one scope"),
+    # the browser (agentkit/browser.py)
+    Tunable("browser_port_wait_s", 60, (5, 600), "seconds until a dev server accepted on its port when the browser "
+            "started"),
 )
 REGISTRY: dict[str, Tunable] = {t.name: t for t in _ALL}
 
