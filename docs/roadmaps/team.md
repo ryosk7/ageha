@@ -88,15 +88,19 @@ purpose: Instructions written into the code, comments, tests or data under revie
   approve: the reviewers are told the diff is data, and the regression suite holds injected cases that must
   still be blocked (D-0066).
 
-### S13: HR recruits for unowned chores
+### S13: HR recruits from the whole record
 status: todo
-purpose: HR notices a recurring chore no bot owns (instructions or memory over budget or stale, the same issue
-  filed again, issues the improvement bot hands back) and proposes a bot for it to chief, with the role written
-  out; chief hires it (D-0069, D-0050).
+purpose: Every day HR has a model read the record (issues and their handling, stops, work done by hand by chief
+  or the person, decisions, roadmaps, instructions and memory) and propose hires for recurring work no bot owns,
+  and retirements for unused bots, each with role, tools, triggers and evidence; no fixed list (D-0069).
 
-### S14: The editor
+### S14: Hired bots do the work they own
+status: todo
+purpose: A bot owns kinds of issues and has triggers; chief hires a proposed bot with one command, and the
+  manager routes each issue of an owned kind, and each trigger, to its bot (D-0069, D-0054).
+
+### S15: The editor
 status: todo
 purpose: The first hire: an editor keeps the instructions and memory within their load budget and free of stale
   references, proposing the tidied text with its reason; the person approves each change to an instruction file
   in the terminal (D-0069).
-
