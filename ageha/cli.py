@@ -9,6 +9,8 @@
                                move the tunables with the measurements of 14 days (--dry-run: compute and print,
                                learn nothing; --history: every learned change with its evidence; --revert: move
                                NAME back to its value before its last change, held for 14 days)
+  ageha improve [--dry-run]    the improvement bot works the oldest open issue: the architect drafts one small spec,
+                               checked and queued (--dry-run: take, comment and queue nothing)
   ageha manager [--dry-run] [--json]  recheck merges that failed because main moved, resume transient stops once,
                                report the rest to chief's inbox (--dry-run: start and write nothing)
   ageha watch [ID [--feed]] [--once]  the agents at work (keys: Enter details, t tab, p pane, i instruct the
@@ -159,6 +161,21 @@ def cmd_learn(argv: list[str]) -> int:
             return 1
     for line in lines:
         print(line)
+    return 0
+
+
+def cmd_improve(argv: list[str]) -> int:
+    """The improvement bot (agentkit/improve.py; roadmap team/S9): one open issue, one line of outcome."""
+    from agentkit import gitutil, improve
+    ap = argparse.ArgumentParser(prog="ageha improve")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        repo = gitutil.toplevel(Path.cwd())
+    except gitutil.GitError:
+        print("ageha improve: run it inside a git repository (the drafted spec is queued there)", file=sys.stderr)
+        return 2
+    print(improve.run(repo, time.time(), dry_run=args.dry_run))
     return 0
 
 
@@ -621,6 +638,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_merged(rest)
     if cmd == "revert":
         return cmd_revert(rest)
+    if cmd == "improve":
+        return cmd_improve(rest)
     if cmd == "manager":
         return cmd_manager(rest)
     if cmd == "flow":
