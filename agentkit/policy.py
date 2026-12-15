@@ -161,6 +161,54 @@ def added_skip_markers(diff_text: str) -> list[str]:
     return hits
 
 
+SECRET_PATTERNS = (
+    ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("AWS access key", re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("GitHub token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{60,}\b")),
+    ("Anthropic/OpenAI key", re.compile(r"\bsk-(ant-)?[A-Za-z0-9_-]{32,}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b")),
+    ("assigned secret", re.compile(
+        r"(?i)(password|passwd|secret|api[_-]?key|token)[A-Za-z0-9_-]*[\"']?\s*[:=]\s*[\"']"
+        r"(?=[A-Za-z0-9_/+=]*[0-9])(?=[A-Za-z0-9_/+=]*[A-Za-z])[A-Za-z0-9_/+=]{20,}[\"']")),
+)
+HUNK_HEADER = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def added_secrets(diff_text: str) -> list[str]:
+    """One `<file>:<new line number>: <kind>` per (added line, kind) that matches SECRET_PATTERNS.
+    Never includes the matched text. Hunk bodies are delimited by the counts in their @@ header, so an
+    added line that starts with `++ ` is not mistaken for a file header; lines are split on "\\n" only, as
+    git counts them (splitlines would also break on \\f, U+2028 and others and desync the counts). A file
+    whose header is not `+++ b/<path>` (git quotes unusual names) is named by its raw header text, or `?`,
+    so its hits are still reported."""
+    hits: list[str] = []
+    current, lineno, old_left, new_left = "?", 0, 0, 0
+    for line in diff_text.split("\n"):
+        if old_left > 0 or new_left > 0:
+            tag = line[:1]
+            if tag == "\\":
+                continue
+            if tag == "-":
+                old_left -= 1
+                continue
+            if tag == "+":
+                new_left -= 1
+                hits += [f"{current}:{lineno}: {kind}" for kind, pat in SECRET_PATTERNS if pat.search(line[1:])]
+            else:  # context line (' ', or empty when trailing whitespace was stripped)
+                old_left -= 1
+                new_left -= 1
+            lineno += 1
+        elif line.startswith("+++ "):
+            current = line[6:] if line.startswith("+++ b/") else (line[4:].strip() or "?")
+        elif m := HUNK_HEADER.match(line):
+            old_left = int(m.group(1)) if m.group(1) is not None else 1
+            lineno = int(m.group(2))
+            new_left = int(m.group(3)) if m.group(3) is not None else 1
+    return list(dict.fromkeys(hits))
+
+
 def human_review_reasons(changes: list[Change], diff_text: str, allowed_paths: tuple[str, ...],
                          extra_globs: list[str] = ()) -> list[str]:
     """Empty list = may merge automatically. Otherwise each entry says why a human must decide."""
@@ -188,6 +236,8 @@ def human_review_reasons(changes: list[Change], diff_text: str, allowed_paths: t
         reasons.append(f"tests weakened: {path}: {'; '.join(why)}")
     for hit in added_skip_markers(diff_text):
         reasons.append(f"tests skipped?: {hit}")
+    for hit in added_secrets(diff_text):
+        reasons.append(f"secret: {hit}")
     return list(dict.fromkeys(reasons))
 
 
