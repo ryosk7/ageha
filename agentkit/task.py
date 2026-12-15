@@ -28,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import admission, agents, codepack, config, decide, decisions, human, injection, modelfacts, mutation,prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
+from . import admission, agents, codepack, config, decide, decisions, deps, human, injection, modelfacts, mutation,prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -814,7 +814,7 @@ def _round_start(t: Task, spec: Spec, repo: Path, scratch: Path, models: dict[st
     """The round loop's pre-loop setup (pipeline-graph/S2): the first prompt and the round counter."""
     wt = Path(t.worktree)
     decision_ids = tuple(t.context["decisions"])
-    base_prompt = agents.brief_section(brief) + context + spec.visible
+    base_prompt = agents.brief_section(brief) + context + spec.visible + (deps.BRIEF if deps.commands(wt) else "")
     if resume_from:
         base_prompt += ("\n\nRESUMED TASK: the repository already contains your earlier work on this spec (an earlier "
                         "run stopped: " + (resume_from.stop_reason or "stopped") + "). The spec above may have been "
@@ -867,6 +867,7 @@ def _round_redesigned(state: RoundState, reason: str, issues: list[dict],
 
 def _round_continue_on(state: RoundState, new: Spec, reason: str) -> str:
     state.base_prompt = agents.brief_section(state.brief) + state.context + new.visible + (
+        deps.BRIEF if deps.commands(state.wt) else "") + (
         "\n\nReviewer advice (optional, do not widen scope):\n" + "\n".join("- " + a for a in state.t.contract["advice"])
         if state.t.contract["advice"] else "")
     note = (f"THE SPEC WAS AMENDED (revision {state.t.context['revision']}) to answer the {reason} stop. The repository "
@@ -984,12 +985,40 @@ def _advised_implement(state: RoundState, m: registry.Model, mentor: registry.Mo
     return agents.implement(m, state.wt, again, log, resume=None, pane=pane)
 
 
+def _round_deps(state: RoundState) -> verify.Result | None:
+    """Install the dependencies from the lockfiles when the dependency files changed since the last clean install
+    (environment/S5): fixed commands, outside the sandbox, never chosen by the model. The failure, or None."""
+    if not deps.commands(state.wt):  # no lockfile: nothing to install, nothing to remember
+        return None
+    fp = deps.fingerprint(state.wt)
+    if fp == state.t.context.get("deps_fingerprint"):
+        return None
+    result, skipped = deps.install(state.wt, dict(os.environ), state.t.base_sha,
+                                     bool(state.t.context.get("implemented")))
+    if result is not None:
+        events.append(state.t.id, "dependencies_installed", round=state.n, ok=result.ok, label=result.label,
+                      summary=result.summary)
+        _say(f"round {state.n}: dependencies: `{result.label}` ({result.summary})")
+    if skipped:
+        events.append(state.t.id, "dependencies_skipped", round=state.n, skipped=skipped)
+    if (result is None or result.ok) and not skipped:
+        state.t.context["deps_fingerprint"] = fp  # a frozen install leaves the dependency files as they were
+        state.t.save()
+    return result if result is not None and not result.ok else None
+
+
 def _round_implement(state: RoundState) -> RoundEnd | None:
     """The round's implementation (pipeline-graph/S2); ends the round on a consult or the budget."""
     state.n += 1
     revision = state.t.context.get("revision", 1)
     state.rnd = {"round": state.n, "revision": revision}
     state.t.rounds.append(state.rnd)
+    # a failure here is logged; npm runs again before verification and reports it there, bundler does not (it
+    # never runs after an implement call), so a failed bundle install stays a dependencies_installed event
+    _round_deps(state)
+    # persisted before the model gets any turn: bundler never runs once an implement call has started (deps)
+    state.t.context["implemented"] = True
+    state.t.save()
     _step(state.t, "implement", f"round {state.n}: implementing ({state.cast.implementer.name})...", round=state.n,
           who=[state.cast.implementer.name])
     with tracing.phase(f"round {state.n}: implement", "agent", input=_traced_prompt(state),
@@ -1068,8 +1097,10 @@ def _round_verify(state: RoundState) -> RoundEnd | None:
     the round on a verify failure or an acceptance failure."""
     _step(state.t, "verify", f"round {state.n}: verifying", round=state.n)
     with tracing.phase(f"round {state.n}: verify", "tool", **tracing.metadata(round=state.n)):
-        state.v = verify.run(state.wt)
-        fixed = None if state.v.ok or state.t.context.get("environment_repaired") else verify.repair(state.wt, state.v)
+        failed_deps = _round_deps(state)
+        state.v = failed_deps or verify.run(state.wt)
+        fixed = (None if failed_deps or state.v.ok or state.t.context.get("environment_repaired")
+                 else verify.repair(state.wt, state.v))
         if fixed is not None:  # once per task: a deterministic repair either works or is not the cause
             state.t.context["environment_repaired"] = True
             events.append(state.t.id, "environment_repaired", round=state.n, command=fixed.label, ok=fixed.ok,
