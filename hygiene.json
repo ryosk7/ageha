@@ -72,7 +72,8 @@
       "hygiene",
       "optimize",
       "queue",
-      "priority"
+      "priority",
+      "hr"
     ]
   },
   "retired": {
