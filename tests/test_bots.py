@@ -278,3 +278,38 @@ class AllTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnsAndTriggersTest(Base):
+    META = {"name": "editor", "title": "Editor", "role": "custom"}
+
+    def test_g1_valid_owns_and_triggers_load(self):
+        self.write_bot("editor", {**self.META, "owns": ["load_budget", "memory_tidy"],
+                                  "triggers": ["daily", "weekly", "event:load_budget"]})
+        b = bots.load("editor")
+        self.assertEqual(b.owns, ("load_budget", "memory_tidy"))
+        self.assertEqual(b.triggers, ("daily", "weekly", "event:load_budget"))
+
+    def test_g1_without_them_the_tuples_are_empty(self):
+        self.write_bot("editor", self.META)
+        b = bots.load("editor")
+        self.assertEqual((b.owns, b.triggers), ((), ()))
+
+    def test_g1_bad_values_name_the_key(self):
+        cases = [("owns", "load_budget"), ("owns", ["Bad-Kind"]), ("owns", [1]), ("owns", ["a" * 33]),
+                 ("triggers", "daily"), ("triggers", ["hourly"]), ("triggers", ["event:"]),
+                 ("triggers", ["event:Bad"]), ("triggers", [None])]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                f = self.write_bot("editor", {**self.META, key: value})
+                with self.assertRaises(bots.BotError) as ctx:
+                    bots.load("editor")
+                self.assertIn(str(f), str(ctx.exception))
+                self.assertIn(key, str(ctx.exception))
+
+    def test_owner_is_the_first_bot_by_name_owning_the_kind(self):
+        self.write_bot("beta", {"name": "beta", "title": "B", "role": "custom", "owns": ["chore"]})
+        self.write_bot("alpha", {"name": "alpha", "title": "A", "role": "custom", "owns": ["chore", "other"]})
+        self.assertEqual(bots.owner("chore").name, "alpha")
+        self.assertEqual(bots.owner("other").name, "alpha")
+        self.assertIsNone(bots.owner("nobody"))
