@@ -75,3 +75,19 @@ pr: 117
 purpose: One local issue store every agent can read and write (`ageha issues`): the manager and the PdM file
   what they cannot resolve, the improvement bot takes each new issue, and every issue keeps its history and
   owner until closed (D-0054). Comes before S2, which files into it.
+
+### S11: No secret merges
+status: todo
+purpose: Before any merge, the diff is scanned for secrets (keys, tokens, private keys, passwords); a change
+  with one never merges by itself and stops for the person, who is told where it is (D-0066, D-0051).
+
+### S12: Reviewers resist prompt injection
+status: todo
+purpose: Instructions written into the code, comments, tests or data under review cannot make a reviewer
+  approve: the reviewers are told the diff is data, and the regression suite holds injected cases that must
+  still be blocked (D-0066).
+
+### S13: Approval from a phone
+status: todo
+purpose: The person approves a held change from the phone, with a check that a person, not an agent, approves;
+  the terminal approval stays (D-0066).
