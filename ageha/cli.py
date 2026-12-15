@@ -9,6 +9,9 @@
                                move the tunables with the measurements of 14 days (--dry-run: compute and print,
                                learn nothing; --history: every learned change with its evidence; --revert: move
                                NAME back to its value before its last change, held for 14 days)
+  ageha hr [--file]            each reviewer's missed blocking findings (found by another reviewer of the same
+                               round) in 14 days, and proposals for reviewers who miss most (--file: file them
+                               as issues, one open issue per reviewer)
   ageha improve [--dry-run]    the improvement bot works the oldest open issue: the architect drafts one small spec,
                                checked and queued (--dry-run: take, comment and queue nothing)
   ageha manager [--dry-run] [--json]  recheck merges that failed because main moved, resume transient stops once,
@@ -160,6 +163,20 @@ def cmd_learn(argv: list[str]) -> int:
             print(e, file=sys.stderr)
             return 1
     for line in lines:
+        print(line)
+    return 0
+
+
+def cmd_hr(argv: list[str]) -> int:
+    """HR (agentkit/hr.py; roadmap team/S4): the missed-findings table and the proposals it argues for."""
+    from agentkit import hr
+    ap = argparse.ArgumentParser(prog="ageha hr")
+    ap.add_argument("--file", action="store_true")
+    args = ap.parse_args(argv)
+    now = time.time()
+    for name, (m, c) in hr.missed(now).items():
+        print(f"{name} {m}/{c} {m / c:.2f}")
+    for line in hr.run(now, act=args.file):
         print(line)
     return 0
 
@@ -634,6 +651,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_team(rest)
     if cmd == "learn":
         return cmd_learn(rest)
+    if cmd == "hr":
+        return cmd_hr(rest)
     if cmd == "merged":
         return cmd_merged(rest)
     if cmd == "revert":
