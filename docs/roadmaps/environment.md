@@ -5,27 +5,32 @@ goal: Any repository the person develops with ageha works in the implementer's s
 ## Steps
 
 ### S1: The sandbox is checked before any task
-status: todo
+status: done
+pr: 127
 purpose: `ageha env check` runs the toolchain, git and the verify command inside the exact sandbox the
   implementer gets, in the repository at hand, and says what fails and why.
 
 ### S2: The toolchain is detected
-status: todo
+status: done
+pr: 128
 purpose: The tools the repository uses (version files, the executables actually resolved for ruby, node, python,
   go, rust and the like) are found, made readable in the sandbox and put on its PATH; no fixed list of homes.
 
 ### S3: git works in any worktree layout
-status: todo
+status: done
+pr: 126
 purpose: A worktree of a bare repository (or any linked worktree) can run git status, diff and log in the
   sandbox: its git common directory is readable, its own admin directory writable.
 
 ### S4: The OS sandbox is the boundary
-status: todo
+status: done
+pr: 129
 purpose: The per-command allow list goes; any command runs inside the sandbox, which alone limits what it may
   read, write and reach. Dangerous operations stay denied.
 
 ### S5: Dependencies come from the lockfiles, outside the sandbox
-status: todo
+status: done
+pr: 131
 purpose: Before implementing, and when a round changes a lockfile, fixed commands for the repository's package
   managers (bundle install, npm ci and the like) run outside the sandbox with network; the model never fetches.
 
