@@ -9,7 +9,9 @@
                                move the tunables with the measurements of 14 days (--dry-run: compute and print,
                                learn nothing; --history: every learned change with its evidence; --revert: move
                                NAME back to its value before its last change, held for 14 days)
-  ageha hr [--file]            each reviewer's missed blocking findings (found by another reviewer of the same
+  ageha env check [--verify]   run git, the toolchain (and with --verify the verify command) in the implementer's
+                               sandbox, in a temporary worktree of this repository: one line per command and why not
+  ageha hr [--file]          each reviewer's missed blocking findings (found by another reviewer of the same
                                round) in 14 days, and proposals for reviewers who miss most (--file: file them
                                as issues, one open issue per reviewer)
   ageha improve [--dry-run]    the improvement bot works the oldest open issue: the architect drafts one small spec,
@@ -165,6 +167,22 @@ def cmd_learn(argv: list[str]) -> int:
     for line in lines:
         print(line)
     return 0
+
+
+def cmd_env(argv: list[str]) -> int:
+    """`ageha env check` (agentkit/envcheck.py; roadmap environment/S1, D-0067): the probes run in the
+    implementer's sandbox, one classified line each; exit 1 when any is not ok."""
+    from agentkit import envcheck, gitutil
+    ap = argparse.ArgumentParser(prog="ageha env")
+    ap.add_argument("action", choices=["check"])
+    ap.add_argument("--verify", action="store_true", help="also run the verify command")
+    args = ap.parse_args(argv)
+    repo = gitutil.toplevel(Path.cwd())
+    implementer = task._available_cast().implementer
+    results = envcheck.check(repo, implementer, store.ROOT / "envcheck", with_verify=args.verify)
+    for line in envcheck.lines(results):
+        print(line)
+    return 0 if all(envcheck.classify(r) == "ok" for r in results) else 1
 
 
 def cmd_hr(argv: list[str]) -> int:
@@ -651,6 +669,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_team(rest)
     if cmd == "learn":
         return cmd_learn(rest)
+    if cmd == "env":
+        return cmd_env(rest)
     if cmd == "hr":
         return cmd_hr(rest)
     if cmd == "merged":
