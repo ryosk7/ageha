@@ -5,7 +5,8 @@ with an empty app config of the harness's own (git-ignored files such as .bundle
 `git status`); npm only with the base commit's package-lock.json and .npmrc (or the lock `resolve` produced) and
 with lifecycle scripts off. Frozen installs never write a lockfile, so an install leaves no tracked change.
 Upgrades the implementer asks for (REQUEST) are resolved in a clean checkout of the base commit: bundler there only
-with the base Gemfile and tree, npm only with registry ranges of names the base already has."""
+with the base Gemfile and tree (plus the gem lines this module builds from validated names, versions and groups, and
+minus the single plain lines of removed gems), npm only with registry ranges of names the base already has."""
 from __future__ import annotations
 
 import hashlib
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 from . import gitutil, toolchain, tunables
 from .verify import Result
@@ -29,8 +31,11 @@ PLAYWRIGHT = ("node_modules/.bin/playwright", "install", "chromium")
 PLAYWRIGHT_PACKAGES = ("node_modules/playwright", "node_modules/@playwright/test")
 
 REQUEST = ".ageha/deps-request.json"
-RESOLVED = ("Gemfile.lock", "package-lock.json", REQUEST)  # the files `resolve` may change in the worktree
+RESOLVED = ("Gemfile", "Gemfile.lock", "package-lock.json", REQUEST)  # the files `resolve` may change in the worktree
 GEM_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+GEM_VERSION = re.compile(r"(=|>=|~>) ?[0-9]+(\.[0-9A-Za-z]+){0,4}")  # always fullmatch: no trailing newline
+GEM_GROUPS = ("default", "development", "test")
+ADDED = "# added by ageha (dependency request)"
 # a registry range or tag: no URL, git, file or alias; no leading "." (npm reads ".", "..", "./x" as a directory)
 NPM_RANGE = re.compile(r"(?!\.)[0-9A-Za-z.^~<>=|*+ -]{1,64}")
 NPM_FIELDS = ("dependencies", "devDependencies", "optionalDependencies", "overrides")
@@ -41,7 +46,14 @@ BRIEF = ("\n\nDependencies are installed for you from the base commit's Gemfile.
          '{"bundler": ["gem", ...], "npm": true} (both keys optional): gem names already in Gemfile.lock, and/or '
          '"npm": true after changing version ranges of existing entries in package.json dependencies, '
          "devDependencies, optionalDependencies or overrides; the harness resolves the lockfiles before "
-         "verification. If the spec needs a new dependency, end with a consult of kind `missing-info`.")
+         'verification. To add or remove gems, "bundler" may be an object instead, e.g. {"bundler": {"update": '
+         '["rails"], "add": [{"name": "capybara-playwright-driver", "version": "~> 0.5", "group": "test"}], '
+         '"remove": ["selenium-webdriver"]}} (group: default, development or test; a removed gem must be declared on '
+         "one plain line of the Gemfile); the harness writes the Gemfile and Gemfile.lock. Every request starts "
+         "again from the base commit's Gemfile, so repeat earlier add and remove items in a later request; a request "
+         "with gems in it also puts back the base Gemfile with only its own changes. Adding or removing a "
+         "dependency waits for the person at merge. For a new npm package, end with a consult of kind "
+         "`missing-info`.")
 
 IMPLEMENTED = ("the implementer has run in this task (the Gemfile is Ruby and git-ignored files such as "
                ".bundle/config may have been written)")
@@ -100,24 +112,83 @@ def _base_gems(root: Path, base_sha: str) -> set[str]:
     return {m.group(1) for m in re.finditer(r"^ {4}([^ (]+) \(", lock, re.M)}
 
 
-def read_request(root: Path, base_sha: str) -> tuple[list[str], bool, list[str]]:
-    """REQUEST in `root`: (the gems to upgrade: valid names in the base Gemfile.lock; whether npm is asked for;
-    the ignored items, named)."""
+class Gems(NamedTuple):
+    """The validated bundler part of REQUEST."""
+    update: list[str]  # names in the base Gemfile.lock
+    add: list[tuple[str, str, str]]  # (name, version, group), each validated; names not in the base Gemfile.lock
+    remove: list[str]  # names declared on exactly one plain line of the base Gemfile
+
+    def __bool__(self) -> bool:
+        return bool(self.update or self.add or self.remove)
+
+
+def _gem_lines(gemfile: str, name: str) -> list[int]:
+    """The indices of the lines of `gemfile` that declare `name` (outside a comment)."""
+    pat = re.compile(r"\s*gem\s+[\"']" + re.escape(name) + r"[\"'][^#]*")
+    return [i for i, line in enumerate(gemfile.split("\n")) if pat.fullmatch(line)]
+
+
+def _removable(gemfile: str, name: str) -> bool:
+    """`name` is declared on exactly one line, and that line opens no block and continues on no next line."""
+    lines = _gem_lines(gemfile, name)
+    if len(lines) != 1:
+        return False
+    text = gemfile.split("\n")[lines[0]].rstrip()
+    return not (re.search(r"\bdo(\s*\|[^|]*\|)?$", text) or text.endswith((",", "\\")))
+
+
+def _gemfile(gemfile: str, gems: Gems) -> str:
+    """`gemfile` without the removed gems' lines and with one built line per added gem."""
+    drop = {i for name in gems.remove for i in _gem_lines(gemfile, name)}
+    out = "\n".join(line for i, line in enumerate(gemfile.split("\n")) if i not in drop)
+    if gems.add:
+        out = (out if out.endswith("\n") or not out else out + "\n") + ADDED + "\n"
+        for name, version, group in gems.add:
+            out += f'gem "{name}", "{version}"' + ("" if group == "default" else f", group: :{group}") + "\n"
+    return out
+
+
+def _bundler_request(value, known: set[str], gemfile: str | None) -> tuple[Gems, list[str]]:
+    if not isinstance(value, dict):
+        value = {"update": value if isinstance(value, list) else [value]}
+    gems, ignored = Gems([], [], []), [f"bundler: {k!r}" for k in value if k not in ("update", "add", "remove")]
+    for name in value.get("update", []) if isinstance(value.get("update", []), list) else [value["update"]]:
+        if isinstance(name, str) and GEM_NAME.fullmatch(name) and name in known:
+            gems.update.append(name)
+        else:
+            ignored.append(f"gem {name!r}: not a gem in the base Gemfile.lock")
+    for item in value.get("add", []) if isinstance(value.get("add", []), list) else [value["add"]]:
+        name, version, group = (item.get(k) for k in ("name", "version", "group")) if isinstance(item, dict) \
+            else (None, None, None)
+        if not (gemfile is not None and isinstance(name, str) and GEM_NAME.fullmatch(name) and name not in known
+                and not _gem_lines(gemfile, name)
+                and isinstance(version, str) and GEM_VERSION.fullmatch(version) and group in GEM_GROUPS):
+            ignored.append(f"add {item!r}: needs a Gemfile in the base commit, a gem name in neither it nor its "
+                           f"lock, a version (=, >= or ~>) and a group in {', '.join(GEM_GROUPS)}")
+        elif name not in {a[0] for a in gems.add}:
+            gems.add.append((name, version, group))
+    for name in value.get("remove", []) if isinstance(value.get("remove", []), list) else [value["remove"]]:
+        if isinstance(name, str) and GEM_NAME.fullmatch(name) and _removable(gemfile or "", name):
+            if name not in gems.remove:
+                gems.remove.append(name)
+        else:
+            ignored.append(f"remove {name!r}: not a gem on exactly one plain line of the base Gemfile")
+    return gems._replace(update=list(dict.fromkeys(gems.update))), ignored
+
+
+def read_request(root: Path, base_sha: str) -> tuple[Gems, bool, list[str]]:
+    """REQUEST in `root`: (the validated gem changes; whether npm is asked for; the ignored items, named)."""
     try:
         req = json.loads((root / REQUEST).read_text())
     except (OSError, ValueError):
         req = None
     if not isinstance(req, dict):
-        return [], False, [f"{REQUEST}: not a JSON object"]
-    gems, ignored, known = [], [], _base_gems(root, base_sha)
-    names = req.get("bundler", [])
-    for name in names if isinstance(names, list) else [names]:
-        if isinstance(name, str) and GEM_NAME.fullmatch(name) and name in known:
-            gems.append(name)
-        else:
-            ignored.append(f"gem {name!r}: not a gem in the base Gemfile.lock")
+        return Gems([], [], []), False, [f"{REQUEST}: not a JSON object"]
+    data = _at_base(root, base_sha, "Gemfile")
+    gemfile = data.decode(errors="replace") if data is not None else None
+    gems, ignored = _bundler_request(req.get("bundler", []), _base_gems(root, base_sha), gemfile)
     ignored += [f"{REQUEST}: {k!r}" for k in req if k not in ("bundler", "npm")]
-    return list(dict.fromkeys(gems)), req.get("npm") is True, ignored
+    return gems, req.get("npm") is True, ignored
 
 
 def _json(data: bytes | None) -> dict | None:
@@ -164,8 +235,8 @@ def _env(root: Path, env: dict) -> dict:
 
 
 def resolve(root: Path, env: dict, base_sha: str) -> tuple[Result | None, str | None]:
-    """The upgrades REQUEST in `root` asks for, resolved in a temp checkout of the base commit outside any sandbox
-    and with network, and the new lockfiles copied into `root`: (None, None) when there is no REQUEST; else (the
+    """The changes REQUEST in `root` asks for, resolved in a temp checkout of the base commit outside any sandbox
+    and with network, and the new lockfiles (and the Gemfile bundler used) copied into `root`: (None, None) when there is no REQUEST; else (the
     first failure with nothing copied, or ok naming what was ignored; the sha256 of the package-lock.json
     copied, or None). REQUEST is deleted either way: a failed request is not retried unless written again."""
     if not (root / REQUEST).is_file():
@@ -185,9 +256,14 @@ def resolve(root: Path, env: dict, base_sha: str) -> tuple[Result | None, str | 
                 base_env = _env(co, env)
                 base_env.pop("BUNDLE_FROZEN", None)
                 if gems:
+                    if gems.add or gems.remove:
+                        (co / "Gemfile").write_text(_gemfile((co / "Gemfile").read_text(), gems))
+                    names = [*gems.update, *(a[0] for a in gems.add)]
+                    lock_argv = ("bundle", "lock", "--update", *names, "--conservative") if gems.update \
+                        else ("bundle", "lock")
                     with tempfile.TemporaryDirectory(prefix="ageha-bundle-") as app_config:
                         benv = {**base_env, "BUNDLE_GEMFILE": str(co / "Gemfile"), "BUNDLE_APP_CONFIG": app_config}
-                        for argv, e in ((("bundle", "lock", "--update", *gems, "--conservative"), benv),
+                        for argv, e in ((lock_argv, benv),
                                         (BUNDLE, {**benv, "BUNDLE_FROZEN": "true"})):
                             r = _run(argv, co, e)
                             if not r.ok:
@@ -203,7 +279,8 @@ def resolve(root: Path, env: dict, base_sha: str) -> tuple[Result | None, str | 
                     if not r.ok:
                         return r, None
                     ran.append(r.label)
-                if gems:
+                if gems:  # the pair bundler used: the base Gemfile (with the request's own lines) and its lock
+                    shutil.copyfile(co / "Gemfile", root / "Gemfile")
                     shutil.copyfile(co / "Gemfile.lock", root / "Gemfile.lock")
                 if accepted:
                     shutil.copyfile(co / "package-lock.json", root / "package-lock.json")

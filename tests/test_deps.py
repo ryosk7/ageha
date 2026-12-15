@@ -256,6 +256,112 @@ class DepsTest(unittest.TestCase):
         self.assertEqual((self.repo / "Gemfile.lock").read_text(), self.GEMS["Gemfile.lock"])
         self.assert_checkout_gone(logged(self.log))
 
+    RAILS_GEMFILE = ('source "https://rubygems.org"\ngem "rails", "~> 7.0"\n\ngroup :test do\n'
+                     '  gem "capybara"\n  gem "selenium-webdriver"\nend\n')
+    RAILS_LOCK = "GEM\n  specs:\n    capybara (3.0.0)\n    rails (7.0.0)\n    selenium-webdriver (4.0.0)\n"
+
+    def commit_rails(self, gemfile=RAILS_GEMFILE):
+        return self.commit({".gitignore": "/.bundle\n", "Gemfile": gemfile, "Gemfile.lock": self.RAILS_LOCK})
+
+    def test_g1_g5_a_gem_is_added_and_an_indented_one_removed_in_the_base_checkout(self):
+        base = self.commit_rails()
+        self.env["DEPS_PEEK"] = "Gemfile"
+        result, lock = self.resolve(base, {"bundler": {
+            "add": [{"name": "capybara-playwright-driver", "version": "~> 0.5", "group": "test"}],
+            "remove": ["selenium-webdriver"]}})
+        self.assertTrue(result.ok, result)
+        self.assertIsNone(lock)
+        self.assertEqual(result.summary, "ok")
+        self.assertEqual(result.label, "bundle lock, bundle install")
+        calls = logged(self.log)
+        self.assertEqual([c["argv"] for c in calls], [["bundle", "lock"], ["bundle", "install"]])
+        self.assertEqual([c["frozen"] for c in calls], [None, "true"])
+        expected = ('source "https://rubygems.org"\ngem "rails", "~> 7.0"\n\ngroup :test do\n  gem "capybara"\nend\n'
+                    '# added by ageha (dependency request)\n'
+                    'gem "capybara-playwright-driver", "~> 0.5", group: :test\n')
+        for c in calls:
+            self.assertNotEqual(Path(c["cwd"]).resolve(), self.repo.resolve())
+            self.assertEqual(Path(c["gemfile"]), Path(c["cwd"]) / "Gemfile")
+            self.assertEqual(c["peek"], expected)
+        self.assertEqual((self.repo / "Gemfile").read_text(), expected)
+        self.assertEqual((self.repo / "Gemfile.lock").read_text(), self.RAILS_LOCK + "# locked\n")
+        self.assertIn("Gemfile", deps.RESOLVED)
+        self.assert_checkout_gone(calls)
+        # G3/G5: the gems were installed by the frozen install above; a later round's install runs no bundler,
+        # whatever the Gemfile holds (the implementer may edit it afterwards)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "resolved")
+        self.assertEqual(self.install(base, implemented=True), (None, [f"bundle install: {deps.IMPLEMENTED}"]))
+        (self.repo / "Gemfile").write_text("system('evil')\n")
+        self.assertEqual(self.install(base, implemented=True), (None, [f"bundle install: {deps.IMPLEMENTED}"]))
+        self.assertEqual(len(logged(self.log)), 2)
+
+    def test_an_add_with_updates_locks_the_update_and_added_names_and_default_has_no_group(self):
+        base = self.commit_rails()
+        self.env["DEPS_PEEK"] = "Gemfile"
+        result, _ = self.resolve(base, {"bundler": {"update": ["rails"],
+                                                    "add": [{"name": "puma", "version": ">= 6.0", "group": "default"},
+                                                            {"name": "puma", "version": "= 1", "group": "test"}]}})
+        self.assertTrue(result.ok, result)
+        calls = logged(self.log)
+        self.assertEqual(calls[0]["argv"], ["bundle", "lock", "--update", "rails", "puma", "--conservative"])
+        self.assertTrue(calls[0]["peek"].endswith('# added by ageha (dependency request)\ngem "puma", ">= 6.0"\n'))
+
+    def test_g2_invalid_adds_and_removes_are_ignored_and_named_and_never_reach_the_gemfile(self):
+        gemfile = (self.RAILS_GEMFILE + 'gem "pg" do\nend\ngem "redis",\n  "~> 5"\ngem "bootsnap", \\\n  require: false\n'
+                   'gem "rack"\ngem "rack"\n')
+        base = self.commit_rails(gemfile)
+        self.env["DEPS_PEEK"] = "Gemfile"
+        bad = [{"name": "x", "version": '1.0"; system("x")', "group": "test"},
+               {"name": "x", "version": "~> 1.0\n", "group": "test"},
+               {"name": "x", "version": "~> 1.0", "group": "production"},
+               {"name": "x", "version": "~> 1.0"},
+               {"name": "rails", "version": "~> 8.0", "group": "default"},
+               {"name": "x;y", "version": "~> 1.0", "group": "test"},
+               "x"]
+        result, _ = self.resolve(base, {"bundler": {"add": bad, "remove": ["pg", "redis", "bootsnap", "rack", "nope", 3],
+                                                    "pin": ["x"]}})
+        self.assertEqual((result.ok, result.label), (True, "dependency request"))
+        for item in ("system", "production", "'rails'", "x;y", "'pg'", "'redis'", "'bootsnap'", "'rack'", "'nope'",
+                     "remove 3", "'pin'"):
+            self.assertIn(item, result.summary)
+        self.assertEqual(logged(self.log), [])
+        self.assertEqual((self.repo / "Gemfile").read_text(), gemfile)
+        # one valid item among them: the Gemfile gets only that, built from the validated fields
+        result, _ = self.resolve(base, {"bundler": {"add": [*bad, {"name": "x", "version": "~> 1.0", "group": "test",
+                                                                    "extra": "system('y')"}]}})
+        self.assertTrue(result.ok, result)
+        seen = logged(self.log)[0]["peek"]
+        self.assertEqual(seen, gemfile + '# added by ageha (dependency request)\ngem "x", "~> 1.0", group: :test\n')
+
+    def test_an_added_gem_goes_on_its_own_lines_after_a_gemfile_without_a_final_newline(self):
+        base = self.commit_rails(self.RAILS_GEMFILE.rstrip("\n"))
+        self.env["DEPS_PEEK"] = "Gemfile"
+        result, _ = self.resolve(base, {"bundler": {
+            "add": [{"name": "capybara-playwright-driver", "version": "~> 0.5", "group": "test"}]}})
+        self.assertTrue(result.ok, result)
+        self.assertEqual(logged(self.log)[0]["peek"], self.RAILS_GEMFILE + '# added by ageha (dependency request)\n'
+                         'gem "capybara-playwright-driver", "~> 0.5", group: :test\n')
+
+    def test_a_block_with_parameters_is_not_removable_and_a_declared_gem_not_addable(self):
+        gemfile = self.RAILS_GEMFILE + 'gem "pg", group: :test do |g|\nend\ngem "wdm", platforms: :windows\n'
+        base = self.commit_rails(gemfile)
+        result, _ = self.resolve(base, {"bundler": {
+            "remove": ["pg"], "add": [{"name": "wdm", "version": "~> 0.1", "group": "default"}]}})
+        self.assertEqual((result.ok, result.label), (True, "dependency request"))
+        self.assertIn("remove 'pg'", result.summary)
+        self.assertIn("'wdm'", result.summary)
+        self.assertEqual(logged(self.log), [])
+        self.assertEqual((self.repo / "Gemfile").read_text(), gemfile)
+
+    def test_an_update_only_request_puts_back_the_base_gemfile_it_locked(self):
+        base = self.commit_rails()
+        (self.repo / "Gemfile").write_text("system('evil')\n")
+        result, _ = self.resolve(base, {"bundler": {"update": ["rails"]}})
+        self.assertTrue(result.ok, result)
+        self.assertEqual(logged(self.log)[0]["argv"], ["bundle", "lock", "--update", "rails", "--conservative"])
+        self.assertEqual((self.repo / "Gemfile").read_text(), self.RAILS_GEMFILE)
+
     def test_g3_g7_npm_sees_only_registry_ranges_of_names_the_base_has(self):
         pkg = {"name": "app", "scripts": {"test": "jest"},
                "dependencies": {"a": "^1.0.0", "u": "^1.0.0", "g": "^1.0.0", "f": "^1.0.0", "n": "^1.0.0"},
