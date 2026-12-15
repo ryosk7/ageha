@@ -102,6 +102,11 @@ class EnvCheckTest(unittest.TestCase):
             ({"exit_code": 0, "output": "fine"}, "ok"),
             ({"exit_code": None, "output": "Permission to use Bash has been denied."}, "denied"),
             ({"exit_code": None, "output": "This command is not allowed"}, "denied"),
+            # Claude Code's refusal words, with a null or a non-zero exit, in any case (environment/S4)
+            ({"exit_code": None, "output": "This command requires approval"}, "denied"),
+            ({"exit_code": 1, "output": "This command REQUIRES APPROVAL"}, "denied"),
+            # denied comes before not found when both texts are present
+            ({"exit_code": 127, "output": "command not found; this command requires approval"}, "denied"),
             ({"exit_code": 127, "output": ""}, "not found"),
             ({"exit_code": 1, "output": "bash: bin/rails: No such file or directory"}, "not found"),
             ({"exit_code": 1, "output": "mkdir: Operation not permitted"}, "sandbox"),

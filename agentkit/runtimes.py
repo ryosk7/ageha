@@ -692,21 +692,19 @@ def _run_admitted(model: Model, cmd: list[str], req: Request, env: dict, parser_
 
 # ---------------------------------------------------------------- claude-code
 
-# Explicit permissions for "edit", so a call never depends on a config dir's interactive defaultMode. The
-# implementer works in an isolated worktree; these run the project's own build and test tooling, which is as
-# powerful as `make verify` itself.
+# Explicit permissions for "edit", so a call never depends on a config dir's interactive defaultMode. Bash has no
+# prefix: any command runs, and the OS sandbox (sandbox_settings: no network, writes only in the working and added
+# dirs) alone limits what it reads, writes and reaches (D-0067, environment/S4). EDIT_DENIED is what stays refused
+# even inside the sandbox: pushing or rewiring remotes and git config, credentials, privilege and remote shells.
 # --strict-mcp-config: pipeline calls use no MCP servers; loading the user's MCP tool definitions cost ~78k extra
 # tokens per request (measured 2026-12-09: 86k -> 8k context, $0.35 -> $0.03 for a trivial reviewer call).
 # --tools: only the tools the access level needs; the full tool set is ~12k tokens of prefill per request on a
 # self-hosted server (measured 2026-12-09: 20k -> 8k context, ~13s -> ~5s for a trivial call).
 EDIT_TOOLS = "Read,Edit,Write,Glob,Grep,Bash,Skill"
-EDIT_ALLOWED = (
-    "Read", "Edit", "Write", "Glob", "Grep",
-    "Bash(make *)", "Bash(npm run *)", "Bash(npm test*)", "Bash(npx *)", "Bash(node *)",
-    "Bash(python3 *)", "Bash(python *)", "Bash(pytest*)", "Bash(go test*)", "Bash(go build*)", "Bash(go vet*)",
-    "Bash(cargo test*)", "Bash(cargo build*)", "Bash(cargo check*)",
-    "Bash(ls*)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)", "Bash(grep *)", "Bash(rg *)",
-    "Bash(find *)", "Bash(git status*)", "Bash(git diff*)", "Bash(git log*)", "Bash(git show*)",
+EDIT_ALLOWED = ("Read", "Edit", "Write", "Glob", "Grep", "Bash")
+EDIT_DENIED = (
+    "Bash(git push*)", "Bash(git remote*)", "Bash(git config*)", "Bash(git credential*)",
+    "Bash(sudo*)", "Bash(su *)", "Bash(ssh *)", "Bash(scp *)",
 )
 ACCESS_TOOLS = {"read": "Read,Grep,Glob", "probe": "Bash,Read,Grep,Glob"}
 
@@ -763,6 +761,8 @@ def sandbox_settings(req: Request) -> dict:
     added directories and a linked worktree's own git admin dir, no reads under $HOME except those, the
     toolchains, the git common dir (so git status/diff/log run in any worktree, _git_dirs) and the LangGraph
     venv (read only, so `make verify` runs its python). failIfUnavailable: no sandbox, no run (the default would run unconfined).
+    This sandbox is the boundary for Bash (autoAllowBashIfSandboxed): any command runs in it unasked, and only
+    EDIT_DENIED stays refused.
     The Read/Edit tools are outside the sandbox: they may read only the working directories (by default they
     read anywhere, checked 2026-12-10), with deny rules for credentials and config besides. Why: the
     implementer runs arbitrary commands (python3, make) chosen by a model that reads untrusted text (specs,
@@ -776,7 +776,7 @@ def sandbox_settings(req: Request) -> dict:
         filesystem["allowWrite"] = git_write
     return {
         "sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
-                    "network": {"allowedDomains": []}, "filesystem": filesystem},
+                    "autoAllowBashIfSandboxed": True, "network": {"allowedDomains": []}, "filesystem": filesystem},
         "permissions": {"blockReadsOutsideWorkingDirectories": True,
                         "deny": [f"{tool}({p})" for p in SECRET_PATHS for tool in ("Read", "Edit")]},
     }
@@ -860,7 +860,8 @@ def _claude_code_args(model: Model, req: Request, permission_mode: str, extra_se
     if req.system:
         cmd += ["--append-system-prompt", req.system]
     if req.access == "edit":
-        cmd += ["--tools", EDIT_TOOLS, "--permission-mode", permission_mode, "--allowedTools", ",".join(EDIT_ALLOWED)]
+        cmd += ["--tools", EDIT_TOOLS, "--permission-mode", permission_mode, "--allowedTools", ",".join(EDIT_ALLOWED),
+                "--disallowedTools", ",".join(EDIT_DENIED)]
     else:
         tools = ACCESS_TOOLS[req.access] + (",WebSearch" if req.web else "")
         cmd += ["--tools", tools, "--allowedTools", tools]
@@ -928,7 +929,8 @@ def claude_code(model: Model, req: Request) -> Reply:
 
 def claude_code_pane(model: Model, req: Request) -> Reply:
     """The implementer as an interactive session in a pane (agentkit/panes.py): same tools, permissions and
-    sandbox as headless, but anything outside the allow list is refused without asking (dontAsk)."""
+    sandbox as headless: any command runs inside the OS sandbox, which is the boundary; EDIT_DENIED (and any
+    tool not allowed) is refused without asking (dontAsk)."""
     assert req.pane is not None
     done = req.log.with_suffix(".stop.json")
     req.log.parent.mkdir(parents=True, exist_ok=True)

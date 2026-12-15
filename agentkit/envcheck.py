@@ -81,12 +81,17 @@ def check(repo: Path, model, log_dir: Path, with_verify: bool = False) -> list[d
 
 
 def classify(result: dict) -> str:
-    """The first rule that matches, in this order: ok, denied, not found, sandbox, failed."""
+    """The first rule that matches, in this order: ok, denied, not found, sandbox, failed.
+
+    denied: a null exit (the tool refused) with a refusal word, or any non-zero or null exit whose output says
+    "requires approval" (the words of Claude Code's refusal), in any case."""
     code, text = result.get("exit_code"), str(result.get("output", ""))
     low = text.lower()
     if code == 0:
         return "ok"
     if code is None and any(w in low for w in ("permission", "denied", "not allowed")):
+        return "denied"
+    if "requires approval" in low:
         return "denied"
     if code == 127 or "command not found" in low or "no such file" in low:
         return "not found"
