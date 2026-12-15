@@ -769,7 +769,9 @@ def sandbox_settings(req: Request) -> dict:
     code, issue content); one injected instruction could otherwise read keys and send them anywhere
     (2026-12-10 survey: Claude Code, Codex, Copilot all confine their agents)."""
     git_read, git_write = _git_dirs(req.cwd)
-    allow = [str(req.cwd), *map(str, req.add_dirs), *TOOLCHAIN_READ, *git_read, *_venv_read_paths(),
+    # Playwright's browsers, installed outside the sandbox from the lockfile (agentkit/deps.py)
+    browsers = ["~/.cache/ms-playwright"] if (Path.home() / ".cache/ms-playwright").is_dir() else []
+    allow = [str(req.cwd), *map(str, req.add_dirs), *TOOLCHAIN_READ, *browsers, *git_read, *_venv_read_paths(),
              *toolchain.detect(req.cwd, dict(os.environ)).read]
     filesystem: dict = {"denyRead": ["~/"], "allowRead": list(dict.fromkeys(allow))}
     if git_write:

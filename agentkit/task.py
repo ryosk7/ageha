@@ -985,16 +985,48 @@ def _advised_implement(state: RoundState, m: registry.Model, mentor: registry.Mo
     return agents.implement(m, state.wt, again, log, resume=None, pane=pane)
 
 
+def _commit_resolved(state: RoundState) -> None:
+    """Commit what deps.resolve changed (only its files) and move the round's head and tree onto that commit."""
+    paths = [p for p in deps.RESOLVED if (state.wt / p).exists() or gitutil.git(state.wt, "ls-files", "--", p)]
+    if not paths:
+        return
+    gitutil.git(state.wt, "add", "-A", "--", *paths)
+    if gitutil.git(state.wt, "diff", "--cached", "--name-only") == "":
+        return
+    gitutil.git(state.wt, *gitutil.identity_args(state.wt), "commit", "-q", "--no-verify", "-m",
+                gitutil.with_trailer(f"agent-task {state.t.id} round {state.n}: resolved dependency request"))
+    if "head" in state.rnd:
+        state.rnd["head"] = gitutil.rev(state.wt, "HEAD")
+        state.rnd["tree"] = gitutil.git(state.wt, "rev-parse", "HEAD^{tree}")
+        state.t.save()
+
+
 def _round_deps(state: RoundState) -> verify.Result | None:
     """Install the dependencies from the lockfiles when the dependency files changed since the last clean install
-    (environment/S5): fixed commands, outside the sandbox, never chosen by the model. The failure, or None."""
+    (environment/S5): fixed commands, outside the sandbox, never chosen by the model. First the upgrades the
+    implementer asked for (deps.REQUEST), resolved in a checkout of the base commit: the new lockfiles then change
+    the fingerprint. The new lockfiles and the deletion of REQUEST are committed at once, so what is verified,
+    reviewed and merged is the round's commit. The failure, or None."""
+    if (state.wt / deps.REQUEST).is_file():
+        resolved, npm_lock = deps.resolve(state.wt, dict(os.environ), state.t.base_sha)
+        assert resolved is not None
+        _commit_resolved(state)
+        events.append(state.t.id, "dependencies_installed", round=state.n, ok=resolved.ok, label=resolved.label,
+                      summary=resolved.summary, request=True)
+        _say(f"round {state.n}: dependency request: `{resolved.label}` ({resolved.summary})")
+        if not resolved.ok:
+            return resolved
+        if npm_lock is not None:
+            state.t.context["deps_npm_lock"] = npm_lock
+            state.t.save()
     if not deps.commands(state.wt):  # no lockfile: nothing to install, nothing to remember
         return None
     fp = deps.fingerprint(state.wt)
     if fp == state.t.context.get("deps_fingerprint"):
         return None
     result, skipped = deps.install(state.wt, dict(os.environ), state.t.base_sha,
-                                     bool(state.t.context.get("implemented")))
+                                     bool(state.t.context.get("implemented")),
+                                     npm_lock=state.t.context.get("deps_npm_lock"))
     if result is not None:
         events.append(state.t.id, "dependencies_installed", round=state.n, ok=result.ok, label=result.label,
                       summary=result.summary)
