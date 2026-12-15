@@ -313,3 +313,22 @@ class OwnsAndTriggersTest(Base):
         self.assertEqual(bots.owner("chore").name, "alpha")
         self.assertEqual(bots.owner("other").name, "alpha")
         self.assertIsNone(bots.owner("nobody"))
+
+
+class InputsTest(Base):
+    META = {"name": "editor", "title": "Editor", "role": "custom"}
+
+    def test_g2_inputs_load_and_default_to_none(self):
+        self.write_bot("editor", {**self.META, "inputs": ["hygiene", "issues", "roadmap", "record"]})
+        self.assertEqual(bots.load("editor").inputs, ("hygiene", "issues", "roadmap", "record"))
+        self.write_bot("editor", self.META)
+        self.assertEqual(bots.load("editor").inputs, ())
+
+    def test_g2_unknown_input_names_the_key(self):
+        for value in (["home"], "hygiene", [None]):
+            with self.subTest(value=value):
+                f = self.write_bot("editor", {**self.META, "inputs": value})
+                with self.assertRaises(bots.BotError) as ctx:
+                    bots.load("editor")
+                self.assertIn(str(f), str(ctx.exception))
+                self.assertIn("inputs", str(ctx.exception))

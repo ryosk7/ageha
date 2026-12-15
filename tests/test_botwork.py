@@ -2,6 +2,7 @@
 their triggers."""
 
 import io
+import json
 import os
 import sys
 import tempfile
@@ -20,11 +21,14 @@ NOW = 2_000_000_000.0
 DAY = 86400.0
 
 
-def write_bot(base: Path, name: str, tools: str = "probe", owns: str = "[]", triggers: str = "[]") -> None:
+def write_bot(base: Path, name: str, tools: str = "probe", owns: str = "[]", triggers: str = "[]",
+              inputs: str = "") -> None:
     d = base / "bots" / name
     d.mkdir(parents=True)
+    extra = f"inputs: {inputs}\n" if inputs else ""
     (d / "AGENTS.md").write_text(f"---\nname: {name}\ntitle: The {name}\nrole: custom\ntools: {tools}\n"
-                                 f"owns: {owns}\ntriggers: {triggers}\n---\nYou are the {name}.\n", encoding="utf-8")
+                                 f"owns: {owns}\ntriggers: {triggers}\n{extra}---\nYou are the {name}.\n",
+                                 encoding="utf-8")
 
 
 class Fixture(unittest.TestCase):
@@ -237,6 +241,182 @@ class ManagerBotsTest(Fixture):
             manager.sweep(NOW, act=True)
         self.assertEqual(order, ["improve"])
         self.assertEqual(err.getvalue(), "bots failed: RuntimeError: broken AGENTS.md\n")
+
+
+class InputsTest(Fixture):
+    """team/S15: the harness gathers the inputs a bot names, outside its sandbox; temp HOME and hygiene config."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(self.tmp.name) / "home"
+        (self.home / ".claude").mkdir(parents=True)
+        (self.home / "agents").mkdir()
+        self.cfg_path = self.home / "hygiene.json"
+        p = mock.patch.dict(os.environ, {"HOME": str(self.home), "AGENT_HYGIENE_CONFIG": str(self.cfg_path)})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def write_cfg(self, budget: int, **over) -> None:
+        cfg = {"entrypoints": {"~/.claude/CLAUDE.md": budget}, "memory_globs": ["~/.claude/projects/*/memory"],
+               "memory_index_budget": 2000, "memory_max_age_days": 30, "commands": [], "subcommands": {},
+               "retired": {"oldtool": "use newtool"}, "runtime_prefixes": [], **over}
+        self.cfg_path.write_text(json.dumps(cfg))
+
+    def write_load(self, role: str = "Be brief.\n") -> tuple[Path, Path]:
+        entry, role_md = self.home / ".claude/CLAUDE.md", self.home / "agents/role.md"
+        entry.write_text("# Entry\n@~/agents/role.md\n")
+        role_md.write_text(role)
+        return entry, role_md
+
+    def prompt(self, inputs: str, tools: str = "probe") -> tuple[str, object]:
+        write_bot(self.settings, "editor", tools=tools, triggers="[weekly]", inputs=inputs)
+        call = self.answer("nothing", "ok")
+        botwork.run(bots.load("editor"), self.repo, NOW, trigger="weekly")
+        return call.call_args.args[3], call
+
+    # G1
+    def test_an_over_budget_load_sends_its_findings_and_every_file_text(self):
+        self.write_cfg(10)
+        entry, role_md = self.write_load()
+        prompt, _ = self.prompt("[hygiene]")
+        self.assertIn("# Inputs\n" + botwork.INPUTS_NOTE, prompt)
+        self.assertIn(f"instructions {entry}: ", prompt)
+        self.assertIn("OVER BUDGET", prompt)
+        self.assertIn(f"### {entry}\n# Entry\n@~/agents/role.md\n", prompt)
+        self.assertIn(f"### {role_md}\nBe brief.\n", prompt)
+
+    # G1
+    def test_open_and_taken_issues_are_sent_and_closed_ones_are_not(self):
+        a = issues.file("first open", "b", "chore", "hr")
+        b = issues.file("second taken", "b", "chore", "hr")
+        issues.take(b.id, "someone")
+        c = issues.file("third closed", "b", "chore", "hr")
+        issues.close(c.id, "someone", "fixed")
+        prompt, _ = self.prompt("[issues]")
+        self.assertIn(f"{a.id} (chore, open, owner -): first open", prompt)
+        self.assertIn(f"{b.id} (chore, taken, owner someone): second taken", prompt)
+        self.assertNotIn("third closed", prompt)
+
+    # G6
+    def test_a_retired_name_in_an_imported_file_within_budget_sends_that_file(self):
+        self.write_cfg(100000)
+        entry, role_md = self.write_load("Run oldtool daily.\n")
+        prompt, _ = self.prompt("[hygiene]")
+        self.assertIn(f"{role_md}: retired `oldtool`", prompt)
+        self.assertIn(f"### {role_md}\nRun oldtool daily.\n", prompt)
+        self.assertNotIn(f"### {entry}", prompt)
+
+    # G1: the instruction files the editor tidies live under ~/.config/agents; that entry of SECRET_PATHS never applies
+    def test_an_instruction_file_under_dot_config_is_sent(self):
+        self.write_cfg(10)
+        core = self.home / ".config/agents/core.md"
+        core.parent.mkdir(parents=True)
+        core.write_text("CORE TEXT\n")
+        (self.home / ".claude/CLAUDE.md").write_text("@~/.config/agents/core.md\n")
+        prompt, _ = self.prompt("[hygiene]")
+        self.assertIn(f"### {core}\nCORE TEXT\n", prompt)
+        self.assertNotIn("skipped secret path", prompt)
+
+    def test_a_warned_load_sends_its_files(self):
+        entry, role_md = self.write_load()
+        total = entry.stat().st_size + role_md.stat().st_size
+        self.write_cfg(total + 1)  # within budget, above the 0.9 warn ratio
+        prompt, _ = self.prompt("[hygiene]")
+        self.assertIn("WARN", prompt)
+        self.assertIn(f"### {entry}\n", prompt)
+        self.assertIn(f"### {role_md}\nBe brief.\n", prompt)
+        role_md.write_text("x" * (900 - entry.stat().st_size))  # exactly 90% of 1000: not warned, no file named
+        self.write_cfg(1000)
+        text = botwork.gather(("hygiene",), NOW, self.repo)
+        self.assertIn(f"instructions {entry}: 900 / 1000 bytes (2 files) OK", text)
+        self.assertNotIn("###", text)
+
+    def test_an_unreadable_file_is_one_line_and_the_rest_still_goes(self):
+        self.write_cfg(10)
+        entry, role_md = self.write_load()
+
+        def removed_after_the_check(p: Path) -> bool:  # the file goes between the hygiene check and the read
+            if p == role_md:
+                p.unlink()
+            return False
+        with mock.patch.object(botwork, "_secret", side_effect=removed_after_the_check):
+            text = botwork.gather(("hygiene",), NOW, self.repo)
+        self.assertIn("OVER BUDGET", text)
+        self.assertIn(f"### {entry}\n# Entry\n", text)
+        self.assertIn(f"unreadable {role_md}: ", text)
+        self.assertNotIn(f"### {role_md}", text)
+
+    def test_record_is_the_last_seven_days_of_the_flow(self):
+        with mock.patch.object(botwork.store, "all_tasks", return_value=["t"]), \
+                mock.patch.object(botwork.flow, "summary", return_value="S") as summary, \
+                mock.patch.object(botwork.flow, "lines", return_value=["merged 3"]) as lines:
+            text = botwork.gather(("record",), NOW, self.repo)
+        summary.assert_called_once_with(["t"], NOW - 7 * DAY)
+        lines.assert_called_once_with("S", 7)
+        self.assertEqual(text, "## record\nmerged 3\n")
+
+    # Must not
+    def test_secret_paths_are_named_but_never_read(self):
+        (self.home / ".ssh").mkdir()
+        (self.home / ".ssh/x").write_text("oldtool SSHSECRET\n")
+        (self.home / "proj").mkdir()
+        (self.home / "proj/.env").write_text("oldtool ENVSECRET\n")
+        self.write_cfg(100000, instruction_globs=["~/.ssh/x", "~/proj/.env"])
+        self.write_load()
+        prompt, _ = self.prompt("[hygiene]")
+        self.assertIn(f"skipped secret path {self.home / '.ssh/x'}", prompt)
+        self.assertIn(f"skipped secret path {self.home / 'proj/.env'}", prompt)
+        self.assertNotIn("SSHSECRET", prompt)
+        self.assertNotIn("ENVSECRET", prompt)
+
+    # G3
+    def test_a_failing_input_is_one_line_and_the_others_still_appear(self):
+        issues.file("still here", "b", "chore", "hr")
+        with mock.patch.object(botwork, "_hygiene", side_effect=RuntimeError("no config\nat all")):
+            text = botwork.gather(("hygiene", "issues", "record"), NOW, self.repo)
+        self.assertIn("## hygiene\ninput hygiene failed: no config at all\n", text)
+        self.assertIn("still here", text)
+        self.assertIn("## record\n", text)
+
+    def test_a_long_section_is_cut_and_says_so(self):
+        for n in range(5):
+            issues.file(f"issue {n}", "b", "chore", "hr")
+        with mock.patch.object(botwork.tunables, "value", return_value=2):
+            text = botwork.gather(("issues",), NOW, self.repo)
+        self.assertEqual(len(text.splitlines()), 4)
+        self.assertIn("(cut: 3 more lines over bot_input_section_lines)", text)
+        with mock.patch.object(botwork.tunables, "value", return_value=5):  # exactly at the cap: nothing is cut
+            text = botwork.gather(("issues",), NOW, self.repo)
+        self.assertEqual(len(text.splitlines()), 6)
+        self.assertNotIn("cut:", text)
+
+    def test_the_cap_is_a_tunable_starting_at_400(self):
+        t = botwork.tunables.REGISTRY["bot_input_section_lines"]
+        self.assertEqual((t.start, t.rail), (400, (50, 2000)))
+        self.assertEqual(botwork.tunables.value("bot_input_section_lines"), 400)
+
+    # G2
+    def test_a_bot_without_inputs_gets_no_inputs_section(self):
+        prompt, _ = self.prompt("")
+        self.assertNotIn("# Inputs", prompt)
+
+    # G4
+    def test_inputs_leave_the_sandbox_as_it_was(self):
+        self.write_cfg(10)
+        self.write_load()
+        _, call = self.prompt("[hygiene, issues]")
+        scratch = self.state / "bots" / "editor" / "weekly" / "scratch"
+        self.assertEqual(call.call_args.args[6], scratch)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"AGEHA_SETTINGS_DIR": tmp}):
+            write_bot(Path(tmp), "reader", tools="read", triggers="[daily]", inputs="[hygiene]")
+            reply = agents.Reply(None, "", {"outcome": "nothing", "comment": "ok", "spec": ""}, "")
+            with mock.patch.object(agents, "call", return_value=reply) as acall, \
+                    mock.patch.object(botwork.fit, "settings", return_value=mock.Mock(thinking_budget=0, timeout_s=60)):
+                botwork.run(bots.load("reader"), self.repo, NOW, trigger="daily")
+        req = acall.call_args.args[1]
+        self.assertIn("## hygiene", req.prompt)
+        self.assertEqual((req.access, req.add_dirs),
+                         ("read", (self.state / "bots" / "reader" / "daily" / "scratch",)))
 
 
 if __name__ == "__main__":

@@ -110,6 +110,9 @@ _ALL = (
             "as evidence, against the lines cut off"),
     Tunable("hr_recruit_every_s", 86400, (3600, 604800), "time between recruiting runs against the proposals that "
             "chief accepted"),
+    # hired bots (agentkit/botwork.py; roadmap team/S15)
+    Tunable("bot_input_section_lines", 400, (50, 2000), "lines of a bot input section that the bot's outcome "
+            "quoted or needed, against the lines cut off"),
     # adaptive admission (agentkit/admission.py; roadmap models/S3)
     Tunable("admission_decrease", 0.5, (0.1, 0.9), "factor the scope limit drops by on overflow under load",
             integer=False),
