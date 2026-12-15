@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import agents, fit, flow, hr, issues, queue, spec as specmod, store, task
+from . import agents, bots, fit, flow, hr, issues, queue, spec as specmod, store, task
 
 WHO = "improve"
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["decision", "spec", "reason"],
@@ -27,17 +27,23 @@ Answer decision "none" with a reason instead when the issue needs the person's d
 """
 
 
-def _prompt(issue: issues.Issue, now: float) -> str:
+def issue_text(issue: issues.Issue) -> str:
+    """The issue as a prompt section: id, kind, filer, title, body and history."""
     history = "\n".join(f"- {h.get('who')} {h.get('what')}: {h.get('text', '')}" for h in issue.history)
+    return (f"# Issue {issue.id} ({issue.kind}, filed by {issue.filed_by})\n"
+            f"Title: {issue.title}\n\n{issue.body}\n\nHistory:\n{history}\n")
+
+
+def _prompt(issue: issues.Issue, now: float) -> str:
     record = "\n".join(flow.lines(flow.summary(store.all_tasks(), now - 7 * 86400), 7))
-    return (f"{INSTRUCTION}\n# Issue {issue.id} ({issue.kind}, filed by {issue.filed_by})\n"
-            f"Title: {issue.title}\n\n{issue.body}\n\nHistory:\n{history}\n\n# The record, last 7 days\n{record}\n")
+    return f"{INSTRUCTION}\n{issue_text(issue)}\n# The record, last 7 days\n{record}\n"
 
 
 def run(repo: Path, now: float, dry_run: bool = False) -> str:
-    """Work the oldest open issue that is not an HR proposal (those are chief's); one line of outcome. A dry run
-    takes, comments and queues nothing."""
-    open_ = [i for i in issues.all("open") if i.kind not in hr.PROPOSAL_KINDS]
+    """Work the oldest open issue that is neither an HR proposal (those are chief's) nor of a kind a bot owns (those
+    are the bot's, agentkit/botwork.py); one line of outcome. A dry run takes, comments and queues nothing."""
+    owned = {k for b in bots.all() for k in b.owns}
+    open_ = [i for i in issues.all("open") if i.kind not in hr.PROPOSAL_KINDS and i.kind not in owned]
     if not open_:
         return "no open issue"
     issue = open_[0]
@@ -65,17 +71,22 @@ def run(repo: Path, now: float, dry_run: bool = False) -> str:
         issues.take(issue.id, WHO)
     if answer.get("decision") != "spec":
         return done(f"none: {issues.one_line(str(answer.get('reason', '')))}")
-    text = str(answer.get("spec", ""))
+    return done(queue_drafted(str(answer.get("spec", "")), work, repo, dry_run))
+
+
+def queue_drafted(text: str, work: Path, repo: Path, dry_run: bool) -> str:
+    """Check a drafted spec (it parses, has no `acceptance`, fits one task), write it to work/spec.md and queue it
+    for `repo`; one line of outcome. A dry run queues nothing."""
     try:
         drafted = specmod.parse(text)
     except specmod.SpecError as e:
-        return done(f"drafted spec does not parse: {issues.one_line(str(e))}")
+        return f"drafted spec does not parse: {issues.one_line(str(e))}"
     if drafted.acceptance:
-        return done(REFUSED_ACCEPTANCE)
+        return REFUSED_ACCEPTANCE
     try:
         task.check_size(drafted, "")
     except SystemExit as e:
-        return done(issues.one_line(str(e)))
+        return issues.one_line(str(e))
     path = work / "spec.md"
     tmp = work / ".spec.md.tmp"
     tmp.write_text(text, encoding="utf-8")
@@ -85,5 +96,5 @@ def run(repo: Path, now: float, dry_run: bool = False) -> str:
     try:
         entry = queue.add(path, repo)
     except queue.QueueError as e:
-        return done(f"not queued: {issues.one_line(str(e))}")
-    return done(f"queued {entry['id']}: {drafted.title}")
+        return f"not queued: {issues.one_line(str(e))}"
+    return f"queued {entry['id']}: {drafted.title}"

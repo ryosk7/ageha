@@ -21,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import deadlines, events, gitutil, hr, improve, issues, learners, queue, rexui, store, task, tunables
+from . import bots, botwork, deadlines, events, gitutil, hr, improve, issues, learners, queue, rexui, store, task, tunables
 from .store import Status, Task
 
 RECHECK_MARKS = ("Base branch was modified", "fails on the rebased code")
@@ -178,6 +178,7 @@ def sweep(now: float, act: bool) -> list[dict]:
         out.append({"task": t.short, "action": action, "why": why})
     if act:
         _learn(now)
+        _bots(now)
         _improve(now)
         _recruit(now)
     return out
@@ -194,6 +195,33 @@ def _improvement_in_flight() -> bool:
         if e["state"] == "started" and store.load(e["task"]).status is Status.RUNNING:
             return True
     return False
+
+
+def _bots(now: float) -> None:
+    """Each hired bot runs at most once per sweep (team/S14, D-0069): on its oldest open issue of a kind it owns,
+    else on its first due `daily` or `weekly` trigger (`event:` triggers are not run here). Each run's line goes to
+    stderr; a failure is one line and the next bot runs. The checkout is looked up only when some bot has work."""
+    try:
+        hired = bots.all()
+        open_ = issues.all("open") if hired else []
+    except Exception as e:  # noqa: BLE001 - the bots' failure must not stop the sweep
+        print(f"bots failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return
+    repo = None
+    for bot in hired:
+        try:
+            issue = next((i for i in open_ if i.kind in bot.owns), None)
+            trigger = "" if issue else next(
+                (t for t in bot.triggers if t in botwork.EVERY_S and botwork.due(bot, t, now)), "")
+            if issue is None and not trigger:
+                continue
+            repo = repo or gitutil.toplevel(Path(__file__).resolve().parent)
+            line = botwork.run(bot, repo, now, issue=issue, trigger=trigger)
+        # SystemExit too: the casting code (registry, fit.NoModel) reports a bad overlay by raising it
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - one bot's failure must not stop the others
+            print(f"bot {bot.name} failed: {type(e).__name__}: {e}", file=sys.stderr)
+            continue
+        print(f"bot {bot.name}: {line}", file=sys.stderr)
 
 
 def _improve(now: float) -> None:
