@@ -16,7 +16,8 @@ When the text is too long, the unbuilt decisions of ageha's own ledger are given
 anything is cut.
 
 chief's own record (roadmap team/S5: specs sent back, too big, multi-stage; agentkit/events.py chief_record) comes
-right after the rules whenever a count is not zero, and is never cut.
+right after the rules whenever a count is not zero, and is never cut. So does the count of changes merged without
+the person since they last looked (roadmap team/S6, agentkit/autorevert.py unseen); it marks nothing seen.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
@@ -80,6 +82,19 @@ def record() -> str:
             f"{r['multi_stage']}. Keep specs to one stage and within the size limits; see agent-task stats.")
 
 
+def merged() -> str:
+    """The count of changes merged without the person since they last looked, "" when none or unreadable."""
+    from agentkit import autorevert
+    try:
+        n = len(autorevert.unseen(time.time()))
+    except Exception:  # the count is a reminder: a broken state dir must not cost chief the decisions
+        return ""
+    if not n:
+        return ""
+    return (f"{n} changes merged without you since you last looked: `ageha merged` lists them, "
+            "`ageha revert ID` undoes one.")
+
+
 def notice(cwd: str) -> str:
     from agentkit import decisions, roadmap
     opens, todo, built, maps, errors = [], [], [], [], []
@@ -88,6 +103,7 @@ def notice(cwd: str) -> str:
     except Exception as e:  # the record is evidence: a broken event log must not cost chief the decisions
         head = ""
         errors.append(f"- chief's record cannot be read ({type(e).__name__}): {e}")
+    head = "\n\n".join(p for p in (head, merged()) if p)
     for label, d, personal in sources(cwd):
         try:
             entries = [e for e in decisions.load_dir(d, personal=personal) if e.status != "superseded"]

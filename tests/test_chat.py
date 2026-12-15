@@ -26,7 +26,7 @@ from test_ageha import AGEHA, AgehaFixture  # noqa: E402
 from test_chief import ChiefFixture, VALID_SPEC, _init_repo  # noqa: E402
 from test_task import fail_review  # noqa: E402
 from ageha import approval, chat, chatlog, chief, views  # noqa: E402
-from agentkit import events, human, runtimes, settings  # noqa: E402
+from agentkit import events, human, runtimes, settings, store  # noqa: E402
 
 
 def _script(*items, prompts: list[str] | None = None):
@@ -116,9 +116,11 @@ class ChatLogScreenTest(unittest.TestCase):
             "AGEHA_MODELS_OVERLAY": str(Path(self.tmp.name) / "no-overlay.json"),
         })
         self._env.start()
+        self._store_root, store.ROOT = store.ROOT, Path(self.tmp.name) / "agentkit"  # never the real task state
         self.log = chatlog.ChatLog()
 
     def tearDown(self):
+        store.ROOT = self._store_root
         self._env.stop()
         self.tmp.cleanup()
 
@@ -607,8 +609,13 @@ class ChatChiefAndRunTest(ChiefFixture):
 
     def setUp(self):
         super().setUp()
+        self._store_root, store.ROOT = store.ROOT, self.base / "agentkit"  # never the real task state
         self.repo_a = self.repo
         self.repo_b = _init_repo(self.base / "repo-b")
+
+    def tearDown(self):
+        store.ROOT = self._store_root
+        super().tearDown()
 
     def _draft_turn(self, start_dir: Path, spec_text: str = VALID_SPEC) -> str:
         n = self._calls() + 1
