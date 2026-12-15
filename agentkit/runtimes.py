@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import admission, langgraph_env, modelfacts, panes, tracing
+from . import admission, langgraph_env, modelfacts, panes, toolchain, tracing
 from .registry import Model
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -769,7 +769,8 @@ def sandbox_settings(req: Request) -> dict:
     code, issue content); one injected instruction could otherwise read keys and send them anywhere
     (2026-12-10 survey: Claude Code, Codex, Copilot all confine their agents)."""
     git_read, git_write = _git_dirs(req.cwd)
-    allow = [str(req.cwd), *map(str, req.add_dirs), *TOOLCHAIN_READ, *git_read, *_venv_read_paths()]
+    allow = [str(req.cwd), *map(str, req.add_dirs), *TOOLCHAIN_READ, *git_read, *_venv_read_paths(),
+             *toolchain.detect(req.cwd, dict(os.environ)).read]
     filesystem: dict = {"denyRead": ["~/"], "allowRead": list(dict.fromkeys(allow))}
     if git_write:
         filesystem["allowWrite"] = git_write
@@ -779,6 +780,13 @@ def sandbox_settings(req: Request) -> dict:
         "permissions": {"blockReadsOutsideWorkingDirectories": True,
                         "deny": [f"{tool}({p})" for p in SECRET_PATHS for tool in ("Read", "Edit")]},
     }
+
+
+def with_toolchain_path(env: dict, req: Request) -> dict:
+    """env with the repository's detected toolchain bins first on PATH, for a call that runs commands."""
+    if req.access in ("edit", "probe") and (bins := toolchain.detect(req.cwd, env).path):
+        env["PATH"] = os.pathsep.join((*bins, *([env["PATH"]] if env.get("PATH") else [])))
+    return env
 
 
 def read_settings(req: Request) -> dict:
@@ -881,7 +889,7 @@ def claude_code(model: Model, req: Request) -> Reply:
     if req.schema is not None:
         cmd += ["--json-schema", json.dumps(req.schema)]
     cmd += _claude_code_args(model, req, "acceptEdits")
-    env = claude_code_env(model, req.thinking_budget, child_env())
+    env = with_toolchain_path(claude_code_env(model, req.thinking_budget, child_env()), req)
     if req.access == "read":
         env.pop("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", None)
 
@@ -926,7 +934,7 @@ def claude_code_pane(model: Model, req: Request) -> Reply:
     req.log.parent.mkdir(parents=True, exist_ok=True)
     cmd = [model.command(), *_claude_code_args(model, req, "dontAsk", panes.stop_hook(done)), "--", req.prompt]
     req.log.write_text(f"$ {' '.join(cmd[:-1])} PROMPT\n--- prompt\n{req.prompt}\n--- interactive, in a Rex pane\n")
-    env = claude_code_env(model, req.thinking_budget, child_env())
+    env = with_toolchain_path(claude_code_env(model, req.thinking_budget, child_env()), req)
     sc = modelfacts.scope(model)
     orig_pane = req.pane
     open_called = False
