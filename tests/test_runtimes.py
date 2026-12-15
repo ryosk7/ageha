@@ -132,27 +132,32 @@ class SandboxReadPathsTest(unittest.TestCase):
         with_venv = self._box({"AGEHA_VENV": str(self.base / "venv")})
         without = self._box({"AGEHA_VENV": str(self.home / ".config" / "venv")})
         self.assertEqual(self._allow(with_venv), [*self._allow(without), str(self.base / "venv")])
-        self.assertEqual(self._allow(without), [str(self.wt), *runtimes.TOOLCHAIN_READ])
+        common = (self.repo / ".git").resolve()
+        self.assertEqual(self._allow(without), [str(self.wt), *runtimes.TOOLCHAIN_READ, str(common),
+                                                str(common / "worktrees" / "wt")])
         sb = with_venv["sandbox"]
         self.assertEqual(sb["filesystem"]["denyRead"], ["~/"])
         self.assertEqual(sb["network"], {"allowedDomains": []})
         self.assertEqual({k: sb[k] for k in ("enabled", "failIfUnavailable", "allowUnsandboxedCommands")},
                          {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False})
-        self.assertEqual(set(sb["filesystem"]), {"denyRead", "allowRead"})  # no write rule added
+        self.assertEqual(set(sb["filesystem"]), {"denyRead", "allowRead", "allowWrite"})
+        self.assertEqual(sb["filesystem"]["allowWrite"], [str(common / "worktrees" / "wt")])
         self.assertEqual(with_venv["permissions"], without["permissions"])
         self.assertEqual(with_venv["permissions"]["deny"],
                          [f"{t}({p})" for p in runtimes.SECRET_PATHS for t in ("Read", "Edit")])
 
-    def test_no_git_dir_or_config_becomes_readable(self):
+    def test_git_common_dir_readable_only_for_a_linked_worktree_and_never_writable(self):
         common = (self.repo / ".git").resolve()
-        gitdir = common / "worktrees" / "wt"
-        for cwd in (self.wt, self.repo):
-            for entry in self._allow(self._box({"AGEHA_VENV": str(self.base / "venv")}, cwd=cwd)):
-                if entry == str(cwd):
-                    continue
-                p = Path(entry)
-                for d in (common, gitdir, common / "config"):
-                    self.assertFalse(p == d or d.is_relative_to(p), (entry, d))
+        for entry in self._allow(self._box({"AGEHA_VENV": str(self.base / "venv")}, cwd=self.repo)):
+            if entry == str(self.repo):
+                continue
+            p = Path(entry)
+            self.assertFalse(p == common or common.is_relative_to(p), entry)  # G2: a normal clone adds nothing
+        fs = self._box({"AGEHA_VENV": str(self.base / "venv")}, cwd=self.wt)["sandbox"]["filesystem"]
+        self.assertIn(str(common), fs["allowRead"])
+        for entry in fs["allowWrite"]:
+            p = Path(entry)
+            self.assertFalse(p == common or common.is_relative_to(p), entry)
 
 
 if __name__ == "__main__":
