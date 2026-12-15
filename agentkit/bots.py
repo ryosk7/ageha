@@ -1,7 +1,7 @@
 """Bots: folders the person owns, under settings.base_dir() / "bots" / <name>/.
 
 A bot is one folder: its role written once in AGENTS.md (YAML front matter -- name, title, role,
-tools, needs, and optionally the issue kinds it owns and its triggers -- plus a Markdown body, the role's instructions) and a generated one-line CLAUDE.md
+tools, needs, and optionally the issue kinds it owns, its triggers and the inputs the harness gathers for it -- plus a Markdown body, the role's instructions) and a generated one-line CLAUDE.md
 that loads it. Codex reads AGENTS.md itself; Claude Code does not, so CLAUDE.md contains @AGENTS.md.
 `ensure_defaults` seeds the repository's bots/templates/*.md into the person's bots dir without
 ever overwriting what they wrote.
@@ -25,6 +25,7 @@ TOOLS = ("none", "read", "probe")
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
 KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 TRIGGERS = ("daily", "weekly")
+INPUTS = ("hygiene", "issues", "roadmap", "record")
 TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "bots" / "templates"
 CLAUDE_MD = "@AGENTS.md\n"
 
@@ -44,6 +45,7 @@ class Bot:
     dir: Path
     owns: tuple[str, ...] = ()
     triggers: tuple[str, ...] = ()
+    inputs: tuple[str, ...] = ()
 
 
 def _write(f: Path, text: str) -> None:
@@ -112,7 +114,7 @@ def _parse(text: str, f: Path) -> Bot:
         meta = {}
     if not isinstance(meta, dict):
         raise bad("front matter must be a mapping")
-    unknown = set(meta) - {"name", "title", "role", "tools", "needs", "owns", "triggers"}
+    unknown = set(meta) - {"name", "title", "role", "tools", "needs", "owns", "triggers", "inputs"}
     if unknown:
         raise bad(f"unknown front matter keys: {sorted(unknown, key=repr)}")  # keys may not be strings
     name = meta.get("name")
@@ -143,11 +145,15 @@ def _parse(text: str, f: Path) -> Bot:
     triggers = meta.get("triggers", [])
     if not isinstance(triggers, list) or not builtins.all(_trigger_ok(t) for t in triggers):
         raise bad(f"triggers must be a list, each one of {', '.join(TRIGGERS)} or event:<issue kind>")
+    inputs = meta.get("inputs", [])
+    if not isinstance(inputs, list) or not builtins.all(isinstance(i, str) and i in INPUTS for i in inputs):
+        raise bad(f"inputs must be a list, each one of {', '.join(INPUTS)}")
     body = text[m.end() + 4:].lstrip("\n")
     if not body.strip():
         raise bad("the body (the role's instructions) is empty")
     return Bot(name=name, title=title, role=role, tools=tools, needs=dict(needs),
-               instructions=body.strip(), dir=f.parent, owns=tuple(owns), triggers=tuple(triggers))
+               instructions=body.strip(), dir=f.parent, owns=tuple(owns), triggers=tuple(triggers),
+               inputs=tuple(dict.fromkeys(inputs)))
 
 
 def _trigger_ok(t: object) -> bool:
