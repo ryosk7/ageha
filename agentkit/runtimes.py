@@ -733,22 +733,49 @@ def _venv_read_paths() -> list[str]:
     return [str(v)]
 
 
+def _git_dirs(cwd: Path) -> tuple[list[str], list[str]]:
+    """(read, write) git directories outside `cwd` that git needs to run in `cwd` (D-0067, environment/S3).
+
+    read: the git common directory and the git dir; write: the git dir only when it differs from the common
+    dir (a linked worktree's own admin dir, where git writes index.lock and HEAD); the common dir (objects and
+    refs of every branch) is never writable. Entries inside `cwd` are dropped (already allowed). Not a git
+    repository (or no git): both empty. Runs outside the sandbox, when the settings are built."""
+    try:
+        out = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir",
+                              "--git-dir"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return [], []
+    lines = out.stdout.splitlines()
+    if out.returncode != 0 or len(lines) != 2:
+        return [], []
+    root = Path(cwd).resolve()
+    common, gitdir = (Path(line).resolve() for line in lines)
+    outside = [d for d in dict.fromkeys((common, gitdir)) if not d.is_relative_to(root)]
+    read = [str(d) for d in outside]
+    write = [str(gitdir)] if gitdir != common and gitdir in outside else []
+    return read, write
+
+
 def sandbox_settings(req: Request) -> dict:
     """Claude Code settings that confine an agent that runs commands (the implementer; a reviewer that probes).
 
-    Its commands run in an OS sandbox (bubblewrap): no network, writes only in the working directory and the
-    added directories, no reads under $HOME except those, the toolchains and the LangGraph venv (read only, so
-    `make verify` runs its python). failIfUnavailable: no sandbox, no run (the default would run unconfined).
+    Its commands run in an OS sandbox (bubblewrap): no network, writes only in the working directory, the
+    added directories and a linked worktree's own git admin dir, no reads under $HOME except those, the
+    toolchains, the git common dir (so git status/diff/log run in any worktree, _git_dirs) and the LangGraph
+    venv (read only, so `make verify` runs its python). failIfUnavailable: no sandbox, no run (the default would run unconfined).
     The Read/Edit tools are outside the sandbox: they may read only the working directories (by default they
     read anywhere, checked 2026-12-10), with deny rules for credentials and config besides. Why: the
     implementer runs arbitrary commands (python3, make) chosen by a model that reads untrusted text (specs,
     code, issue content); one injected instruction could otherwise read keys and send them anywhere
     (2026-12-10 survey: Claude Code, Codex, Copilot all confine their agents)."""
-    allow = [str(req.cwd), *map(str, req.add_dirs), *TOOLCHAIN_READ, *_venv_read_paths()]
+    git_read, git_write = _git_dirs(req.cwd)
+    allow = [str(req.cwd), *map(str, req.add_dirs), *TOOLCHAIN_READ, *git_read, *_venv_read_paths()]
+    filesystem: dict = {"denyRead": ["~/"], "allowRead": list(dict.fromkeys(allow))}
+    if git_write:
+        filesystem["allowWrite"] = git_write
     return {
         "sandbox": {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
-                    "network": {"allowedDomains": []},
-                    "filesystem": {"denyRead": ["~/"], "allowRead": list(dict.fromkeys(allow))}},
+                    "network": {"allowedDomains": []}, "filesystem": filesystem},
         "permissions": {"blockReadsOutsideWorkingDirectories": True,
                         "deny": [f"{tool}({p})" for p in SECRET_PATHS for tool in ("Read", "Edit")]},
     }
