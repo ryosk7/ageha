@@ -30,6 +30,7 @@ class ManagerTest(unittest.TestCase):
         self._env.start()
         self.popen = mock.patch.object(manager.subprocess, "Popen")
         self.started = self.popen.start()
+        self.enterContext(mock.patch.object(manager, "_bots"))
         self.enterContext(mock.patch.object(manager, "_improve"))
         self.enterContext(mock.patch.object(manager, "_recruit"))
         self.resting: dict[str, float] = {}
@@ -276,7 +277,7 @@ class RecruitHookTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(store, "ROOT", Path(tmp)), \
                 mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(Path(tmp) / "facts")}), \
-                mock.patch.object(manager, "_learn"), \
+                mock.patch.object(manager, "_learn"), mock.patch.object(manager, "_bots"), \
                 mock.patch.object(manager, "_improve", side_effect=lambda now: order.append("improve")), \
                 mock.patch.object(manager, "_recruit", side_effect=lambda now: order.append("recruit")):
             manager.sweep(NOW, act=False)

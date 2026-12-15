@@ -1,6 +1,7 @@
 """`ageha improve` (agentkit/improve.py; roadmap team/S9, D-0053, D-0054): one open issue, one drafted spec,
 checked by code and queued."""
 
+import os
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,7 @@ class Fixture(unittest.TestCase):
         self.state = Path(self.tmp.name) / "state"
         self.repo = Path(self.tmp.name) / "repo"
         for p in (mock.patch.object(store, "ROOT", self.state),
+                  mock.patch.dict(os.environ, {"AGEHA_SETTINGS_DIR": str(Path(self.tmp.name) / "settings")}),
                   mock.patch.object(task, "_available_cast",
                                     return_value=mock.Mock(architect=mock.Mock(name="architect"))),
                   mock.patch.object(queue, "add", return_value={"id": "Q-7"})):
