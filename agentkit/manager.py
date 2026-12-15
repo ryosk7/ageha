@@ -7,7 +7,8 @@ left on purpose or replaced; the boundary counts as recent), the first matching 
   resume   an error task stopped for a transient reason, with its worktree, under the resume cap counted over
            its `resumed_from` chain: `ageha resume`
   report   anything else that is neither merged, discarded nor running, and running tasks with no event for
-           too long: one inbox line per task and status (store.ROOT/manager/inbox.jsonl) for chief to route,
+           too long or past their deadline (agentkit/deadlines.py; the idle rule wins when both apply): one inbox
+           line per task and status (store.ROOT/manager/inbox.jsonl) for chief to route,
            and, unless the task waits for the person (needs_human), an issue in the shared store (D-0054)
 A start is a detached `ageha` process with a `managed` event on the task; with act False nothing is started or
 written. The manager never approves or discards.
@@ -20,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import events, gitutil, improve, issues, learners, queue, rexui, store, task, tunables
+from . import deadlines, events, gitutil, improve, issues, learners, queue, rexui, store, task, tunables
 from .store import Status, Task
 
 RECHECK_MARKS = ("Base branch was modified", "fails on the rebased code")
@@ -81,14 +82,20 @@ def _recent(t: Task, now: float) -> bool:
     return last >= now - tunables.value("manager_window_s")
 
 
-def _rule(t: Task, by_id: dict[str, Task], now: float) -> tuple[str, str] | None:
-    """(action, why) of the first rule that matches, or None (wait, or nothing to do)."""
+def _rule(t: Task, by_id: dict[str, Task], now: float,
+          times: dict[str, list[float]] | None = None) -> tuple[str, str] | None:
+    """(action, why) of the first rule that matches, or None (wait, or nothing to do). `times` are the lead times
+    of merged tasks (deadlines.lead_times); None checks no deadline."""
     if t.status in (Status.MERGED, Status.DISCARDED):
         return None
     if t.status is Status.RUNNING:
         idle = now - _last_activity(t)
         if idle > tunables.value("manager_overdue_s"):
             return "report", f"running with no event for {int(idle)}s"
+        due = deadlines.deadline(t, now, times) if times is not None else None
+        if due is not None and now > due:
+            return "report", (f"past its deadline ({int((now - due) // 60)} min over "
+                              f"{tunables.value('deadline_margin'):g} x the p90 of similar merged tasks)")
         return None
     if t.status is Status.ERROR and t.stop_reason == "rate_limited" and _rests(t, now):
         return None
@@ -132,16 +139,18 @@ def _file_issue(t: Task, why: str) -> str:
 def sweep(now: float, act: bool) -> list[dict]:
     """One dict per action (`task` short id, `action`, `why`); a report also carries its `inbox` line, which is
     appended only when the task's last inbox line has another status (or there is none) and `act` is True, and
-    then, unless the task is needs_human, the `issue` id filed for it in the shared store."""
+    then, unless the task is needs_human, the `issue` id filed for it in the shared store. Both running rules (idle,
+    deadline) report the status `running`, so a running task reported by one is not reported again by the other."""
     tasks = store.all_tasks()
     by_id = {t.id: t for t in tasks}
     superseded = task.successors(tasks)
     last_status = {d.get("task"): d.get("status") for d in inbox()}
+    times = deadlines.lead_times(now)
     starts, out = 0, []
     for t in tasks:
         if t.id in superseded or not _recent(t, now):
             continue
-        rule = _rule(t, by_id, now)
+        rule = _rule(t, by_id, now, times)
         if rule is None:
             continue
         action, why = rule

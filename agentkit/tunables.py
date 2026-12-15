@@ -98,6 +98,13 @@ _ALL = (
     Tunable("manager_starts_max", 4, (1, 8), "rechecks and resumes started per sweep against the machine's load"),
     Tunable("manager_window_s", 86400, (3600, 604800), "age of the last activity of stopped tasks that someone "
             "still picked up, against those left on purpose"),
+    # deadlines (agentkit/deadlines.py; roadmap team/S8)
+    Tunable("deadline_window_s", 1209600, (86400, 7776000), "age of the merged tasks whose lead times still "
+            "predicted the lead time of new ones"),
+    Tunable("deadline_margin", 1.5, (1.0, 4.0), "lead time of merged tasks over the p90 of their group, against "
+            "tasks reported past their deadline that still merged unchanged", integer=False),
+    Tunable("deadline_min_samples", 5, (2, 100), "merged tasks of one roadmap before its own p90 predicted lead "
+            "times better than the p90 of all tasks"),
     # adaptive admission (agentkit/admission.py; roadmap models/S3)
     Tunable("admission_decrease", 0.5, (0.1, 0.9), "factor the scope limit drops by on overflow under load",
             integer=False),
