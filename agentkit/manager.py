@@ -7,7 +7,8 @@ left on purpose or replaced; the boundary counts as recent), the first matching 
   resume   an error task stopped for a transient reason, with its worktree, under the resume cap counted over
            its `resumed_from` chain: `ageha resume`
   report   anything else that is neither merged, discarded nor running, and running tasks with no event for
-           too long: one inbox line per task and status (store.ROOT/manager/inbox.jsonl) for chief to route
+           too long: one inbox line per task and status (store.ROOT/manager/inbox.jsonl) for chief to route,
+           and, unless the task waits for the person (needs_human), an issue in the shared store (D-0054)
 A start is a detached `ageha` process with a `managed` event on the task; with act False nothing is started or
 written. The manager never approves or discards.
 """
@@ -19,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import events, learners, rexui, store, task, tunables
+from . import events, issues, learners, rexui, store, task, tunables
 from .store import Status, Task
 
 RECHECK_MARKS = ("Base branch was modified", "fails on the rebased code")
@@ -113,9 +114,25 @@ def _append_inbox(line: dict) -> None:
         f.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
+def _file_issue(t: Task, why: str) -> str:
+    """The id of the issue filed for a reported task (an open one with the same key is only seen again), or ""
+    when the store failed: one line on stderr, never retried (the inbox line still marks the status reported)."""
+    status = t.status.value + (f" ({t.stop_reason})" if t.stop_reason else "")
+    title = f"{t.short} {status}: {(t.title or '')[:80]}"
+    body = f"{(t.message or '')[:2000]}\n\n{why}"
+    kind = "task_overdue" if t.status is Status.RUNNING else "task_stopped"
+    try:
+        issue = issues.file(title, body, kind, "manager", task=t.id, key=f"task:{t.id}:{t.status.value}")
+    except Exception as e:  # noqa: BLE001 - a failure to file must not stop the sweep
+        print(f"filing an issue for {t.short} failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return ""
+    return issue.id
+
+
 def sweep(now: float, act: bool) -> list[dict]:
     """One dict per action (`task` short id, `action`, `why`); a report also carries its `inbox` line, which is
-    appended only when the task's last inbox line has another status (or there is none) and `act` is True."""
+    appended only when the task's last inbox line has another status (or there is none) and `act` is True, and
+    then, unless the task is needs_human, the `issue` id filed for it in the shared store."""
     tasks = store.all_tasks()
     by_id = {t.id: t for t in tasks}
     superseded = task.successors(tasks)
@@ -133,10 +150,15 @@ def sweep(now: float, act: bool) -> list[dict]:
                 continue
             line = {"task": t.short, "status": t.status.value, "stop_reason": t.stop_reason,
                     "message": (t.message or "")[:300], "ts": now}
+            entry = {"task": t.short, "action": action, "why": why, "inbox": line}
             if act:
                 _append_inbox(line)
+                if t.status is not Status.NEEDS_HUMAN:
+                    issue_id = _file_issue(t, why)
+                    if issue_id:
+                        entry["issue"] = issue_id
             last_status[t.short] = t.status.value
-            out.append({"task": t.short, "action": action, "why": why, "inbox": line})
+            out.append(entry)
             continue
         if starts >= tunables.value("manager_starts_max"):
             continue
