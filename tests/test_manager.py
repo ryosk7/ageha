@@ -30,6 +30,7 @@ class ManagerTest(unittest.TestCase):
         self._env.start()
         self.popen = mock.patch.object(manager.subprocess, "Popen")
         self.started = self.popen.start()
+        self.enterContext(mock.patch.object(manager, "_improve"))
         self.resting: dict[str, float] = {}
         self._rest = mock.patch.object(task, "resting", side_effect=lambda now=None: dict(self.resting))
         self._rest.start()
