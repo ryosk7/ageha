@@ -299,5 +299,48 @@ class CliTest(Base):
         self.assertTrue(self.out.is_dir())
 
 
+class AgentAccessTest(Base):
+    """environment/S6: the dev server's PATH, when the browser is available, its MCP config and tool sets."""
+
+    def test_namespace_path_starts_with_the_toolchain(self):  # G1
+        home = self.root / "home"
+        ruby = home / ".local/share/rv/rubies/ruby-4.0.7"
+        write_exec(ruby / "bin" / "ruby", "#!/bin/sh\n")
+        (self.repo / ".ruby-version").write_text("4.0.7\n")
+        (self.repo / "Gemfile").write_text("")
+        with mock.patch.dict(os.environ, {"HOME": str(home), "PATH": "/usr/bin"}):
+            a = browser.argv(self.repo, self.out)
+        a = a[:a.index("--")]
+        sets = [a[i + 2] for i, x in enumerate(a) if x == "--setenv" and a[i + 1] == "PATH"]
+        self.assertEqual(sets, [f"{ruby / 'bin'}{os.pathsep}/usr/bin"])
+
+    def test_available_needs_install_and_dev_command(self):
+        with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(self.data)}):
+            self.assertFalse(browser.available(self.repo))  # no dev command
+            (self.repo / "package.json").write_text(json.dumps({"scripts": {"dev": "vite"}}))
+            self.assertTrue(browser.available(self.repo))
+            (self.repo / ".ageha").mkdir()
+            (self.repo / ".ageha" / "browser.json").write_text(json.dumps({"dev": "make serve"}))
+            self.assertFalse(browser.available(self.repo))  # malformed: no browser, no error
+            (self.repo / ".ageha" / "browser.json").unlink()
+            self.mcp.unlink()
+            self.assertFalse(browser.available(self.repo))
+
+    def test_mcp_config_serves_this_checkout(self):
+        cfg = browser.mcp_config(self.repo, self.out)
+        self.assertEqual(cfg, {"mcpServers": {"playwright": {
+            "command": str(browser.CHECKOUT / "bin" / "ageha"), "args": ["browser", "serve", "--out", str(self.out)]}}})
+
+    def test_look_is_a_subset_of_operate_and_neither_runs_code(self):
+        self.assertLess(set(browser.LOOK), set(browser.OPERATE))
+        for t in browser.OPERATE:
+            self.assertTrue(t.startswith("mcp__playwright__browser_"), t)
+        for bad in ("browser_evaluate", "browser_file_upload", "browser_run_code"):
+            self.assertNotIn(f"mcp__playwright__{bad}", browser.OPERATE)
+        for t in ("browser_click", "browser_type", "browser_fill_form", "browser_press_key", "browser_select_option",
+                  "browser_hover", "browser_drag", "browser_handle_dialog"):
+            self.assertNotIn(f"mcp__playwright__{t}", browser.LOOK)
+
+
 if __name__ == "__main__":
     unittest.main()

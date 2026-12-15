@@ -69,6 +69,7 @@ class Request:
     thinking_budget: int = 0
     timeout_s: int = field(default_factory=lambda: _agent_timeout_s())
     pane: panes.Host | None = None  # the implementer may run interactively in a pane there (agentkit/panes.py)
+    browser: str = ""  # "operate" or "look": the confined browser as an MCP server when available (agentkit/browser.py)
 
 
 @dataclass(frozen=True)
@@ -867,6 +868,15 @@ def _claude_code_args(model: Model, req: Request, permission_mode: str, extra_se
     else:
         tools = ACCESS_TOOLS[req.access] + (",WebSearch" if req.web else "")
         cmd += ["--tools", tools, "--allowedTools", tools]
+    if req.browser:
+        from . import browser  # browser imports this module
+        if browser.available(req.cwd):
+            cfg = req.log.with_suffix(".mcp.json")
+            cfg.parent.mkdir(parents=True, exist_ok=True)
+            cfg.write_text(json.dumps(browser.mcp_config(req.cwd, req.log.parent / "browser")))
+            i = cmd.index("--allowedTools") + 1
+            cmd[i] = ",".join((cmd[i], *(browser.OPERATE if req.browser == "operate" else browser.LOOK)))
+            cmd += ["--mcp-config", str(cfg)]
     for d in req.add_dirs:
         cmd += ["--add-dir", str(d)]
     window = _learned_window(model)

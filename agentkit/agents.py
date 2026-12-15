@@ -313,7 +313,8 @@ def implement(model: Model, worktree: Path, prompt: str, log_path: Path, resume:
                    "consult with kind `too-big` instead of implementing part of it.")
     return call(model, Request(prompt, worktree, log_path, access="edit", system=system, resume=resume,
                                thinking_budget=s.thinking_budget,
-                               timeout_s=s.timeout_s if timeout_s is None else timeout_s, pane=pane))
+                               timeout_s=s.timeout_s if timeout_s is None else timeout_s, pane=pane,
+                               browser="operate"))
 
 
 MENTOR_PROMPT = """An implementer working on the task spec below ran past the time the task should take. You are its MENTOR:
@@ -349,7 +350,7 @@ def mentor(model: Model, cwd: Path, spec_text: str, progress: str, diff: str, lo
 
 
 def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dict, log_path: Path,
-               scratch: Path, system: str | None = None) -> dict:
+               scratch: Path, system: str | None = None, browser: str = "") -> dict:
     """A structured judgement (contract or code review) from `model`, allowed to probe in `scratch`.
     Reviewers get REVIEWER_ROLE by default; the architect always gets the English requirement (D-0039), after
     its own system text when it passes one."""
@@ -359,7 +360,8 @@ def judge_call(model: Model, role: str, worktree: Path, prompt: str, schema: dic
         system = REVIEWER_ROLE
     s = fit.settings(model, role)
     reply = call(model, Request(prompt, worktree, log_path, schema=schema, access="probe", system=system,
-                                add_dirs=(scratch,), thinking_budget=s.thinking_budget, timeout_s=s.timeout_s))
+                                add_dirs=(scratch,), thinking_budget=s.thinking_budget, timeout_s=s.timeout_s,
+                                browser=browser))
     if not isinstance(reply.structured, dict):
         raise AgentError(f"{model.name} returned no structured output; see {log_path}", "unavailable")
     return reply.structured
@@ -465,7 +467,7 @@ def code_review_prompt(spec_text: str, base: str, verify_label: str, scratch: Pa
 def review_code(model: Model, worktree: Path, prompt: str, log_path: Path, scratch: Path,
                 guarantees: tuple[str, ...] = (), decision_ids: tuple[str, ...] = ()) -> dict:
     """One reviewer's verdict on the diff in `worktree`, schema-checked and calibrated."""
-    result = judge_call(model, "review", worktree, prompt, REVIEW_SCHEMA, log_path, scratch)
+    result = judge_call(model, "review", worktree, prompt, REVIEW_SCHEMA, log_path, scratch, browser="look")
     if not valid_review(result):
         raise AgentError(f"{model.name} returned output that does not match the review schema", "unavailable")
     return normalize_review(result, guarantees, decision_ids)
