@@ -390,6 +390,84 @@ def _long_id(ref: str) -> str:
         return ref
 
 
+def cmd_issues(argv: list[str]) -> int:
+    """The shared issue store (agentkit/issues.py, D-0054): agents file, take, comment and close; anyone lists."""
+    from agentkit import issues
+    sub = argv[0] if argv and argv[0] in ("show", "file", "take", "comment", "close") else ""
+    ap = argparse.ArgumentParser(prog=f"ageha issues {sub}".rstrip())
+    if sub in ("show", "take", "comment", "close"):
+        ap.add_argument("id")
+    if sub in ("", "show"):
+        ap.add_argument("--json", action="store_true")
+    if sub == "":
+        ap.add_argument("--all", action="store_true")
+    if sub == "file":
+        ap.add_argument("--title", required=True)
+        ap.add_argument("--kind", required=True)
+        ap.add_argument("--task", default="")
+        ap.add_argument("--key", default="")
+    if sub in ("file", "take", "comment"):
+        ap.add_argument("--by", required=True)
+    if sub == "close":
+        ap.add_argument("--by", default="person")
+        ap.add_argument("resolution")
+    args = ap.parse_args(argv[1:] if sub else argv)
+    try:
+        if sub == "file":
+            try:
+                task_id = _long_id(args.task) if args.task else ""
+            except store.AmbiguousId as exc:
+                print(exc.args[0], file=sys.stderr)
+                return 2
+            issue = issues.file(args.title, sys.stdin.read(), args.kind, args.by, task=task_id, key=args.key)
+            seen_again = issue.history[-1]["what"] == "seen_again"
+            print(say("{id} seen again", id=issue.id) if seen_again else issue.id)
+            return 0
+        if sub == "take":
+            issue = issues.take(args.id, args.by)
+            print(say("{id} taken by {owner}", id=issue.id, owner=issue.owner))
+            return 0
+        if sub == "comment":
+            issue = issues.comment(args.id, args.by, sys.stdin.read())
+            print(say("{id}: comment added", id=issue.id))
+            return 0
+        if sub == "close":
+            issue = issues.close(args.id, args.by, args.resolution)
+            print(say("{id} closed", id=issue.id))
+            return 0
+        if sub == "show":
+            issue = issues.get(args.id)
+            if args.json:
+                print(json.dumps(issue.to_dict(), ensure_ascii=False, indent=1))
+                return 0
+            print(f"{issue.id} {issue.title}")
+            for label, value in (("State", issue.state), ("Owner", issue.owner or "-"), ("Kind", issue.kind),
+                                 ("Filed by", issue.filed_by), ("Task", issue.task or "-"),
+                                 ("Key", issue.key or "-")):
+                print(say("{label}: {value}", label=say(label), value=value))
+            print(say("Body:"))
+            print(issue.body)
+            print(say("History:"))
+            for h in issue.history:
+                when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(h["ts"]))
+                print(f"  {when} {h['who']} {h['what']}" + (f": {h['text']}" if h["text"] else ""))
+            return 0
+    except issues.IssueError as exc:
+        print(say("ageha issues: {error}", error=issues.one_line(str(exc))), file=sys.stderr)
+        return 2
+    shown = [i for i in issues.all() if args.all or i.state != "closed"]
+    if args.json:
+        print(json.dumps([i.to_dict() for i in shown], ensure_ascii=False, indent=1))
+        return 0
+    if not shown:
+        print(say("No open issues."))
+    now = time.time()
+    for i in shown:
+        print("\t".join([i.id, i.state, i.owner or "-", i.kind, _age(max(0.0, now - i.created)),
+                         issues.one_line(i.title)]))
+    return 0
+
+
 def _decision_dirs() -> list[Path]:
     from agentkit import decisions, gitutil
     dirs = [decisions.personal_dir()]
@@ -575,6 +653,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_queue(rest)
     if cmd == "priority":
         return cmd_priority(rest)
+    if cmd == "issues":
+        return cmd_issues(rest)
     if cmd == "replay-review":
         return cmd_replay_review(rest)
     if cmd == "deps":
