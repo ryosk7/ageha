@@ -28,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import admission, agents, codepack, config, decide, decisions, human, modelfacts, mutation,prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
+from . import admission, agents, codepack, config, decide, decisions, human, injection, modelfacts, mutation,prrecord, notify as notify_mod, events, fit, gitutil, pins, policy, queue, registry, reviewers, rexui, roadmap, runtimes, settings, store, tracing, tunables, verify, worktrees
 from .spec import Spec
 from .store import Status, Task
 
@@ -1472,6 +1472,11 @@ def _review_round(t: Task, spec: Spec, repo: Path, wt: Path, rnd: dict, n: int, 
                 spec.guarantees, decision_ids)[cast.reviewer.name]
             tracing.annotate(output=results[key])
     review =reviewers.merge(cast.reviewer.name, primary, results)
+    for hit in injection.added_injections(diff):  # text addressing the reviewer blocks without a model (D-0066)
+        review["findings"].append({"severity": "blocking", "basis": "spec", "category": "prompt-injection",
+                                   "summary": f"added text addresses the reviewer: {hit}", "evidence": hit,
+                                   "reproduction": "read the added line", "reviewer": "injection-check"})
+        review["verdict"] = "request_changes"
     review["diff_lines"] = policy._diff_line_count(diff)  # the samples of the risk_diff_lines learner
     for name, why in review.get("unavailable", {}).items():
         _say(f"round {n}: reviewer {name} unavailable: {why}")
