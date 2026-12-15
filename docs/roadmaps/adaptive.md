@@ -18,12 +18,14 @@ purpose: Round limits, agent and verify timeouts, task size and the extra-review
   logged with its evidence.
 
 ### S3: The optimizer runs by itself
-status: todo
+status: done
+pr: 112
 purpose: The optimizer runs on a schedule, measures, and proposes or applies tuning with evidence: small
   changes within bounds apply by themselves and can be rolled back; changes to gates or traits go to the
   person.
 
 ### S4: The process is measured too
-status: todo
+status: done
+pr: 110
 purpose: Spec rejections, rounds per task, rework and waiting time are measured, and chief's own way of
   working (spec pre-checks, parallel planning) is tuned from them.
