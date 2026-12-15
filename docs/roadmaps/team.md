@@ -16,7 +16,8 @@ purpose: One reader gives the state of every agent, whatever its role, chief inc
   the dashboard and the chat show it.
 
 ### S2: The manager
-status: todo
+status: done
+pr: 121
 purpose: The manager bot checks every agent's state on a schedule, finds what stopped, stalled or waits too long,
   and sends a report to the agent that owns it (a consult to the architect, a spec too big to chief, a role no
   one can fill to HR, a decision of the person to the person, and only those); what the rules let it resume, it
