@@ -20,7 +20,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import events, issues, learners, rexui, store, task, tunables
+from . import events, gitutil, improve, issues, learners, queue, rexui, store, task, tunables
 from .store import Status, Task
 
 RECHECK_MARKS = ("Base branch was modified", "fails on the rebased code")
@@ -169,7 +169,38 @@ def sweep(now: float, act: bool) -> list[dict]:
         out.append({"task": t.short, "action": action, "why": why})
     if act:
         _learn(now)
+        _improve(now)
     return out
+
+
+def _improvement_in_flight() -> bool:
+    """A queue entry whose spec lies under store.ROOT/improve is queued, starting, or started with a running task."""
+    root = (store.ROOT / "improve").resolve()
+    for e in queue.entries():
+        if not Path(e["spec"]).resolve().is_relative_to(root):
+            continue
+        if e["state"] in ("queued", "starting"):
+            return True
+        if e["state"] == "started" and store.load(e["task"]).status is Status.RUNNING:
+            return True
+    return False
+
+
+def _improve(now: float) -> None:
+    """The improvement bot works one open issue per sweep (team/S9, D-0054), one improvement at a time, in the ageha
+    checkout this code lives in (the scheduled sweep runs in $HOME). A failure, finding the checkout included, is one
+    line on stderr and never stops the sweep."""
+    try:
+        repo = gitutil.toplevel(Path(__file__).resolve().parent)
+        if _improvement_in_flight():
+            return
+        line = improve.run(repo, now)
+    # SystemExit too: the casting code (registry, fit.NoModel) reports a bad overlay by raising it
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - the improvement bot's failure must not stop the sweep
+        print(f"improve failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return
+    if line != "no open issue":
+        print(line, file=sys.stderr)
 
 
 def _learn(now: float) -> None:

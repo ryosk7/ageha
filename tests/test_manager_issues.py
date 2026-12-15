@@ -29,6 +29,7 @@ class ManagerIssuesTest(unittest.TestCase):
             mock.patch.object(manager.subprocess, "Popen"),
             mock.patch.object(task, "resting", return_value={}),
             mock.patch.object(store.time, "time", return_value=NOW),
+            mock.patch.object(manager, "_improve"),
         ]
         for p in patches:
             p.start()
