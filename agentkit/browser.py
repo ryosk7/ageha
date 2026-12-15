@@ -3,7 +3,7 @@ MCP server run together in a network namespace with only loopback, speaking MCP 
 
 `argv` builds the bwrap command (`ageha browser serve` execs it): the root read-only, $HOME an empty tmpfs with
 only the implementer sandbox's read set visible, /tmp and /run empty, writable only the repository and the out
-dir. Inside, `inner` starts the dev server (stdin /dev/null: stdin is the MCP request stream), waits for its port,
+dir, PATH led by the repository's detected toolchain. Inside, `inner` starts the dev server (stdin /dev/null: stdin is the MCP request stream), waits for its port,
 then forks: the child execs the pinned MCP server `ageha setup` installed (never fetched here), the parent waits
 for it and terminates the dev server's group.
 """
@@ -24,6 +24,16 @@ from . import runtimes, toolchain, tunables
 MCP_PACKAGE = "@playwright/mcp@0.0.87"
 CODE = "import sys; sys.path.insert(0, sys.argv.pop(1)); from agentkit.browser import main; sys.exit(main(sys.argv[1:]))"
 CHECKOUT = Path(__file__).resolve().parent.parent
+
+# The Playwright MCP tools an agent may call: reviewers only look, the implementer also operates the page. Never
+# browser_evaluate, browser_file_upload or browser_run_code (arbitrary code in the page, files into it).
+LOOK = tuple(f"mcp__playwright__{t}" for t in (
+    "browser_navigate", "browser_snapshot", "browser_take_screenshot", "browser_console_messages",
+    "browser_network_requests", "browser_wait_for", "browser_navigate_back", "browser_tabs", "browser_resize",
+    "browser_close"))
+OPERATE = LOOK + tuple(f"mcp__playwright__{t}" for t in (
+    "browser_click", "browser_type", "browser_fill_form", "browser_press_key", "browser_select_option",
+    "browser_hover", "browser_drag", "browser_handle_dialog"))
 
 
 def install_dir() -> Path:
@@ -56,6 +66,21 @@ def dev_command(repo: Path) -> list[str] | None:
     return None
 
 
+def available(repo: Path) -> bool:
+    """The browser can be served for `repo`: the MCP server is installed and the repository has a dev command.
+    A malformed .ageha/browser.json or package.json means no browser, never an error in the agent call."""
+    try:
+        return mcp_bin().exists() and dev_command(repo) is not None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def mcp_config(repo: Path, out_dir: Path) -> dict:
+    """The MCP config that serves the browser for `repo` (the server runs in the agent's cwd, the repository)."""
+    return {"mcpServers": {"playwright": {"command": str(CHECKOUT / "bin" / "ageha"),
+                                          "args": ["browser", "serve", "--out", str(out_dir)]}}}
+
+
 def dev_port(repo: Path) -> int:
     return int(_config(repo).get("port", 3000))
 
@@ -77,7 +102,11 @@ def argv(repo: Path, out_dir: Path) -> list[str]:
          "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", home]
     for p in read_paths(Path(repo)):
         a += ["--ro-bind", p, p]
+    # the dev server runs with the repository's toolchain first on PATH, as the implementer sandbox does
+    path = os.pathsep.join((*toolchain.detect(Path(repo), dict(os.environ)).path,
+                            *([os.environ["PATH"]] if os.environ.get("PATH") else [])))
     a += ["--bind", repo, repo, "--bind", out_dir, out_dir, "--setenv", "npm_config_logs_dir", out_dir,
+          "--setenv", "PATH", path,
           "--chdir", repo, "--", sys.executable, "-I", "-c", CODE, str(CHECKOUT), "inner", repo, out_dir,
           str(tunables.value("browser_port_wait_s"))]  # read here: the facts dir is hidden inside
     return a

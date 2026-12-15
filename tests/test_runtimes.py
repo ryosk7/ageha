@@ -160,5 +160,91 @@ class SandboxReadPathsTest(unittest.TestCase):
             self.assertFalse(p == common or common.is_relative_to(p), entry)
 
 
+class BrowserArgsTest(unittest.TestCase):
+    """environment/S6 (D-0067): the confined browser as an MCP server, operate for the implementer, look for
+    reviewers, and nothing when it is not installed or the repository has no dev command."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(os.path.realpath(tmp.name))
+        self.repo = self.base / "repo"
+        self.mcp = self.base / "data" / "ageha" / "browser" / "node_modules" / ".bin" / "playwright-mcp"
+        self.mcp.parent.mkdir(parents=True)
+        self.mcp.write_text("#!/bin/sh\n")
+        self.mcp.chmod(0o755)
+        dev = self.repo / "bin" / "dev"
+        dev.parent.mkdir(parents=True)
+        dev.write_text("#!/bin/sh\n")
+        dev.chmod(0o755)
+        self.logs = self.base / "logs"
+        env = mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(self.base / "facts"),
+                                           "XDG_DATA_HOME": str(self.base / "data")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.model = registry.Model(name="m", runtime="claude-code", family="f")
+
+    def _args(self, access, browser="", name="x"):
+        req = runtimes.Request("hi", self.repo, self.logs / f"{name}.log", access=access, browser=browser)
+        return runtimes._claude_code_args(self.model, req, "acceptEdits")
+
+    @staticmethod
+    def _allowed(cmd):
+        return cmd[cmd.index("--allowedTools") + 1].split(",")
+
+    def test_implementer_operates_and_reviewer_only_looks(self):  # G2
+        from agentkit import browser
+        impl = self._args("edit", "operate", "impl")
+        review = self._args("probe", "look", "review")
+        for cmd, name in ((impl, "impl"), (review, "review")):
+            self.assertIn("--strict-mcp-config", cmd)
+            cfg = Path(cmd[cmd.index("--mcp-config") + 1])
+            self.assertEqual(cfg, self.logs / f"{name}.mcp.json")
+            server = json.loads(cfg.read_text())["mcpServers"]["playwright"]
+            self.assertTrue(server["command"].endswith("bin/ageha"))
+            self.assertEqual(server["args"], ["browser", "serve", "--out", str(self.logs / "browser")])
+            self.assertFalse([t for t in self._allowed(cmd) if "evaluate" in t or "upload" in t or "run_code" in t])
+        self.assertLessEqual(set(browser.OPERATE), set(self._allowed(impl)))
+        self.assertLessEqual(set(browser.LOOK), set(self._allowed(review)))
+        for t in ("browser_click", "browser_type", "browser_fill_form", "browser_press_key", "browser_drag"):
+            self.assertNotIn(f"mcp__playwright__{t}", self._allowed(review))
+        # the call's own tools are still allowed
+        self.assertEqual(self._allowed(impl)[:len(runtimes.EDIT_ALLOWED)], list(runtimes.EDIT_ALLOWED))
+        probe = runtimes.ACCESS_TOOLS["probe"].split(",")
+        self.assertEqual(self._allowed(review)[:len(probe)], probe)
+        self.assertEqual(review[review.index("--tools") + 1], runtimes.ACCESS_TOOLS["probe"])
+
+    def test_without_install_or_dev_command_the_args_are_as_today(self):  # G3
+        for access, mode in (("edit", "operate"), ("probe", "look")):
+            today = self._args(access)
+            self.assertNotIn("--mcp-config", today)
+            self.mcp.unlink()
+            self.assertEqual(self._args(access, mode), today)
+            self.mcp.write_text("#!/bin/sh\n")
+            (self.repo / "bin" / "dev").chmod(0o644)
+            self.assertEqual(self._args(access, mode), today)
+            (self.repo / "bin" / "dev").chmod(0o755)
+            (self.repo / ".ageha").mkdir(exist_ok=True)
+            (self.repo / ".ageha" / "browser.json").write_text("{not json")  # broken config: no browser, no error
+            self.assertEqual(self._args(access, mode), today)
+            (self.repo / ".ageha" / "browser.json").unlink()
+        self.assertFalse(list(self.logs.glob("*.mcp.json")) if self.logs.exists() else [])
+
+    def test_agents_ask_for_operate_and_look(self):
+        from agentkit import agents
+        seen = []
+
+        def fake_call(model, req):
+            seen.append(req.browser)
+            return runtimes.Reply("s", "", {"verdict": "approve", "findings": []}, "")
+        with mock.patch.object(agents, "call", side_effect=fake_call), \
+                mock.patch.object(agents, "valid_review", return_value=True), \
+                mock.patch.object(agents, "normalize_review", side_effect=lambda r, *_: r):
+            agents.implement(self.model, self.repo, "do", self.logs / "i.log")
+            agents.review_code(self.model, self.repo, "look", self.logs / "r.log", self.base)
+            agents.judge_call(self.model, "contract", self.repo, "c", {}, self.logs / "c.log", self.base)
+        self.assertEqual(seen, ["operate", "look", ""])
+
+
 if __name__ == "__main__":
     unittest.main()
