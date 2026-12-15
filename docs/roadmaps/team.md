@@ -77,7 +77,8 @@ purpose: One local issue store every agent can read and write (`ageha issues`): 
   owner until closed (D-0054). Comes before S2, which files into it.
 
 ### S11: No secret merges
-status: todo
+status: done
+pr: 125
 purpose: Before any merge, the diff is scanned for secrets (keys, tokens, private keys, passwords); a change
   with one never merges by itself and stops for the person, who is told where it is (D-0066, D-0051).
 
