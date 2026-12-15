@@ -9,6 +9,8 @@ What it manages, and why each piece exists:
   implement: syntax errors reach the implementer at once
 - a uv virtualenv with the pinned LangGraph (deps.json) for multi-agent flows (`ageha council`)
 - workmux's update check stays off (updates go through `ageha deps`)
+- the pinned Playwright MCP server (agentkit/browser.py MCP_PACKAGE) in ~/.local/share/ageha/browser and the
+  Chromium of the Playwright it depends on, for `ageha browser serve`, which never fetches anything at run time
 - the scheduled pass^k probe (`ageha eval --real`), a systemd user timer, only when the overlay sets
   "pass_k": {"on_calendar": "Sun 03:00", "k": 3}: every run calls real models and may cost money, so it is opt-in
 - the scheduled manager sweep (`ageha manager`, roadmap team/S2), a systemd user timer, only when the overlay sets
@@ -25,7 +27,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from agentkit import fit, langgraph_env, panes, registry, store
+from agentkit import browser, fit, langgraph_env, panes, registry, store
 
 REPO = Path(__file__).resolve().parent.parent
 LIVE = Path.home() / ".config/agents"
@@ -256,6 +258,39 @@ def _manager(apply: bool) -> Step:
     return _timer(apply, "manager timer", "manager", manager_units, lambda cfg: str(cfg["on_calendar"]))
 
 
+def _browser(apply: bool) -> Step:
+    """The pinned MCP server and its Chromium. With apply, npm installs the package only when it is missing; the
+    `playwright install chromium` of that package always runs (idempotent), so a failed download is retried."""
+    pkg = browser.MCP_PACKAGE
+    meta = browser.install_dir() / "node_modules" / "@playwright" / "mcp" / "package.json"
+    try:
+        has_pkg = browser.mcp_bin().exists() and json.loads(meta.read_text()).get("version") == pkg.rsplit("@", 1)[1]
+    except (OSError, ValueError):
+        has_pkg = False
+    cache = Path.home() / ".cache" / "ms-playwright"
+    has_chromium = cache.is_dir() and any(d.is_dir() and d.name.startswith("chromium-") for d in cache.iterdir())
+    if not apply:
+        if has_pkg and has_chromium:
+            return Step("browser", True, pkg)
+        return Step("browser", False, "chromium not installed" if has_pkg else "not installed")
+    cmds = []
+    if not has_pkg:
+        npm = shutil.which("npm")
+        if not npm:
+            return Step("browser", False, "npm is not installed")
+        cmds.append([npm, "install", "--prefix", str(browser.install_dir()), "--no-fund", "--no-audit", pkg])
+    cmds.append([str(browser.install_dir() / "node_modules" / ".bin" / "playwright"), "install", "chromium"])
+    for cmd in cmds:
+        try:
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        except OSError as e:
+            return Step("browser", False, f"{Path(cmd[0]).name}: {e}")
+        if p.returncode:
+            last = ((p.stderr or p.stdout).strip().splitlines() or [f"exit {p.returncode}"])[-1]
+            return Step("browser", False, f"{Path(cmd[0]).name} {cmd[1]} failed: {last}")
+    return Step("browser", True, pkg)
+
+
 def run(apply: bool) -> list[Step]:
     steps = [_link(n, t, apply) for n, t in links().items()]
     steps += _connections()
@@ -269,6 +304,7 @@ def run(apply: bool) -> list[Step]:
     steps.append(_workmux())
     steps.append(_pass_k(apply))
     steps.append(_manager(apply))
+    steps.append(_browser(apply))
     return steps
 
 
