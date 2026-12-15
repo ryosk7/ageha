@@ -1,7 +1,7 @@
 """Bots: folders the person owns, under settings.base_dir() / "bots" / <name>/.
 
 A bot is one folder: its role written once in AGENTS.md (YAML front matter -- name, title, role,
-tools, needs -- plus a Markdown body, the role's instructions) and a generated one-line CLAUDE.md
+tools, needs, and optionally the issue kinds it owns and its triggers -- plus a Markdown body, the role's instructions) and a generated one-line CLAUDE.md
 that loads it. Codex reads AGENTS.md itself; Claude Code does not, so CLAUDE.md contains @AGENTS.md.
 `ensure_defaults` seeds the repository's bots/templates/*.md into the person's bots dir without
 ever overwriting what they wrote.
@@ -9,6 +9,7 @@ ever overwriting what they wrote.
 
 from __future__ import annotations
 
+import builtins
 import os
 import re
 import tempfile
@@ -22,6 +23,8 @@ from . import registry, settings
 ROLES = ("chief", "scout", "architect", "critic", "builder", "judge", "custom")
 TOOLS = ("none", "read", "probe")
 NAME = re.compile(r"^[a-z][a-z0-9-]{0,23}$")
+KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+TRIGGERS = ("daily", "weekly")
 TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "bots" / "templates"
 CLAUDE_MD = "@AGENTS.md\n"
 
@@ -39,6 +42,8 @@ class Bot:
     needs: dict
     instructions: str
     dir: Path
+    owns: tuple[str, ...] = ()
+    triggers: tuple[str, ...] = ()
 
 
 def _write(f: Path, text: str) -> None:
@@ -107,7 +112,7 @@ def _parse(text: str, f: Path) -> Bot:
         meta = {}
     if not isinstance(meta, dict):
         raise bad("front matter must be a mapping")
-    unknown = set(meta) - {"name", "title", "role", "tools", "needs"}
+    unknown = set(meta) - {"name", "title", "role", "tools", "needs", "owns", "triggers"}
     if unknown:
         raise bad(f"unknown front matter keys: {sorted(unknown, key=repr)}")  # keys may not be strings
     name = meta.get("name")
@@ -132,11 +137,23 @@ def _parse(text: str, f: Path) -> Bot:
             raise bad(f"needs: unknown trait {k!r}; known: {list(registry.TRAITS)}")
         if isinstance(v, bool) or not isinstance(v, int):
             raise bad(f"needs[{k!r}]: {v!r} is not an integer")
+    owns = meta.get("owns", [])
+    if not isinstance(owns, list) or not builtins.all(isinstance(k, str) and KIND.fullmatch(k) for k in owns):
+        raise bad(f"owns must be a list of issue kinds, each matching {KIND.pattern}")
+    triggers = meta.get("triggers", [])
+    if not isinstance(triggers, list) or not builtins.all(_trigger_ok(t) for t in triggers):
+        raise bad(f"triggers must be a list, each one of {', '.join(TRIGGERS)} or event:<issue kind>")
     body = text[m.end() + 4:].lstrip("\n")
     if not body.strip():
         raise bad("the body (the role's instructions) is empty")
     return Bot(name=name, title=title, role=role, tools=tools, needs=dict(needs),
-               instructions=body.strip(), dir=f.parent)
+               instructions=body.strip(), dir=f.parent, owns=tuple(owns), triggers=tuple(triggers))
+
+
+def _trigger_ok(t: object) -> bool:
+    if not isinstance(t, str):
+        return False
+    return t in TRIGGERS or (t.startswith("event:") and KIND.fullmatch(t.removeprefix("event:")) is not None)
 
 
 def load(name: str) -> Bot:
@@ -189,3 +206,37 @@ def ensure_defaults() -> list[str]:
             if not claude.is_file() or claude.read_bytes() != CLAUDE_MD.encode("utf-8"):
                 _write(claude, CLAUDE_MD)
     return created
+
+
+def owner(kind: str) -> Bot | None:
+    """The first bot by name whose `owns` has `kind`."""
+    return next((b for b in all() if kind in b.owns), None)
+
+
+def hire(draft: Path) -> Bot:
+    """Make the drafted bot at `draft` (<folder>/AGENTS.md) a bot of the person's bots dir.
+
+    Refused with BotError, changing nothing, when the draft is missing or broken, a bot of that name exists, or
+    another bot already owns one of its kinds. A bots/<name>/ folder without AGENTS.md (ensure_defaults may leave
+    one) does not count as a bot. AGENTS.md is created exclusively, so nothing is ever overwritten.
+    """
+    name = draft.parent.name
+    if not NAME.fullmatch(name):
+        raise BotError(f"{draft}: name must match {NAME.pattern}")
+    if not draft.is_file():
+        raise BotError(f"{draft}: no such draft")
+    text = _read(draft)
+    new = _parse(text, draft)
+    d = settings.base_dir() / "bots" / name
+    if (d / "AGENTS.md").is_file():
+        raise BotError(f"{draft}: a bot named {name!r} already exists")
+    for b in all():
+        taken = sorted(set(b.owns) & set(new.owns))
+        if taken:
+            raise BotError(f"{draft}: {b.name} already owns {', '.join(taken)}")
+    d.mkdir(parents=True, exist_ok=True)
+    if not _create_if_absent(d / "AGENTS.md", text):
+        raise BotError(f"{draft}: a bot named {name!r} already exists")
+    (d / "memory").mkdir(exist_ok=True)
+    _write(d / "CLAUDE.md", CLAUDE_MD)
+    return load(name)

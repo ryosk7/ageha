@@ -14,6 +14,7 @@
   ageha hr [--file]          each reviewer's missed blocking findings (found by another reviewer of the same
                                round) in 14 days, and proposals for reviewers who miss most (--file: file them
                                as issues, one open issue per reviewer)
+  ageha hire NAME              make HR's drafted bot NAME one of your bots and close its `hire:NAME` issue
   ageha improve [--dry-run]    the improvement bot works the oldest open issue: the architect drafts one small spec,
                                checked and queued (--dry-run: take, comment and queue nothing)
   ageha manager [--dry-run] [--json]  recheck merges that failed because main moved, resume transient stops once,
@@ -196,6 +197,27 @@ def cmd_hr(argv: list[str]) -> int:
         print(f"{name} {m}/{c} {m / c:.2f}")
     for line in hr.run(now, act=args.file):
         print(line)
+    return 0
+
+
+def cmd_hire(argv: list[str]) -> int:
+    """Hire the bot HR drafted to store.ROOT/hr/NAME (agentkit/bots.py; roadmap team/S14, D-0069)."""
+    from agentkit import bots, issues
+    ap = argparse.ArgumentParser(prog="ageha hire")
+    ap.add_argument("name")
+    args = ap.parse_args(argv)
+    try:
+        if not bots.NAME.fullmatch(args.name):
+            raise bots.BotError(f"{args.name!r}: name must match {bots.NAME.pattern}")
+        bot = bots.hire(store.ROOT / "hr" / args.name / "AGENTS.md")
+    except bots.BotError as exc:
+        print(say("ageha hire: {error}", error=exc), file=sys.stderr)
+        return 1
+    print(f"hired {bot.name}: owns {', '.join(bot.owns) or 'none'}; triggers {', '.join(bot.triggers) or 'none'}")
+    for i in issues.all():
+        if i.key == f"hire:{bot.name}" and i.state != "closed":
+            issues.close(i.id, "chief", "hired by chief")
+            print(say("{id} closed", id=i.id))
     return 0
 
 
@@ -677,6 +699,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_merged(rest)
     if cmd == "revert":
         return cmd_revert(rest)
+    if cmd == "hire":
+        return cmd_hire(rest)
     if cmd == "improve":
         return cmd_improve(rest)
     if cmd == "manager":
