@@ -28,6 +28,7 @@ class DeadlinesTest(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(self.root / "facts")}))
         self.enterContext(mock.patch.object(manager.subprocess, "Popen"))
         self.enterContext(mock.patch.object(manager, "_improve"))
+        self.enterContext(mock.patch.object(manager, "_recruit"))
         self.enterContext(mock.patch.object(manager, "_learn"))
         self.enterContext(mock.patch.object(task, "resting", return_value={}))
         self.clock = NOW

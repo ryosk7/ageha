@@ -30,6 +30,7 @@ class ManagerIssuesTest(unittest.TestCase):
             mock.patch.object(task, "resting", return_value={}),
             mock.patch.object(store.time, "time", return_value=NOW),
             mock.patch.object(manager, "_improve"),
+            mock.patch.object(manager, "_recruit"),
         ]
         for p in patches:
             p.start()

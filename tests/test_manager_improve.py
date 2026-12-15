@@ -33,6 +33,7 @@ class ManagerImproveTest(unittest.TestCase):
             mock.patch.object(store.time, "time", return_value=NOW),
             mock.patch.object(manager.learners, "run", return_value=[]),
             mock.patch.object(manager.gitutil, "toplevel", return_value=self.repo),
+            mock.patch.object(manager, "_recruit"),
         ]
         for p in patches:
             p.start()

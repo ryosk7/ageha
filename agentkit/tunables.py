@@ -105,6 +105,11 @@ _ALL = (
             "tasks reported past their deadline that still merged unchanged", integer=False),
     Tunable("deadline_min_samples", 5, (2, 100), "merged tasks of one roadmap before its own p90 predicted lead "
             "times better than the p90 of all tasks"),
+    # HR (agentkit/hr.py; roadmap team/S13)
+    Tunable("hr_digest_section_lines", 60, (10, 500), "lines of a digest section that recruiting proposals quoted "
+            "as evidence, against the lines cut off"),
+    Tunable("hr_recruit_every_s", 86400, (3600, 604800), "time between recruiting runs against the proposals that "
+            "chief accepted"),
     # adaptive admission (agentkit/admission.py; roadmap models/S3)
     Tunable("admission_decrease", 0.5, (0.1, 0.9), "factor the scope limit drops by on overflow under load",
             integer=False),

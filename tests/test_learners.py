@@ -439,21 +439,25 @@ class LearnersTest(unittest.TestCase):
 
     def test_the_manager_sweep_runs_the_learners_and_says_only_when_something_moved(self):
         err = io.StringIO()
-        with mock.patch.object(task, "resting", return_value={}), redirect_stderr(err):
+        with mock.patch.object(task, "resting", return_value={}), mock.patch.object(manager, "_recruit"), \
+                redirect_stderr(err):
             manager.sweep(NOW, act=True)
         self.assertEqual(err.getvalue(), "")
         for s in range(100, 2001, 100):
             self.call("implement", s)
-        with mock.patch.object(task, "resting", return_value={}), redirect_stderr(err):
+        with mock.patch.object(task, "resting", return_value={}), mock.patch.object(manager, "_recruit"), \
+                redirect_stderr(err):
             manager.sweep(NOW, act=False)  # a dry sweep learns nothing
         self.assertEqual(tunables.audit(), [])
-        with mock.patch.object(task, "resting", return_value={}), redirect_stderr(err):
+        with mock.patch.object(task, "resting", return_value={}), mock.patch.object(manager, "_recruit"), \
+                redirect_stderr(err):
             manager.sweep(NOW, act=True)
         self.assertIn("agent_timeout_s: moved 3600 -> 3000", err.getvalue())
 
     def test_a_learner_failure_does_not_stop_the_sweep(self):
         err = io.StringIO()
-        with mock.patch.object(learners, "run", side_effect=OSError("disk")), redirect_stderr(err):
+        with mock.patch.object(learners, "run", side_effect=OSError("disk")), mock.patch.object(manager, "_recruit"), \
+                redirect_stderr(err):
             self.assertEqual(manager.sweep(NOW, act=True), [])
         self.assertEqual(err.getvalue().strip(), "learners failed: OSError: disk")
 
