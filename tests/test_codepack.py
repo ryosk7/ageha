@@ -188,7 +188,7 @@ class RoundStartTest(unittest.TestCase):
         raw = "---\ntitle: t\nallowed_paths:\n- pkg/mod.py\n---\n" + body
         spec = Spec(title="t", allowed_paths=("pkg/mod.py",), body=body, raw=raw)
         t = SimpleNamespace(worktree=str(self.wt), context={"decisions": []}, contract={"advice": []},
-                            implementer_session=None)
+                            implementer_session=None, save=lambda: None)
         cast = SimpleNamespace(implementer=registry.Model(name="impl", runtime="fake", family="f", egress=egress))
         return task._round_start(t, spec, self.wt, self.wt, {}, cast, None, None, None, "CONTEXT\n", [])
 

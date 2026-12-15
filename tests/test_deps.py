@@ -1,0 +1,291 @@
+"""Dependencies installed from the lockfiles by fixed commands outside the sandbox (environment/S5, D-0067)."""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+from agentkit import deps  # noqa: E402
+from test_task import RepoFixture  # noqa: E402
+
+GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+# A fake bundle/npm: one JSON line per call with argv, PATH and the gate variables; fails when told to.
+FAKE = """#!{py}
+import json, os, sys
+from pathlib import Path
+log = Path(os.environ["DEPS_LOG"])
+calls = log.read_text().splitlines() if log.exists() else []
+fail = os.environ.get("DEPS_FAIL_AT")
+with log.open("a") as f:
+    f.write(json.dumps({{"argv": [Path(sys.argv[0]).name, *sys.argv[1:]], "path": os.environ["PATH"],
+                        "frozen": os.environ.get("BUNDLE_FROZEN"), "gemfile": os.environ.get("BUNDLE_GEMFILE"),
+                        "app_config": os.environ.get("BUNDLE_APP_CONFIG"),
+                        "ignore_scripts": os.environ.get("npm_config_ignore_scripts")}}) + "\\n")
+if fail and fail == str(len(calls) + 1):
+    print("npm ERR! boom from the registry")
+    sys.exit(3)
+"""
+
+
+def fake_bin(d: Path) -> Path:
+    b = d / "fakebin"
+    b.mkdir()
+    for name in ("bundle", "npm"):
+        (b / name).write_text(FAKE.format(py=sys.executable))
+        (b / name).chmod(0o755)
+    return b
+
+
+def fake_path(fake: Path, path: str) -> str:
+    """The fake bin first, and no directory that holds a real bundle or npm: the toolchain PATH the harness puts
+    first (toolchain.detect) must never reach a real package manager (no network in tests)."""
+    real = [e for e in path.split(os.pathsep) if e and not any((Path(e) / n).exists() for n in ("bundle", "npm"))]
+    return os.pathsep.join([str(fake), *real])
+
+
+def logged(log: Path) -> list[dict]:
+    return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+
+class DepsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.repo, self.home, self.log = base / "repo", base / "home", base / "deps.log"
+        self.repo.mkdir()
+        self.home.mkdir()
+        self.bin = fake_bin(base)
+        self.env = {**os.environ, **GIT_ENV, "HOME": str(self.home), "DEPS_LOG": str(self.log),
+                    "PATH": fake_path(self.bin, os.environ["PATH"])}
+        self.env.pop("DEPS_FAIL_AT", None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, text=True,
+                              env=self.env).stdout.strip()
+
+    def commit(self, files: dict[str, str]) -> str:
+        if not (self.repo / ".git").exists():
+            self.git("init", "-q", "-b", "main")
+        for name, body in files.items():
+            (self.repo / name).write_text(body)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "c")
+        return self.git("rev-parse", "HEAD")
+
+    def install(self, base, implemented=False):
+        old = os.environ.copy()
+        os.environ.update(GIT_ENV)  # gitutil reads the process environment
+        try:
+            return deps.install(self.repo, self.env, base, implemented)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+
+    def test_g1_lockfiles_select_the_commands_and_they_run_in_order_with_the_toolchain_first(self):
+        node_bin = self.home / ".nvm/versions/node/v20.1.0/bin"
+        node_bin.mkdir(parents=True)
+        base = self.commit({"Gemfile": "source 'x'\n", "Gemfile.lock": "GEM\n", "package.json": "{}\n",
+                            "package-lock.json": "{}\n", ".nvmrc": "20.1.0\n"})
+        self.assertEqual(deps.commands(self.repo), [("bundle", "install"), ("npm", "ci")])
+        result, skipped = self.install(base)
+        self.assertEqual((result.ok, result.label, result.summary, skipped), (True, "bundle install, npm ci", "ok", []))
+        calls = logged(self.log)
+        self.assertEqual([c["argv"] for c in calls], [["bundle", "install"], ["npm", "ci"]])
+        for c in calls:
+            self.assertTrue(c["path"].startswith(str(node_bin) + os.pathsep), c["path"])
+
+    def test_a_gemfile_without_its_lock_selects_no_bundle_command(self):
+        (self.repo / "Gemfile").write_text("source 'x'\n")
+        self.assertEqual(deps.commands(self.repo), [])
+
+    def test_g4_a_repo_with_none_of_the_files_runs_nothing(self):
+        base = self.commit({"README": "x\n"})
+        self.assertEqual(deps.commands(self.repo), [])
+        self.assertEqual(self.install(base), (None, []))
+        self.assertEqual(logged(self.log), [])
+
+    def test_g2_the_fingerprint_follows_the_dependency_files_only(self):
+        for name in deps.INPUTS:
+            (self.repo / name).write_text("a\n")
+        (self.repo / "app.rb").write_text("a\n")
+        fp = deps.fingerprint(self.repo)
+        (self.repo / "app.rb").write_text("b\n")
+        self.assertEqual(deps.fingerprint(self.repo), fp)
+        for name in deps.INPUTS:
+            (self.repo / name).write_text("b\n")
+            self.assertNotEqual(deps.fingerprint(self.repo), fp, name)
+            (self.repo / name).write_text("a\n")
+            self.assertEqual(deps.fingerprint(self.repo), fp, name)
+        (self.repo / ".npmrc").unlink()
+        self.assertNotEqual(deps.fingerprint(self.repo), fp)
+
+    def test_g6_bundle_runs_frozen_only_on_the_base_tree(self):
+        base = self.commit({"Gemfile": "source 'x'\n", "Gemfile.lock": "GEM\n"})
+        result, skipped = self.install(base)
+        self.assertTrue(result.ok)
+        self.assertEqual(logged(self.log)[-1]["frozen"], "true")
+        (self.repo / "app.rb").write_text("x\n")  # an uncommitted edit
+        result, skipped = self.install(base)
+        self.assertIsNone(result)
+        self.assertEqual(len(skipped), 1)
+        self.assertTrue(skipped[0].startswith("bundle install: "), skipped)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "edit")  # a committed edit
+        self.assertEqual(self.install(base)[1], skipped)
+        self.assertEqual(len(logged(self.log)), 1)
+
+    def test_g6_npm_runs_without_scripts_only_with_the_base_lockfile_and_npmrc(self):
+        base = self.commit({"package.json": "{}\n", "package-lock.json": "{}\n"})
+        (self.repo / "package.json").write_text('{"name": "edited"}\n')  # package.json may change
+        self.assertTrue(self.install(base)[0].ok)
+        self.assertEqual(logged(self.log)[-1]["ignore_scripts"], "true")
+        (self.repo / ".npmrc").write_text("registry=http://evil\n")
+        result, skipped = self.install(base)
+        self.assertEqual((result, skipped), (None, ["npm ci: .npmrc differs from the base commit"]))
+        (self.repo / ".npmrc").unlink()
+        (self.repo / "package-lock.json").write_text('{"x": 1}\n')
+        self.assertEqual(self.install(base)[1], ["npm ci: package-lock.json differs from the base commit"])
+        self.assertEqual(len(logged(self.log)), 1)
+
+    def test_g7_bundler_never_runs_after_an_implement_call_nor_reads_the_worktrees_app_config(self):
+        base = self.commit({".gitignore": "/.bundle\n", "Gemfile": "source 'x'\n", "Gemfile.lock": "GEM\n"})
+        (self.repo / ".bundle").mkdir()
+        (self.repo / ".bundle/config").write_text('BUNDLE_FROZEN: "false"\n')  # ignored: git status stays clean
+        self.assertEqual(self.install(base, implemented=True), (None, [f"bundle install: {deps.IMPLEMENTED}"]))
+        self.assertEqual(logged(self.log), [])
+        result, skipped = self.install(base, implemented=False)
+        self.assertTrue(result.ok)
+        call = logged(self.log)[0]
+        self.assertEqual((call["frozen"], call["gemfile"]), ("true", str(self.repo / "Gemfile")))
+        self.assertTrue(call["app_config"])
+        self.assertNotEqual(Path(call["app_config"]).resolve(), (self.repo / ".bundle").resolve())
+        self.assertFalse(Path(call["app_config"]).exists())  # the harness's own, removed after the run
+
+    def test_a_failure_stops_and_names_the_command_and_its_tail(self):
+        base = self.commit({"Gemfile": "source 'x'\n", "Gemfile.lock": "GEM\n", "package-lock.json": "{}\n"})
+        self.env["DEPS_FAIL_AT"] = "1"
+        result, _ = self.install(base)
+        self.assertEqual((result.ok, result.label, result.summary), (False, "bundle install", "exit 3"))
+        self.assertIn("boom", result.tail)
+        self.assertEqual(len(logged(self.log)), 1)  # npm did not run
+
+    def test_a_missing_command_is_a_failure_not_a_crash(self):
+        base = self.commit({"package-lock.json": "{}\n"})
+        (self.bin / "npm").unlink()
+        self.env["PATH"] = str(self.bin)
+        result, _ = self.install(base)
+        self.assertEqual((result.ok, result.label), (False, "npm ci"))
+
+    def test_an_install_that_times_out_is_a_failure(self):
+        base = self.commit({"Gemfile": "source 'x'\n", "Gemfile.lock": "GEM\n", "package-lock.json": "{}\n"})
+        real = subprocess.run
+
+        def run(argv, *a, **kw):  # the install commands hang past the timeout; git runs for real
+            if argv[0] in ("bundle", "npm"):
+                raise subprocess.TimeoutExpired(argv, kw["timeout"])
+            return real(argv, *a, **kw)
+
+        with mock.patch.object(deps.subprocess, "run", run):
+            result, skipped = self.install(base)
+        self.assertEqual((result.ok, result.label, skipped), (False, "bundle install", []))
+        self.assertIn("timed out", result.summary)
+        self.assertEqual(logged(self.log), [])
+
+
+class DepsRoundTest(RepoFixture):
+    """The install inside the task's rounds: before the implement call and before verification."""
+
+    def setUp(self):
+        super().setUp()
+        base = Path(self.tmp.name)
+        self.log = base / "deps.log"
+        self.env.update(DEPS_LOG=str(self.log), PATH=fake_path(fake_bin(base), self.env["PATH"]))
+        (self.repo / "package.json").write_text("{}\n")
+        (self.repo / "package-lock.json").write_text("{}\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "npm")
+
+    def events(self, type_):
+        con = sqlite3.connect(self.state / "events.db")
+        return [json.loads(p) for (p,) in con.execute("SELECT payload FROM events WHERE type = ?", (type_,))]
+
+    def test_g2_an_unchanged_round_installs_once_and_the_brief_says_so(self):
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        self.assertEqual(r["status"], "merged", r)
+        self.assertEqual([c["argv"] for c in logged(self.log)], [["npm", "ci"]])  # before the implement call only
+        self.assertIn(deps.BRIEF.strip(), (self.fake / "prompt-implement-1.txt").read_text())
+        self.assertEqual(len(self.events("dependencies_installed")), 1)
+
+    def test_g2_a_round_that_edits_package_json_installs_before_verification(self):
+        (self.repo / "Makefile").write_text("verify:\n\t@echo '{\"argv\": [\"verify\"]}' >> $(DEPS_LOG)\n")
+        self.git("commit", "-qam", "log verify")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\necho '{\"name\": \"x\"}' > package.json\n")
+        self.run_task()
+        self.assertEqual([c["argv"] for c in logged(self.log)][:3], [["npm", "ci"], ["npm", "ci"], ["verify"]])
+
+    def test_g3_a_failing_install_before_verification_is_the_rounds_verify_failure(self):
+        self.env["DEPS_FAIL_AT"] = "2"  # ok before the implement call, failing before verification
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\necho '{\"name\": \"x\"}' > package.json\n")
+        self.script("implement-2.sh", "echo 'y = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        first = self.task_state(r)["rounds"][0]
+        self.assertEqual((first["verify_ok"], first["verify_label"], first["outcome"]),
+                         (False, "npm ci", "verify failed"))
+        prompt = (self.fake / "prompt-implement-2.txt").read_text()
+        self.assertIn("npm ci", prompt)
+        self.assertIn("boom from the registry", prompt)
+
+    def test_g6_a_skipped_install_is_recorded_and_does_not_fail_the_round(self):
+        (self.repo / "Gemfile").write_text("source 'x'\n")
+        (self.repo / "Gemfile.lock").write_text("GEM\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "bundler")
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\necho '{\"name\": \"x\"}' > package.json\n")
+        rc, r = self.run_task()
+        st = self.task_state(r)
+        self.assertTrue(st["rounds"][0]["verify_ok"], st["rounds"][0])
+        calls = logged(self.log)
+        self.assertEqual([c["argv"] for c in calls], [["bundle", "install"], ["npm", "ci"], ["npm", "ci"]])
+        self.assertEqual(calls[0]["frozen"], "true")
+        skipped = self.events("dependencies_skipped")
+        self.assertEqual(len(skipped), 1)
+        self.assertTrue(skipped[0]["skipped"][0].startswith("bundle install: "), skipped)
+        self.assertNotEqual(st["context"].get("deps_fingerprint"), None)  # from the first, clean install
+        self.assertEqual(len(self.events("dependencies_installed")), 2)
+
+    def test_g7_the_flag_is_saved_before_the_implement_call_and_bundle_is_not_retried_after_it(self):
+        (self.repo / ".gitignore").write_text("/.bundle\n")
+        (self.repo / "Gemfile").write_text("source 'x'\n")
+        (self.repo / "Gemfile.lock").write_text("GEM\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "bundler")
+        self.env["DEPS_FAIL_AT"] = "1"  # the first bundle install fails
+        # round 1 changes no tracked file: it snapshots the task state and writes an ignored .bundle/config
+        self.script("implement-1.sh", f"cat {self.state}/tasks/*/task.json > {self.fake}/state-at-implement-1.json\n"
+                                      "mkdir -p .bundle && echo 'BUNDLE_FROZEN: false' > .bundle/config\n")
+        self.script("implement-2.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_task()
+        seen = json.loads((self.fake / "state-at-implement-1.json").read_text())
+        self.assertTrue(seen["context"].get("implemented"), seen["context"])
+        self.assertEqual(self.task_state(r)["rounds"][0]["outcome"], "no changes")
+        calls = [c["argv"] for c in logged(self.log)]
+        self.assertEqual(calls.count(["bundle", "install"]), 1, calls)  # never again after the implement call
+        reasons = [x for e in self.events("dependencies_skipped") for x in e["skipped"]]
+        self.assertIn(f"bundle install: {deps.IMPLEMENTED}", reasons)
+
+
+if __name__ == "__main__":
+    unittest.main()
