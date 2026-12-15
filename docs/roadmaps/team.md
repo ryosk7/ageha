@@ -89,13 +89,15 @@ purpose: Instructions written into the code, comments, tests or data under revie
   still be blocked (D-0066).
 
 ### S13: HR recruits from the whole record
-status: todo
+status: done
+pr: 133
 purpose: Every day HR has a model read the record (issues and their handling, stops, work done by hand by chief
   or the person, decisions, roadmaps, instructions and memory) and propose hires for recurring work no bot owns,
   and retirements for unused bots, each with role, tools, triggers and evidence; no fixed list (D-0069).
 
 ### S14: Hired bots do the work they own
-status: todo
+status: done
+pr: 135
 purpose: A bot owns kinds of issues and has triggers; chief hires a proposed bot with one command, and the
   manager routes each issue of an owned kind, and each trigger, to its bot (D-0069, D-0054).
 
