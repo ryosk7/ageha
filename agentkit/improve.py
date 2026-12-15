@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import agents, fit, flow, issues, queue, spec as specmod, store, task
+from . import agents, fit, flow, hr, issues, queue, spec as specmod, store, task
 
 WHO = "improve"
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["decision", "spec", "reason"],
@@ -35,8 +35,9 @@ def _prompt(issue: issues.Issue, now: float) -> str:
 
 
 def run(repo: Path, now: float, dry_run: bool = False) -> str:
-    """Work the oldest open issue; one line of outcome. A dry run takes, comments and queues nothing."""
-    open_ = issues.all("open")
+    """Work the oldest open issue that is not an HR proposal (those are chief's); one line of outcome. A dry run
+    takes, comments and queues nothing."""
+    open_ = [i for i in issues.all("open") if i.kind not in hr.PROPOSAL_KINDS]
     if not open_:
         return "no open issue"
     issue = open_[0]

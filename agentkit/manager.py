@@ -21,7 +21,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import deadlines, events, gitutil, improve, issues, learners, queue, rexui, store, task, tunables
+from . import deadlines, events, gitutil, hr, improve, issues, learners, queue, rexui, store, task, tunables
 from .store import Status, Task
 
 RECHECK_MARKS = ("Base branch was modified", "fails on the rebased code")
@@ -179,6 +179,7 @@ def sweep(now: float, act: bool) -> list[dict]:
     if act:
         _learn(now)
         _improve(now)
+        _recruit(now)
     return out
 
 
@@ -210,6 +211,22 @@ def _improve(now: float) -> None:
         return
     if line != "no open issue":
         print(line, file=sys.stderr)
+
+
+def _recruit(now: float) -> None:
+    """HR reads the record once a day and files hiring and retirement proposals for chief (team/S13, D-0069), in
+    the ageha checkout this code lives in. A failure is one line on stderr and never stops the sweep."""
+    try:
+        if not hr.due(now):
+            return
+        repo = gitutil.toplevel(Path(__file__).resolve().parent)
+        lines = hr.recruit(now, repo, act=True)
+    # SystemExit too: the casting code reports a bad overlay by raising it
+    except (Exception, SystemExit) as e:  # noqa: BLE001 - HR's failure must not stop the sweep
+        print(f"recruit failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return
+    for line in lines:
+        print(f"hr: {line}", file=sys.stderr)
 
 
 def _learn(now: float) -> None:

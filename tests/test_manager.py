@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -31,6 +31,7 @@ class ManagerTest(unittest.TestCase):
         self.popen = mock.patch.object(manager.subprocess, "Popen")
         self.started = self.popen.start()
         self.enterContext(mock.patch.object(manager, "_improve"))
+        self.enterContext(mock.patch.object(manager, "_recruit"))
         self.resting: dict[str, float] = {}
         self._rest = mock.patch.object(task, "resting", side_effect=lambda now=None: dict(self.resting))
         self._rest.start()
@@ -241,6 +242,47 @@ class ManagerTest(unittest.TestCase):
             cli.cmd_manager(["--json"])
         self.assertEqual(json.loads(out.getvalue())[0]["action"], "report")
         self.assertEqual(len(manager.inbox()), 1)
+
+
+class RecruitHookTest(unittest.TestCase):
+    """manager._recruit (team/S13): HR recruits only when due, and its failure never stops the sweep."""
+
+    def setUp(self):
+        for p in (mock.patch.object(manager.gitutil, "toplevel", return_value=Path("/repo")),
+                  mock.patch.object(manager.hr, "recruit", return_value=["hire tidier"])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_g3_recruits_only_when_due(self):
+        err = io.StringIO()
+        with mock.patch.object(manager.hr, "due", return_value=False), redirect_stderr(err):
+            manager._recruit(NOW)
+        manager.hr.recruit.assert_not_called()
+        with mock.patch.object(manager.hr, "due", return_value=True), redirect_stderr(err):
+            manager._recruit(NOW)
+        manager.hr.recruit.assert_called_once_with(NOW, Path("/repo"), act=True)
+        self.assertEqual(err.getvalue(), "hr: hire tidier\n")
+
+    def test_g3_a_failure_is_one_line_and_the_sweep_goes_on(self):
+        for exc in (RuntimeError("boom"), SystemExit("bad overlay")):
+            err = io.StringIO()
+            with mock.patch.object(manager.hr, "due", return_value=True), \
+                    mock.patch.object(manager.hr, "recruit", side_effect=exc), redirect_stderr(err):
+                manager._recruit(NOW)
+            self.assertEqual(err.getvalue(), f"recruit failed: {type(exc).__name__}: {exc}\n")
+
+    def test_the_sweep_calls_recruit_after_improve_only_when_acting(self):
+        order = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(store, "ROOT", Path(tmp)), \
+                mock.patch.dict(os.environ, {"AGEHA_FACTS_DIR": str(Path(tmp) / "facts")}), \
+                mock.patch.object(manager, "_learn"), \
+                mock.patch.object(manager, "_improve", side_effect=lambda now: order.append("improve")), \
+                mock.patch.object(manager, "_recruit", side_effect=lambda now: order.append("recruit")):
+            manager.sweep(NOW, act=False)
+            self.assertEqual(order, [])
+            manager.sweep(NOW, act=True)
+        self.assertEqual(order, ["improve", "recruit"])
 
 
 def _pinned(**values):

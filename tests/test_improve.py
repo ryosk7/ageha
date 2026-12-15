@@ -85,6 +85,23 @@ class ImproveTest(Fixture):
         for path in (args[5], args[6]):
             self.assertTrue(Path(path).is_relative_to(self.state / "improve" / i.id))
 
+    def test_g5_hr_proposals_are_left_to_chief(self):
+        hire = issues.file("hire tidier", "evidence", "hr_hire", "hr", key="hire:tidier")
+        other = issues.file("flaky test", "b", "flaky", "manager")
+        self.answer(decision="none", reason="no change needed")
+        improve.run(self.repo, 1000.0)
+        self.assertEqual(issues.get(other.id).owner, "improve")
+        got = issues.get(hire.id)
+        self.assertEqual((got.state, got.owner, [h["what"] for h in got.history]), ("open", "", ["filed"]))
+
+    def test_g5_only_hr_proposals_open_is_no_open_issue(self):
+        issues.file("hire tidier", "e", "hr_hire", "hr", key="hire:tidier")
+        issues.file("retire builder", "e", "hr_retire", "hr", key="retire:builder")
+        call = self.answer(spec=SMALL)
+        self.assertEqual(improve.run(self.repo, 1000.0), "no open issue")
+        call.assert_not_called()
+        self.assertEqual([i.state for i in issues.all()], ["open", "open"])
+
     def _refused(self, line_part: str, **reply):
         i = issues.file("t", "b", "flaky", "manager")
         self.answer(**reply)

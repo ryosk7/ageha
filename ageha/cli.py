@@ -14,9 +14,11 @@
   ageha hr [--file]          each reviewer's missed blocking findings (found by another reviewer of the same
                                round) in 14 days, and proposals for reviewers who miss most (--file: file them
                                as issues, one open issue per reviewer)
+  ageha hr --recruit [--dry-run]  HR reads the whole record now and proposes hires and retirements of bots, filed
+                               for chief as hr_hire / hr_retire issues (--dry-run: print them, file nothing)
   ageha hire NAME              make HR's drafted bot NAME one of your bots and close its `hire:NAME` issue
-  ageha improve [--dry-run]    the improvement bot works the oldest open issue: the architect drafts one small spec,
-                               checked and queued (--dry-run: take, comment and queue nothing)
+  ageha improve [--dry-run]    the improvement bot works the oldest open issue (HR's proposals are left to chief):
+                               the architect drafts one small spec, checked and queued (--dry-run: take, comment and queue nothing)
   ageha manager [--dry-run] [--json]  recheck merges that failed because main moved, resume transient stops once,
                                report the rest to chief's inbox (--dry-run: start and write nothing)
   ageha watch [ID [--feed]] [--once]  the agents at work (keys: Enter details, t tab, p pane, i instruct the
@@ -211,8 +213,20 @@ def cmd_hr(argv: list[str]) -> int:
     from agentkit import hr
     ap = argparse.ArgumentParser(prog="ageha hr")
     ap.add_argument("--file", action="store_true")
+    ap.add_argument("--recruit", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     now = time.time()
+    if args.recruit:
+        from agentkit import gitutil
+        try:
+            repo = gitutil.toplevel(Path.cwd())
+        except gitutil.GitError:
+            print("ageha hr --recruit: run it inside a git repository (it reads the record there)", file=sys.stderr)
+            return 2
+        for line in hr.recruit(now, repo, act=not args.dry_run):
+            print(line)
+        return 0
     for name, (m, c) in hr.missed(now).items():
         print(f"{name} {m}/{c} {m / c:.2f}")
     for line in hr.run(now, act=args.file):
