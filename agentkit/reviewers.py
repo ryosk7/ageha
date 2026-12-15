@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -30,6 +31,8 @@ from .registry import Model
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = Path(os.environ.get("AGENTKIT_CONFIG", ROOT / "agentkit.json"))
 WHEN_VALUES = ("risky", "always")
+# git refuses concurrent worktree changes on one repository (its lock); parallel reviewers take turns.
+_WORKTREE_LOCK = threading.Lock()
 
 
 def _configured_names() -> list[str] | None:
@@ -73,14 +76,16 @@ def _one(model: Model, wt: Path, prompt: str, log_dir: Path, n: int, scratch: Pa
     tmp = Path(tempfile.mkdtemp(prefix=f"agentkit-{model.name}-"))
     copy = tmp / "wt"
     try:
-        subprocess.run(["git", "-C", str(wt), "worktree", "add", "-q", "--detach", str(copy), "HEAD"],
-                       check=True, capture_output=True)
+        with _WORKTREE_LOCK:
+            subprocess.run(["git", "-C", str(wt), "worktree", "add", "-q", "--detach", str(copy), "HEAD"],
+                           check=True, capture_output=True)
         return model.name, agents.review_code(model, copy, prompt, log_dir / f"review-{n}-{model.name}.txt", scratch,
                                               guarantees=guarantees, decision_ids=decision_ids)
     except (agents.AgentError, subprocess.CalledProcessError, OSError) as e:
         return model.name, f"{type(e).__name__}: {e}"
     finally:
-        subprocess.run(["git", "-C", str(wt), "worktree", "remove", "--force", str(copy)], capture_output=True)
+        with _WORKTREE_LOCK:
+            subprocess.run(["git", "-C", str(wt), "worktree", "remove", "--force", str(copy)], capture_output=True)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
