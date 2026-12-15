@@ -250,6 +250,8 @@ class RuntimeTest(unittest.TestCase):
         self.assertTrue(settings["sandbox"]["enabled"])
         self.assertIn(str(self.seen["done"]), settings["hooks"]["Stop"][0]["hooks"][0]["command"])
         self.assertEqual(cmd[cmd.index("--allowedTools") + 1], ",".join(runtimes.EDIT_ALLOWED))
+        self.assertEqual(cmd[cmd.index("--disallowedTools") + 1], ",".join(runtimes.EDIT_DENIED))
+        self.assertIs(settings["sandbox"]["autoAllowBashIfSandboxed"], True)
         self.assertEqual((reply.session_id, reply.text), ("s9", "report"))
         self.assertIn("interactive", reply.log and Path(reply.log).read_text())
 

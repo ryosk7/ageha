@@ -15,7 +15,7 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from agentkit import decide  # noqa: E402
+from agentkit import decide, runtimes  # noqa: E402
 from agentkit.agents import (CONTRACT_PROMPT, CONSULT_KINDS, GUARANTEE_PARAGRAPH,  # noqa: E402
                              normalize_contract, parse_consult)
 AGENT_TASK = HERE.parent / "bin" / "agent-task"
@@ -136,12 +136,15 @@ class TaskLoopTest(RepoFixture):
         argv = json.loads((self.fake / "argv-implement-1.json").read_text())
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "acceptEdits")
         allowed = argv[argv.index("--allowedTools") + 1]
-        self.assertIn("Bash(make *)", allowed)
+        self.assertIn("Bash", allowed.split(","))  # any command, inside the OS sandbox
+        denied = argv[argv.index("--disallowedTools") + 1].split(",")
+        for rule in ("Bash(git push*)", "Bash(sudo*)", *runtimes.EDIT_DENIED):
+            self.assertIn(rule, denied)
         self.assertIn("--strict-mcp-config", argv)  # no MCP tool definitions in the implementer's context
         self.assertEqual(argv[argv.index("--tools") + 1], "Read,Edit,Write,Glob,Grep,Bash,Skill")
         for kind in ("contract", "review"):
             self.assertIn("--strict-mcp-config", json.loads((self.fake / f"argv-{kind}-1.json").read_text()))
-        self.assertNotIn("Bash(rm", allowed)
+        self.assertFalse([a for a in allowed.split(",") if a.startswith("Bash(")])  # no prefix rules left
 
     def test_the_implementer_runs_confined_and_never_unconfined(self):
         self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
