@@ -1,0 +1,270 @@
+"""`ageha browser serve` (agentkit/browser.py; roadmap environment/S6, D-0067): the dev server and a headless MCP
+server in a loopback-only namespace. No real bwrap, browser or network: bwrap is only built as an argv, and the
+inner part runs with a fake `npx` and a fake dev server on loopback."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agentkit import browser, tunables  # noqa: E402
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def write_exec(p: Path, text: str) -> Path:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    p.chmod(0o755)
+    return p
+
+
+def gone(pid: int, wait: float = 5.0) -> bool:
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.out = self.root / "out"
+        self.bin = self.root / "fakebin"
+        write_exec(self.bin / "npx", '#!/bin/sh\nprintf "%s\\n" "$@" > "$NPX_ARGS"\nif [ -n "$NPX_STDIN" ]; then cat > "$NPX_STDIN"; fi\n')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake_dev(self, port: int) -> Path:
+        """A .ageha/browser.json dev server that records its pid and whether fd 0 is /dev/null, then listens."""
+        rec = self.root / "dev.json"
+        code = ("import json, os, socket, sys\n"
+                "s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                "s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen()\n"
+                "null = os.fstat(0).st_rdev == os.stat('/dev/null').st_rdev\n"
+                "open(sys.argv[2], 'w').write(json.dumps({'pid': os.getpid(), 'devnull': null}))\n"
+                "while True: s.accept()[0].close()\n")
+        (self.repo / ".ageha").mkdir()
+        (self.repo / ".ageha" / "browser.json").write_text(
+            json.dumps({"dev": [sys.executable, "-c", code, str(port), str(rec)], "port": port}))
+        return rec
+
+    def env(self) -> dict:
+        return {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                "NPX_ARGS": str(self.root / "npx.args"), "NPX_STDIN": str(self.root / "npx.stdin")}
+
+
+class DevCommandTest(Base):
+    def test_order_and_port(self):  # G2
+        self.assertIsNone(browser.dev_command(self.repo))
+        self.assertEqual(browser.dev_port(self.repo), 3000)
+        (self.repo / "package.json").write_text(json.dumps({"scripts": {"build": "x"}}))
+        self.assertIsNone(browser.dev_command(self.repo))
+        (self.repo / "package.json").write_text(json.dumps({"scripts": {"dev": "vite"}}))
+        self.assertEqual(browser.dev_command(self.repo), ["npm", "run", "dev"])
+        dev = self.repo / "bin" / "dev"
+        dev.parent.mkdir()
+        dev.write_text("#!/bin/sh\n")
+        self.assertEqual(browser.dev_command(self.repo), ["npm", "run", "dev"])  # not executable
+        dev.chmod(0o755)
+        self.assertEqual(browser.dev_command(self.repo), [str(dev)])
+        (self.repo / ".ageha").mkdir()
+        (self.repo / ".ageha" / "browser.json").write_text(json.dumps({"dev": ["make", "serve"], "port": 8080}))
+        self.assertEqual(browser.dev_command(self.repo), ["make", "serve"])
+        self.assertEqual(browser.dev_port(self.repo), 8080)
+
+
+class ArgvTest(Base):
+    def test_namespace_shape(self):  # G1
+        a = browser.argv(self.repo, self.out)
+        self.assertEqual(a[0], "bwrap")
+        self.assertIn("--unshare-net", a)
+        self.assertIn("--die-with-parent", a)
+        self.assertNotIn("--share-net", a)
+        self.assertEqual(float(a[-1]), tunables.value("browser_port_wait_s"))  # read outside the namespace
+        self.assertIn(["--bind", str(self.out), str(self.out)], [a[i:i + 3] for i in range(len(a))])
+
+    def test_home_is_hidden_but_for_the_read_set(self):  # G6
+        home = self.root / "home"
+        (home / ".ssh").mkdir(parents=True)
+        (home / ".cache" / "ms-playwright").mkdir(parents=True)
+        write_exec(home / ".config" / "tool" / "bin" / "node", "#!/bin/sh\n")
+        (self.repo / "package.json").write_text("{}")
+        env = {"HOME": str(home), "PATH": f"{home / '.config/tool/bin'}{os.pathsep}{os.environ.get('PATH', '')}"}
+        with mock.patch.dict(os.environ, env):
+            a = browser.argv(self.repo, self.out)
+        a = a[:a.index("--")]
+        self.assertNotIn("--dev-bind", a)
+        binds = [(i, a[i], Path(a[i + 1])) for i, x in enumerate(a) if x in ("--bind", "--ro-bind")]
+        self.assertEqual(binds[0][1:], ("--ro-bind", Path("/")))
+        for target in ("/tmp", "/run", str(home)):
+            t = a.index("--tmpfs", a.index(target) - 1)
+            self.assertEqual(a[t + 1], target)
+            for i, _, src in binds[1:]:
+                if src.is_relative_to(target):
+                    self.assertLess(t, i, f"--tmpfs {target} after a bind of {src}")
+        self.assertEqual({src for _, kind, src in binds if kind == "--bind"}, {self.repo, self.out})
+        for _, _, src in binds[1:]:
+            self.assertFalse(home.is_relative_to(src), src)
+            self.assertFalse(src.is_relative_to(home / ".ssh") or src.is_relative_to(home / ".config"), src)
+        self.assertIn((("--ro-bind", home / ".cache" / "ms-playwright")), [(k, s) for _, k, s in binds])
+
+
+    def git_worktree(self, home: Path, bare: Path) -> Path:
+        """A linked worktree (outside home) of the bare repository `bare`; its git dirs are `bare` and its
+        worktrees/wt admin dir."""
+        env = {**os.environ, "HOME": str(home), "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
+               "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+        def git(*args, stdin=""):
+            return subprocess.run(["git", f"--git-dir={bare}", *args], input=stdin, env=env, check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        bare.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], env=env, check=True)
+        commit = git("commit-tree", git("mktree"), "-m", "init")
+        git("update-ref", "refs/heads/main", commit)
+        wt = self.root / "wt"
+        git("worktree", "add", "-q", str(wt), "main")
+        return wt
+
+    def test_read_paths_keep_git_dirs_and_drop_forbidden_or_missing(self):  # G6, the filter in read_paths
+        home = self.root / "home"
+        (home / ".cache" / "ms-playwright").mkdir(parents=True)
+        for bare, kept in ((home / "src" / "proj.git", True), (home / ".config" / "proj.git", False)):
+            with self.subTest(bare=str(bare)):
+                wt = self.git_worktree(home, bare)
+                with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                    paths = browser.read_paths(wt)
+                git_dirs = {str(bare), str(bare / "worktrees" / "wt")}
+                if kept:  # the read list: the common dir too, not only the worktree's admin dir
+                    self.assertLessEqual(git_dirs, set(paths))
+                else:
+                    self.assertFalse(git_dirs & set(paths))
+                for p in map(Path, paths):
+                    self.assertTrue(p.exists(), p)
+                    self.assertTrue(p.is_relative_to(home) and p != home, p)
+                    self.assertFalse(p.is_relative_to(home / ".config"), p)
+                self.assertNotIn(str(home / ".cargo"), paths)  # in TOOLCHAIN_READ, missing here
+                subprocess.run(["git", f"--git-dir={bare}", "worktree", "remove", "--force", str(wt)], check=True,
+                               env={**os.environ, "HOME": str(home)})
+
+
+class LoopbackTest(Base):
+    def run_loopback(self, flags: str, result=None):
+        f = self.root / "flags"
+        f.write_text(flags + "\n")
+        log = io.StringIO()
+        with mock.patch.object(browser.subprocess, "run", return_value=result) as run:
+            browser._loopback(log, f)
+        return run, log.getvalue()
+
+    def test_up_is_left_alone(self):
+        for flags in ("0x9", "0x1"):
+            run, log = self.run_loopback(flags)
+            run.assert_not_called()
+            self.assertEqual(log, "")
+
+    def test_down_runs_ip_with_its_output_captured_and_logs_a_failure(self):
+        failed = subprocess.CompletedProcess([], 2, "", "RTNETLINK answers: Operation not permitted\n")
+        for flags in ("0x8", "0x10"):  # 0x10: hex, IFF_UP clear
+            run, log = self.run_loopback(flags, failed)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["ip", "link", "set", "lo", "up"])
+            self.assertTrue(run.call_args.kwargs.get("capture_output"))  # stdout is the MCP stream
+            self.assertIs(run.call_args.kwargs.get("stdin"), subprocess.DEVNULL)
+            self.assertIn("Operation not permitted", log)
+
+
+class InnerTest(Base):
+    def test_mcp_server_starts_and_dev_server_is_stopped(self):  # G3
+        port = free_port()
+        rec = self.fake_dev(port)
+        env = self.env()
+        del env["NPX_STDIN"]  # in-process: the fake npx leaves the test runner's stdin alone
+        with mock.patch.dict(os.environ, env, clear=True):
+            rc = browser.inner(self.repo, self.out, 60)
+        self.assertEqual(rc, 0)
+        args = (self.root / "npx.args").read_text().splitlines()
+        for want in ("--no-install", browser.MCP_PACKAGE, "--headless", "--isolated", str(self.out)):
+            self.assertIn(want, args)
+        self.assertEqual(args[args.index("--browser") + 1], "chromium")  # G9
+        self.assertNotIn("--executable-path", args)
+        self.assertTrue(gone(json.loads(rec.read_text())["pid"]))
+
+    def run_inner(self, stdin: bytes) -> subprocess.CompletedProcess:
+        a = browser.argv(self.repo, self.out)
+        return subprocess.run(a[a.index("--") + 1:], cwd=self.repo, env=self.env(), input=stdin,
+                              capture_output=True, timeout=60)
+
+    def test_checkout_importable_from_any_repository(self):  # G7
+        r = self.run_inner(b"")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(browser.MCP_PACKAGE, (self.root / "npx.args").read_text().splitlines())
+
+    def test_broken_config_still_starts_the_mcp_server(self):
+        (self.repo / ".ageha").mkdir()
+        for text in ("{not json", json.dumps({"dev": "npm run dev"})):
+            (self.repo / ".ageha" / "browser.json").write_text(text)
+            r = self.run_inner(b"")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(browser.MCP_PACKAGE, (self.root / "npx.args").read_text().splitlines())
+            self.assertIn("no dev server", (self.out / "dev.log").read_text())
+
+    def test_stdin_goes_to_the_mcp_server_only(self):  # G8
+        rec = self.fake_dev(free_port())
+        line = b'{"jsonrpc": "2.0", "id": 1, "method": "initialize"}\n'
+        r = self.run_inner(line)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        dev = json.loads(rec.read_text())
+        self.assertTrue(dev["devnull"])
+        self.assertEqual((self.root / "npx.stdin").read_bytes(), line)
+        self.assertTrue(gone(dev["pid"]))
+
+
+class CliTest(Base):
+    def test_config_prints_mcp_json(self):  # G4
+        from ageha import cli
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["browser", "config"]), 0)
+        server = json.loads(out.getvalue())["mcpServers"]["playwright"]
+        self.assertEqual(server["args"], ["browser", "serve"])
+        self.assertTrue(server["command"].endswith("bin/ageha"))
+
+    def test_serve_execs_the_namespace(self):
+        from ageha import cli
+        with mock.patch("agentkit.gitutil.toplevel", return_value=self.repo), \
+                mock.patch.object(os, "execvp") as execvp:
+            cli.main(["browser", "serve", "--out", str(self.out)])
+        cmd, a = execvp.call_args.args
+        self.assertEqual((cmd, a[0]), ("bwrap", "bwrap"))
+        self.assertIn(["--bind", str(self.out), str(self.out)], [a[i:i + 3] for i in range(len(a))])
+        self.assertTrue(self.out.is_dir())
+
+
+if __name__ == "__main__":
+    unittest.main()
