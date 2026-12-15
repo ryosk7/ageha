@@ -203,6 +203,53 @@ class DecisionsNoticeTest(unittest.TestCase):
         self.assertIn("chief's record cannot be read", text)
         self.assertIn("PROJECT-MARKER", text)
 
+    # ---- changes merged without the person (roadmap team/S6): next to the record, never cut
+
+    MERGED = ("2 changes merged without you since you last looked: `ageha merged` lists them, "
+              "`ageha revert ID` undoes one.")
+
+    def _auto_merged(self, *tids):
+        from agentkit import events, store
+        from agentkit.store import Status, Task
+        from unittest import mock
+        with mock.patch.object(store, "ROOT", self.state):
+            for tid in tids:
+                Task(id=tid, repo="", base="main", base_sha="0" * 40, mode="remote", title=tid, status=Status.MERGED,
+                     merge_commit="abc", pr_url="https://github.com/o/r/pull/1").save()
+                events.append(tid, "merged", commit="abc", pr="https://github.com/o/r/pull/1", human=False)
+
+    def test_unseen_merges_are_counted_and_not_marked_seen(self):  # G2, G3
+        self._auto_merged("t-a", "t-b")
+        text = self.run_hook()
+        self.assertIn(self.MERGED, text)
+        self.assertLess(text.index(self.MERGED), text.index("PERSONAL-MARKER"))
+        self.assertFalse((self.state / "merged.seen").exists())
+        self.assertIn(self.MERGED, self.run_hook())  # a second session start still reports them
+
+    def test_the_count_survives_the_cut_and_alone_is_content(self):  # G2
+        self._auto_merged("t-a", "t-b")
+        here = self._ageha([(f"D-{n:04d}", "none", "word " * 60) for n in range(10, 30)])
+        text, dn = self._notice(here, max_chars=50)
+        self.assertIn("[cut at", text)
+        self.assertTrue(text.startswith(dn.RULES + "\n\n" + self.MERGED), text[:600])
+        import decisions_notice
+        from agentkit import store
+        from unittest import mock
+        with mock.patch.object(decisions_notice, "sources", return_value=[]), \
+                mock.patch.object(store, "ROOT", self.state):
+            self.assertEqual(decisions_notice.notice(str(self.repo)), decisions_notice.RULES + "\n\n" + self.MERGED)
+        self.assertFalse((self.state / "merged.seen").exists())
+
+    def test_a_failure_reading_the_count_adds_nothing(self):
+        from agentkit import autorevert
+        from unittest import mock
+        self._auto_merged("t-a", "t-b")
+        here = self._ageha([("D-0005", "none", "AGEHA-SMALL one.")])
+        with mock.patch.object(autorevert, "unseen", side_effect=OSError("broken")):
+            text, _ = self._notice(here)
+        self.assertNotIn("merged without you", text)
+        self.assertIn("PERSONAL-MARKER", text)
+
 
 if __name__ == "__main__":
     unittest.main()

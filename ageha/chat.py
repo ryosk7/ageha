@@ -16,9 +16,10 @@ import subprocess
 import sys
 import termios
 import threading
+import time
 from pathlib import Path
 
-from agentkit import spec, store
+from agentkit import autorevert, spec, store
 from agentkit.text import say
 
 from . import approval, chatlog, chief, fleet, team, views
@@ -328,6 +329,19 @@ def _chief_banner(c: chief.Chief) -> str:
     return f"chief: {m.name} (on this machine)"
 
 
+def merged_line() -> str | None:
+    """The startup line saying how many changes merged without the person since they last looked (team/S6,
+    D-0051); None when there are none or they cannot be read. Nothing is marked seen."""
+    try:
+        n = len(autorevert.unseen(time.time()))
+    except Exception:  # a broken state dir must not stop the chat from starting
+        return None
+    if not n:
+        return None
+    return say("{n} changes merged without you since you last looked: `ageha merged` lists them, "
+               "`ageha revert ID` undoes one.", n=n)
+
+
 def run(conversation: str = "main", input_fn=input, out=None, start_dir: Path | None = None) -> int:
     """Run the line-based chat on `conversation`. Returns 0 on EOF or `/quit`, 130 on Ctrl-C."""
     stream = sys.stdout if out is None else out
@@ -350,6 +364,9 @@ def run(conversation: str = "main", input_fn=input, out=None, start_dir: Path | 
     _, ctx_warning = chief.context_messages()
     if ctx_warning is not None:
         startup_lines.append(ctx_warning)
+    merged = merged_line()
+    if merged is not None:
+        startup_lines.append(merged)
     banner_printed = False
 
     def refresh(*, initial: bool = False) -> bool:
