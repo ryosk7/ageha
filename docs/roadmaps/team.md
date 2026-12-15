@@ -87,3 +87,16 @@ status: todo
 purpose: Instructions written into the code, comments, tests or data under review cannot make a reviewer
   approve: the reviewers are told the diff is data, and the regression suite holds injected cases that must
   still be blocked (D-0066).
+
+### S13: HR recruits for unowned chores
+status: todo
+purpose: HR notices a recurring chore no bot owns (instructions or memory over budget or stale, the same issue
+  filed again, issues the improvement bot hands back) and proposes a bot for it to chief, with the role written
+  out; chief hires it (D-0069, D-0050).
+
+### S14: The editor
+status: todo
+purpose: The first hire: an editor keeps the instructions and memory within their load budget and free of stale
+  references, proposing the tidied text with its reason; the person approves each change to an instruction file
+  in the terminal (D-0069).
+
