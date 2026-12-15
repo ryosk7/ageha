@@ -1,6 +1,7 @@
 """`ageha browser serve` (agentkit/browser.py; roadmap environment/S6, D-0067): the dev server and a headless MCP
 server in a loopback-only namespace. No real bwrap, browser or network: bwrap is only built as an argv, and the
-inner part runs with a fake `npx` and a fake dev server on loopback."""
+inner part runs with a fake installed `playwright-mcp` (under a temp XDG_DATA_HOME) and a fake dev server on
+loopback."""
 
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -53,8 +54,10 @@ class Base(unittest.TestCase):
         self.repo = self.root / "repo"
         self.repo.mkdir()
         self.out = self.root / "out"
-        self.bin = self.root / "fakebin"
-        write_exec(self.bin / "npx", '#!/bin/sh\nprintf "%s\\n" "$@" > "$NPX_ARGS"\nif [ -n "$NPX_STDIN" ]; then cat > "$NPX_STDIN"; fi\n')
+        self.data = self.root / "data"
+        self.mcp = self.data / "ageha" / "browser" / "node_modules" / ".bin" / "playwright-mcp"
+        write_exec(self.mcp, '#!/bin/sh\nprintf "%s\\n" "$0" "$@" > "$MCP_ARGS"\n'
+                             'if [ -n "$MCP_STDIN" ]; then cat > "$MCP_STDIN"; fi\n')
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -74,8 +77,11 @@ class Base(unittest.TestCase):
         return rec
 
     def env(self) -> dict:
-        return {**os.environ, "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}",
-                "NPX_ARGS": str(self.root / "npx.args"), "NPX_STDIN": str(self.root / "npx.stdin")}
+        return {**os.environ, "XDG_DATA_HOME": str(self.data),
+                "MCP_ARGS": str(self.root / "mcp.args"), "MCP_STDIN": str(self.root / "mcp.stdin")}
+
+    def args(self) -> list[str]:
+        return (self.root / "mcp.args").read_text().splitlines()
 
 
 class DevCommandTest(Base):
@@ -204,16 +210,43 @@ class InnerTest(Base):
         port = free_port()
         rec = self.fake_dev(port)
         env = self.env()
-        del env["NPX_STDIN"]  # in-process: the fake npx leaves the test runner's stdin alone
+        del env["MCP_STDIN"]  # in-process: the fake server leaves the test runner's stdin alone
         with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(browser.mcp_bin(), self.mcp)
             rc = browser.inner(self.repo, self.out, 60)
         self.assertEqual(rc, 0)
-        args = (self.root / "npx.args").read_text().splitlines()
-        for want in ("--no-install", browser.MCP_PACKAGE, "--headless", "--isolated", str(self.out)):
+        args = self.args()
+        self.assertEqual(args[0], str(self.mcp))  # the install `ageha setup` made, never fetched at run time
+        for want in ("--headless", "--isolated", str(self.out)):
             self.assertIn(want, args)
+        self.assertFalse(any("npx" in a for a in args), args)
         self.assertEqual(args[args.index("--browser") + 1], "chromium")  # G9
         self.assertNotIn("--executable-path", args)
         self.assertTrue(gone(json.loads(rec.read_text())["pid"]))
+
+    def test_without_the_install_it_says_run_ageha_setup(self):  # G2 of the install task
+        rec = self.fake_dev(free_port())
+        self.mcp.unlink()
+        env = self.env()
+        del env["MCP_STDIN"]
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), redirect_stderr(err):
+            rc = browser.inner(self.repo, self.out, 60)
+        self.assertEqual(rc, 1)
+        self.assertIn("run ageha setup", (self.out / "dev.log").read_text())
+        self.assertIn("run ageha setup", err.getvalue())
+        self.assertFalse((self.root / "mcp.args").exists())
+        self.assertTrue(gone(json.loads(rec.read_text())["pid"]))
+
+    def test_the_install_is_in_the_read_set(self):
+        home = self.root / "home"
+        data = home / ".local" / "share"
+        write_exec(data / "ageha" / "browser" / "node_modules" / ".bin" / "playwright-mcp", "#!/bin/sh\n")
+        env = {"HOME": str(home)}
+        with mock.patch.dict(os.environ, env):
+            os.environ.pop("XDG_DATA_HOME", None)
+            self.assertEqual(browser.install_dir(), data / "ageha" / "browser")
+            self.assertIn(str(data / "ageha" / "browser"), browser.read_paths(self.repo))
 
     def run_inner(self, stdin: bytes) -> subprocess.CompletedProcess:
         a = browser.argv(self.repo, self.out)
@@ -223,7 +256,7 @@ class InnerTest(Base):
     def test_checkout_importable_from_any_repository(self):  # G7
         r = self.run_inner(b"")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(browser.MCP_PACKAGE, (self.root / "npx.args").read_text().splitlines())
+        self.assertEqual(self.args()[0], str(self.mcp))
 
     def test_broken_config_still_starts_the_mcp_server(self):
         (self.repo / ".ageha").mkdir()
@@ -231,7 +264,7 @@ class InnerTest(Base):
             (self.repo / ".ageha" / "browser.json").write_text(text)
             r = self.run_inner(b"")
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn(browser.MCP_PACKAGE, (self.root / "npx.args").read_text().splitlines())
+            self.assertEqual(self.args()[0], str(self.mcp))
             self.assertIn("no dev server", (self.out / "dev.log").read_text())
 
     def test_stdin_goes_to_the_mcp_server_only(self):  # G8
@@ -241,7 +274,7 @@ class InnerTest(Base):
         self.assertEqual(r.returncode, 0, r.stderr)
         dev = json.loads(rec.read_text())
         self.assertTrue(dev["devnull"])
-        self.assertEqual((self.root / "npx.stdin").read_bytes(), line)
+        self.assertEqual((self.root / "mcp.stdin").read_bytes(), line)
         self.assertTrue(gone(dev["pid"]))
 
 

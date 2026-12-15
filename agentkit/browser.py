@@ -4,7 +4,8 @@ MCP server run together in a network namespace with only loopback, speaking MCP 
 `argv` builds the bwrap command (`ageha browser serve` execs it): the root read-only, $HOME an empty tmpfs with
 only the implementer sandbox's read set visible, /tmp and /run empty, writable only the repository and the out
 dir. Inside, `inner` starts the dev server (stdin /dev/null: stdin is the MCP request stream), waits for its port,
-then forks: the child execs the pinned MCP server, the parent waits for it and terminates the dev server's group.
+then forks: the child execs the pinned MCP server `ageha setup` installed (never fetched here), the parent waits
+for it and terminates the dev server's group.
 """
 
 from __future__ import annotations
@@ -20,9 +21,18 @@ from pathlib import Path
 
 from . import runtimes, toolchain, tunables
 
-MCP_PACKAGE = "@playwright/mcp@0.0.41"
+MCP_PACKAGE = "@playwright/mcp@0.0.87"
 CODE = "import sys; sys.path.insert(0, sys.argv.pop(1)); from agentkit.browser import main; sys.exit(main(sys.argv[1:]))"
 CHECKOUT = Path(__file__).resolve().parent.parent
+
+
+def install_dir() -> Path:
+    """Where `ageha setup` installs MCP_PACKAGE: $XDG_DATA_HOME/ageha/browser (default ~/.local/share/...)."""
+    return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "ageha" / "browser"
+
+
+def mcp_bin() -> Path:
+    return install_dir() / "node_modules" / ".bin" / "playwright-mcp"
 
 
 def _config(repo: Path) -> dict:
@@ -57,7 +67,7 @@ def read_paths(repo: Path) -> list[str]:
     cands = [*(Path(p).expanduser() for p in runtimes.TOOLCHAIN_READ),
              *map(Path, toolchain.detect(Path(repo), dict(os.environ)).read),
              *map(Path, runtimes._git_dirs(Path(repo))[0]), *map(Path, runtimes._venv_read_paths()),
-             home / ".cache" / "ms-playwright", Path(sys.prefix), CHECKOUT]
+             home / ".cache" / "ms-playwright", install_dir(), Path(sys.prefix), CHECKOUT]
     return list(dict.fromkeys(str(p) for p in cands if p.exists() and not toolchain._forbidden(p, home)))
 
 
@@ -140,13 +150,21 @@ def inner(repo: Path, out_dir: Path, wait_s: float) -> int:
                 log.write(f"ageha browser: the dev server did not start: {exc}\n")
             if proc is not None:
                 _wait_port(proc, port, wait_s, log)
+    if not mcp_bin().exists():
+        msg = "ageha browser: not installed; run ageha setup\n"
+        with open(out_dir / "dev.log", "a") as log:
+            log.write(msg)
+        sys.stderr.write(msg)
+        if proc is not None:
+            _stop(proc)
+        return 1
     # --browser chromium: Playwright's bundled Chromium (~/.cache/ms-playwright), not the branded Chrome channel
-    mcp = ["npx", "--no-install", MCP_PACKAGE, "--browser", "chromium", "--headless", "--isolated", "--output-dir",
+    mcp = [str(mcp_bin()), "--browser", "chromium", "--headless", "--isolated", "--output-dir",
            str(out_dir), "--no-sandbox"]
     pid = os.fork()
     if pid == 0:
         try:
-            os.execvp(mcp[0], mcp)
+            os.execv(mcp[0], mcp)
         finally:
             os._exit(127)
     # SIGTERM/SIGHUP (the MCP client closing) go to the MCP server, so this parent still stops the dev server.

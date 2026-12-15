@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,8 +24,11 @@ class SetupTest(unittest.TestCase):
         self.write_overlay({"impl": {"config_dir": str(self.config_dir), "aliases": ["my-local"]}})
         from ageha import setup
         self.setup = setup
-        env = {**os.environ, "AGEHA_REGISTRY": str(HERE / "models.test.json"), "AGEHA_MODELS_OVERLAY": str(self.overlay)}
+        env = {**os.environ, "AGEHA_REGISTRY": str(HERE / "models.test.json"), "AGEHA_MODELS_OVERLAY": str(self.overlay),
+               "XDG_DATA_HOME": str(base / "data")}
         self.patches = [mock.patch.object(setup, "BIN", base / "bin"), mock.patch.dict(os.environ, env, clear=True),
+                        # no real npm or download (BrowserStepTest covers the step)
+                        mock.patch.object(setup, "_browser", return_value=setup.Step("browser", True, "skipped")),
                         mock.patch.object(setup, "VENV", base / "venv"),
                         mock.patch.object(setup, "SYSTEMD", base / "systemd"),
                         mock.patch.object(setup, "SYSTEMCTL", "true"),
@@ -185,6 +189,132 @@ class SetupTest(unittest.TestCase):
     def test_deps_are_pinned_exactly(self):
         d = self.setup.deps()
         self.assertTrue(all(v and v[0].isdigit() for v in d["python"].values()))
+
+
+FAKE_NPM = """#!%s
+import json, os, sys
+from pathlib import Path
+with open(os.environ["CALLS"], "a") as f:
+    f.write(json.dumps(["npm", *sys.argv[1:]]) + "\\n")
+if os.environ.get("NPM_FAIL"):
+    print("npm ERR! network unreachable", file=sys.stderr)
+    sys.exit(1)
+mods = Path(sys.argv[sys.argv.index("--prefix") + 1]) / "node_modules"
+(mods / "@playwright" / "mcp").mkdir(parents=True, exist_ok=True)
+(mods / "@playwright" / "mcp" / "package.json").write_text(json.dumps({"version": "0.0.87"}))
+(mods / ".bin").mkdir(exist_ok=True)
+for name in ("playwright", "playwright-mcp"):
+    (mods / ".bin" / name).write_text(open(os.environ["FAKE_PLAYWRIGHT"]).read())
+    (mods / ".bin" / name).chmod(0o755)
+"""
+
+FAKE_PLAYWRIGHT = """#!%s
+import json, os, sys
+from pathlib import Path
+with open(os.environ["CALLS"], "a") as f:
+    f.write(json.dumps(["playwright", *sys.argv[1:]]) + "\\n")
+(Path.home() / ".cache" / "ms-playwright" / "chromium-1187").mkdir(parents=True, exist_ok=True)
+"""
+
+
+class BrowserStepTest(unittest.TestCase):
+    """The `browser` step against a temp HOME and XDG_DATA_HOME, with a fake npm and Playwright on PATH."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.home, self.calls, fakebin = base / "home", base / "calls.jsonl", base / "fakebin"
+        self.home.mkdir()
+        fakebin.mkdir()
+        (fakebin / "npm").write_text(FAKE_NPM % sys.executable)
+        (fakebin / "npm").chmod(0o755)
+        (base / "playwright.py").write_text(FAKE_PLAYWRIGHT % sys.executable)
+        env = {"HOME": str(self.home), "XDG_DATA_HOME": str(base / "data"), "PATH": str(fakebin),
+               "CALLS": str(self.calls), "FAKE_PLAYWRIGHT": str(base / "playwright.py")}
+        self.env = mock.patch.dict(os.environ, env, clear=True)
+        self.env.start()
+        from agentkit import browser
+        from ageha import setup
+        self.browser, self.setup = browser, setup
+        self.assertEqual(browser.install_dir(), base / "data" / "ageha" / "browser")
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def recorded(self) -> list[list[str]]:
+        return [json.loads(line) for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
+
+    def install(self, chromium: bool) -> None:
+        """A fake install as the fake npm makes it, without recording a call."""
+        subprocess.run([os.environ["PATH"] + "/npm", "install", "--prefix", str(self.browser.install_dir())],
+                       check=True, env={**os.environ, "CALLS": os.devnull})
+        if chromium:
+            (self.home / ".cache" / "ms-playwright" / "chromium-1187").mkdir(parents=True)
+
+    def test_check_only_is_not_ok_without_the_install_and_ok_with_it(self):  # G3
+        step = self.setup._browser(False)
+        self.assertEqual((step.name, step.ok, step.detail), ("browser", False, "not installed"))
+        self.install(chromium=True)
+        step = self.setup._browser(False)
+        self.assertEqual((step.ok, step.detail), (True, self.browser.MCP_PACKAGE))
+        self.assertEqual(self.recorded(), [])
+
+    def test_another_version_is_not_installed(self):
+        self.install(chromium=True)
+        meta = self.browser.install_dir() / "node_modules" / "@playwright" / "mcp" / "package.json"
+        meta.write_text(json.dumps({"version": "0.0.41"}))
+        self.assertEqual(self.setup._browser(False).detail, "not installed")
+
+    def test_a_partial_install_is_not_installed_and_npm_reinstalls_it(self):
+        self.install(chromium=True)
+        meta = self.browser.install_dir() / "node_modules" / "@playwright" / "mcp" / "package.json"
+        for broken in ("{not json", None):  # unreadable, then missing; the bin is still there
+            with self.subTest(broken=broken):
+                meta.unlink(missing_ok=True)
+                if broken is not None:
+                    meta.write_text(broken)
+                self.assertTrue(self.browser.mcp_bin().exists())
+                self.assertEqual(self.setup._browser(False).detail, "not installed")
+        self.assertTrue(self.setup._browser(True).ok)
+        self.assertEqual([c[:2] for c in self.recorded()], [["npm", "install"], ["playwright", "install"]])
+
+    def test_apply_installs_the_package_then_chromium(self):  # G3
+        step = self.setup._browser(True)
+        self.assertEqual((step.ok, step.detail), (True, self.browser.MCP_PACKAGE))
+        d = str(self.browser.install_dir())
+        self.assertEqual(self.recorded(), [["npm", "install", "--prefix", d, "--no-fund", "--no-audit",
+                                            self.browser.MCP_PACKAGE], ["playwright", "install", "chromium"]])
+        self.assertTrue(self.setup._browser(False).ok)
+
+    def test_missing_chromium_is_installed_without_npm(self):  # G5
+        self.install(chromium=False)
+        step = self.setup._browser(False)
+        self.assertEqual((step.ok, step.detail), (False, "chromium not installed"))
+        cache = self.home / ".cache" / "ms-playwright"
+        (cache / "ffmpeg-1011").mkdir(parents=True)  # Playwright's other downloads share the cache
+        (cache / "chromium-1187.lock").write_text("")  # a file, not a browser directory
+        step = self.setup._browser(False)
+        self.assertEqual((step.ok, step.detail), (False, "chromium not installed"))
+        (Path(os.environ["PATH"]) / "npm").unlink()  # npm is not needed when the package is there
+        self.assertTrue(self.setup._browser(True).ok)
+        self.assertEqual(self.recorded(), [["playwright", "install", "chromium"]])
+        self.assertTrue(self.setup._browser(False).ok)
+
+    def test_failures_are_not_ok_steps(self):
+        os.environ["NPM_FAIL"] = "1"
+        step = self.setup._browser(True)
+        self.assertFalse(step.ok)
+        self.assertEqual(step.detail, "npm install failed: npm ERR! network unreachable")
+        (Path(os.environ["PATH"]) / "npm").unlink()
+        step = self.setup._browser(True)
+        self.assertEqual((step.ok, step.detail), (False, "npm is not installed"))
+
+    def test_run_ends_with_the_browser_step(self):
+        with mock.patch.object(self.setup, "_browser", return_value=self.setup.Step("browser", True, "x")) as b:
+            steps = self.setup.run(apply=False)
+        b.assert_called_once_with(False)
+        self.assertEqual(steps[-1].name, "browser")
 
 
 class DepsTest(unittest.TestCase):
