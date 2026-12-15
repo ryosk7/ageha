@@ -69,7 +69,8 @@ purpose: An SRE-like bot measures from the record and the Langfuse traces, quest
   improvements toward ten times faster through the pipeline (D-0053, D-0037).
 
 ### S10: A shared issue store
-status: todo
+status: done
+pr: 117
 purpose: One local issue store every agent can read and write (`ageha issues`): the manager and the PdM file
   what they cannot resolve, the improvement bot takes each new issue, and every issue keeps its history and
   owner until closed (D-0054). Comes before S2, which files into it.
