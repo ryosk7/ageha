@@ -400,7 +400,7 @@ class PipelineFoundationTest(RepoFixture):
         rc, r = self.run_task()
         self.assertEqual(rc, 0, r)
         self.assertEqual(self.git("log", "-1", "--format=%an <%ae>"), "Repo Owner <owner@example.com>")
-        self.assertIn("Co-authored-by: agent-task <agent-task@localhost>", self.git("log", "-1", "--format=%B"))
+        self.assertNotIn("co-authored-by", self.git("log", "-1", "--format=%B").lower())
 
     def test_sigterm_stops_cleanly_and_keeps_the_work(self):
         self.script("implement-1.sh", "echo '# partial' >> calc.py; touch \"$FAKE_DIR/started\"; sleep 30\n")

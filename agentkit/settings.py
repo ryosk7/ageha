@@ -38,7 +38,7 @@ KEYS = {k.name: k for k in (
     Key("language", "en", False, "text"),
     Key("commit_name", "", True, "text"),     # empty: the repository's git user, else the agent's own identity
     Key("commit_email", "", True, "text"),
-    Key("extra_trailer", "", True, "text"),   # one more line under the agent's Co-authored-by, e.g. for the model
+    Key("extra_trailer", "", True, "text"),   # optional extra trailer line in squash commits
     Key("merge_mode", "auto", True, "choice", ("auto", "local", "remote")),
     Key("notify_command", [], True, "argv"),  # argv; {title} and {body} are filled in (agentkit/notify.py)
     Key("chief_context_messages", TUNABLE, False, "count"),
