@@ -95,7 +95,7 @@ def questions(ask: Ask, out, current: dict, per_project: bool = False) -> dict:
     name, email = current["commit_name"], current["commit_email"]
     git_name, git_email = _git_identity()
     out("")
-    out("Agents' commits carry a 'Co-authored-by' line for the agent; the author is a person.")
+    out("Commits are authored by the person and carry no co-author lines.")
     mode = _choose(ask, out, "Who is the author of the agents' commits?", [
         ("self", f"You: {name or git_name or '?'} <{email or git_email or '?'}>"),
         ("custom", "Another name and email"),
@@ -109,8 +109,8 @@ def questions(ask: Ask, out, current: dict, per_project: bool = False) -> dict:
     else:
         got["commit_name"], got["commit_email"] = "", ""
     out("")
-    got["extra_trailer"] = _text(ask, out, "One more line under the agent's credit in squash commits, such as "
-                                 "'Co-Authored-By: Model <noreply@example.com>' ('-' for none)",
+    got["extra_trailer"] = _text(ask, out, "An optional extra trailer line in squash commits, such as "
+                                 "'Reviewed-on: https://example.com/review/1' ('-' for none)",
                                  current["extra_trailer"], lambda v: settings.check("extra_trailer", v))
     out("")
     got["merge_mode"] = _choose(ask, out, "How should a finished task merge?", [

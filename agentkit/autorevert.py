@@ -109,7 +109,7 @@ def revert(task_id: str, repo: Path | None = None) -> str:
         if not lines:
             raise SystemExit("gh pr create printed no PR url")
         url = lines[-1].strip()
-        _gh("pr", "merge", url, "--merge", cwd=wt)
+        _gh("pr", "merge", url, "--merge", "--author-email", gitutil.author_email(repo), cwd=wt)
         events.append(t.id, "reverted", pr=url, commit=t.merge_commit)
         return url
     finally:

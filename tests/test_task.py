@@ -1815,6 +1815,26 @@ class GithubModeTest(RepoFixture):
         self.assertIn("Agent-Task:", self.origin_main())
         self.assertIn("--match-head-commit", self.gh_log())
 
+    def test_github_merge_names_author_email_subject_and_body_without_co_author(self):
+        self.env["AGEHA_SETTINGS_DIR"] = str(Path(self.tmp.name) / "cfg")
+        self.git("config", "user.name", "Repo Owner")
+        self.git("config", "user.email", "owner@example.com")
+        for k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+            self.env.pop(k)
+        self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
+        rc, r = self.run_gh("pass")
+        self.assertEqual((rc, r["status"]), (0, "merged"), r)
+        merge_call = self.gh_log().split("\npr merge ", 1)[1].split("\npr view ", 1)[0]
+        self.assertIn("--squash", merge_call)
+        self.assertIn("--author-email owner@example.com", merge_call)
+        self.assertIn("--subject Add div (#1)", merge_call)
+        self.assertIn("--body ", merge_call)
+        body = merge_call.split("--body ", 1)[1]
+        self.assertNotIn("co-authored-by", body.lower())
+        self.assertIn("Agent-Task:", body)
+        self.assertFalse(body.startswith(("Add div", "\n")), body)
+        self.assertNotIn("co-authored-by", self.origin_main().lower())
+
     def test_github_no_ci_still_merges_on_local_verify(self):
         self.script("implement-1.sh", "echo 'x = 1' >> calc.py\n")
         rc, r = self.run_gh("none")

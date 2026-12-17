@@ -994,7 +994,7 @@ def _commit_resolved(state: RoundState) -> None:
     if gitutil.git(state.wt, "diff", "--cached", "--name-only") == "":
         return
     gitutil.git(state.wt, *gitutil.identity_args(state.wt), "commit", "-q", "--no-verify", "-m",
-                gitutil.with_trailer(f"agent-task {state.t.id} round {state.n}: resolved dependency request"))
+                f"agent-task {state.t.id} round {state.n}: resolved dependency request")
     if "head" in state.rnd:
         state.rnd["head"] = gitutil.rev(state.wt, "HEAD")
         state.rnd["tree"] = gitutil.git(state.wt, "rev-parse", "HEAD^{tree}")
@@ -1573,8 +1573,7 @@ def _prepare(t: Task, spec: Spec, onto: str) -> list[str]:
         if not v.ok:
             raise GateFailure(f"{v.label} fails on the rebased code ({v.summary}):\n{v.tail[-2000:]}")
     gitutil.git(wt, "reset", "-q", "--soft", onto)
-    gitutil.git(wt, *gitutil.identity_args(wt), "commit", "-q", "--no-verify", "-m",
-                gitutil.with_trailer(_squash_message(t, spec)))
+    gitutil.git(wt, *gitutil.identity_args(wt), "commit", "-q", "--no-verify", "-m", _squash_message(t, spec))
     ch = gitutil.changes(wt, onto)
     extra = policy.parse_extra_globs(_base_policy_text(Path(t.repo), onto))
     return policy.human_review_reasons(ch, gitutil.diff(wt, onto), spec.allowed_paths, extra)
@@ -1666,7 +1665,10 @@ def _finalize_remote(t: Task, spec: Spec, approved_by_human: bool, report: bool 
     checks = _gh("pr", "checks", t.pr_url, "--watch", "--interval", "20", cwd=wt, check=False)
     if checks.returncode != 0 and "no checks reported" not in (checks.stderr + checks.stdout):
         raise GateFailure(f"CI failed on {t.pr_url}:\n{(checks.stdout + checks.stderr)[-1500:]}")
-    _gh("pr", "merge", t.pr_url, "--squash", "--match-head-commit", head, cwd=wt)
+    pr_num = t.pr_url.rstrip("/").rsplit("/", 1)[-1]
+    _, _, body = _squash_message(t, spec).partition("\n\n")
+    _gh("pr", "merge", t.pr_url, "--squash", "--match-head-commit", head,
+        "--author-email", gitutil.author_email(wt), "--subject", f"{spec.title} (#{pr_num})", "--body", body, cwd=wt)
     view = json.loads(_gh("pr", "view", t.pr_url, "--json", "mergeCommit", cwd=wt).stdout)
     t.merge_commit = (view.get("mergeCommit") or {}).get("oid")
     gitutil.git(wt, "push", "-q", "origin", "--delete", t.branch, check=False)

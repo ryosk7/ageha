@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 from ageha import cli  # noqa: E402
-from agentkit import autorevert, events, human, store  # noqa: E402
+from agentkit import autorevert, events, human, settings, store  # noqa: E402
 from agentkit.store import Status, Task  # noqa: E402
 
 NOW = 2_000_000_000.0
@@ -200,7 +200,7 @@ class RevertTest(StateMixin, unittest.TestCase):
         self.assertEqual(create[create.index("--head") + 1], branch)
         self.assertEqual(create[create.index("--title") + 1], "Revert: title t-a")
         self.assertTrue(create[create.index("--body") + 1].strip())
-        self.assertEqual(merge, ["pr", "merge", url, "--merge"])
+        self.assertEqual(merge, ["pr", "merge", url, "--merge", "--author-email", "t@x"])
         reverted = [e for e in events.for_task("t-a") if e.type == "reverted"]
         self.assertEqual([e.payload["pr"] for e in reverted], [url])
         self.assertEqual(git(self.repo, "worktree", "list").count("\n"), 0)  # the temporary worktree is gone
@@ -213,6 +213,16 @@ class RevertTest(StateMixin, unittest.TestCase):
 
     def test_reverts_a_squash_commit(self):
         self.check_revert(two_parents=False)
+
+    def test_revert_uses_configured_commit_email(self):
+        settings.set_user({"commit_name": "Ann", "commit_email": "ann@example.com"})
+        commit = self.land(two_parents=False)
+        t = self.task("t-b", repo=self.repo, merge_commit=commit)
+        url = autorevert.revert("t-b", self.repo)
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertEqual(calls[1], ["pr", "merge", url, "--merge", "--author-email", "ann@example.com"])
+        self.assertEqual(git(self.origin, "log", "-1", "--format=%ae", f"refs/heads/revert/{t.short}"),
+                         "ann@example.com")
 
     def test_failing_gh_records_nothing(self):
         commit = self.land(two_parents=False)

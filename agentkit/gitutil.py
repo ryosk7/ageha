@@ -36,24 +36,30 @@ def is_clean(cwd: Path) -> bool:
 
 
 AGENT_NAME, AGENT_EMAIL = "agent-task", "agent-task@localhost"
-CO_AUTHOR_TRAILER = f"Co-authored-by: {AGENT_NAME} <{AGENT_EMAIL}>"
+
+
+def _identity(cwd: Path) -> tuple[str, str, bool]:
+    """(name, email, explicit): the identity commits use, and whether it must be passed via -c."""
+    from . import settings
+    name, email = settings.get("commit_name", cwd), settings.get("commit_email", cwd)
+    if name and email:
+        return name, email, True
+    git_name, git_email = git(cwd, "config", "user.name", check=False), git(cwd, "config", "user.email", check=False)
+    if git_name and git_email:
+        return git_name, git_email, False
+    return AGENT_NAME, AGENT_EMAIL, True
 
 
 def identity_args(cwd: Path) -> list[str]:
     """Commit as the person chosen in the settings (commit_name and commit_email, per project or overall), else
-    as the repository's configured user; the agent is credited as co-author in the message. Fall back to the
-    agent identity when neither is there."""
-    from . import settings
-    name, email = settings.get("commit_name", cwd), settings.get("commit_email", cwd)
-    if name and email:
-        return ["-c", f"user.name={name}", "-c", f"user.email={email}"]
-    if git(cwd, "config", "user.email", check=False) and git(cwd, "config", "user.name", check=False):
-        return []
-    return ["-c", f"user.name={AGENT_NAME}", "-c", f"user.email={AGENT_EMAIL}"]
+    as the repository's configured user. Fall back to the agent identity when neither is there."""
+    name, email, explicit = _identity(cwd)
+    return ["-c", f"user.name={name}", "-c", f"user.email={email}"] if explicit else []
 
 
-def with_trailer(message: str) -> str:
-    return message if CO_AUTHOR_TRAILER in message else f"{message.rstrip()}\n\n{CO_AUTHOR_TRAILER}"
+def author_email(cwd: Path) -> str:
+    """The email address `identity_args` commits as."""
+    return _identity(cwd)[1]
 
 
 # Build and test byproducts the harness itself creates by running `make verify` between rounds. They are never the
@@ -101,7 +107,7 @@ def commit_all(cwd: Path, message: str) -> bool:
     stage_all(cwd)
     if git(cwd, "diff", "--cached", "--name-only") == "":
         return False
-    git(cwd, *identity_args(cwd), "commit", "-q", "--no-verify", "-m", with_trailer(message))
+    git(cwd, *identity_args(cwd), "commit", "-q", "--no-verify", "-m", message)
     return True
 
 

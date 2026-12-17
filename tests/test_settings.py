@@ -120,6 +120,17 @@ class UseTest(Base):
         with mock.patch.object(gitutil, "git", return_value=""):  # no git user either: the agent's identity
             self.assertIn(f"user.email={gitutil.AGENT_EMAIL}", gitutil.identity_args(self.repo))
 
+    def test_author_email_matches_identity_args(self):
+        git(self.repo, "config", "user.name", "Repo Owner")
+        git(self.repo, "config", "user.email", "owner@example.com")
+        self.assertEqual(gitutil.author_email(self.repo), "owner@example.com")
+        settings.set_user({"commit_name": "Ann", "commit_email": "ann@example.com"})
+        self.assertEqual(gitutil.author_email(self.repo), "ann@example.com")
+        settings.set_project(settings.project_root(self.repo), {"commit_name": "", "commit_email": ""})
+        self.assertEqual(gitutil.author_email(self.repo), "owner@example.com")
+        with mock.patch.object(gitutil, "git", return_value=""):
+            self.assertEqual(gitutil.author_email(self.repo), gitutil.AGENT_EMAIL)
+
     def test_the_merge_mode_setting_wins_over_detection(self):
         settings.set_project(settings.project_root(self.repo), {"merge_mode": "remote"})
         self.assertEqual(task.detect_mode(self.repo), "remote")
@@ -176,6 +187,18 @@ class OnboardingTest(Base):
         self.assertEqual(got["notify_command"], ["x"])
         self.assertTrue(any("number" in line for line in out))
         self.assertTrue(any("email" in line for line in out))
+
+    def test_onboarding_prompts_carry_no_co_authored_by_text(self):
+        out, prompts = [], []
+        it = iter(["", "3", "-", "", ""])
+        def ask(prompt):
+            prompts.append(prompt)
+            return next(it)
+        with mock.patch.object(onboarding, "_git_identity", return_value=("", "")):
+            onboarding.questions(ask, out.append, onboarding.effective(None))
+        combined = "\n".join(out + prompts).lower()
+        self.assertNotIn("co-authored-by", combined)
+        self.assertIn("no co-author", combined)
 
     def test_per_project_questions_skip_the_language_and_save_beside_the_repository_not_in_it(self):
         out = []
