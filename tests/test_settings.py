@@ -151,6 +151,50 @@ class LayersTest(Base):
         self.assertEqual(settings.get("roles", self.repo), {"implement": "claude", "review": "codex"})
         self.assertEqual(settings.get("disabled_models", self.repo), ["x", "y"])
 
+    def test_direct_edit_requires_project_and_tty_for_on(self):
+        root = settings.project_root(self.repo)
+        self.assertEqual(settings.get("direct_edit", self.repo), "off")
+
+        for val in ("on", "off"):
+            with self.subTest(user_val=val), self.assertRaises(settings.SettingsError) as ctx:
+                settings.set_user({"direct_edit": val})
+            self.assertIn("--project", str(ctx.exception))
+            self.assertNotIn("models.local.json", str(ctx.exception))
+
+        for in_tty, out_tty, val in ((False, False, "on"), (True, False, "on"), (False, True, "on"),
+                                     (False, False, " on ")):
+            with self.subTest(in_tty=in_tty, out_tty=out_tty, val=val), \
+                    mock.patch.object(sys.stdin, "isatty", return_value=in_tty), \
+                    mock.patch.object(sys.stdout, "isatty", return_value=out_tty), \
+                    self.assertRaises(settings.SettingsError) as ctx:
+                settings.set_project(root, {"direct_edit": val})
+            self.assertEqual(str(ctx.exception), "only the person sets direct_edit, at an interactive terminal")
+
+        with mock.patch.object(sys.stdin, "isatty", return_value=False), \
+                mock.patch.object(sys.stdout, "isatty", return_value=False):
+            settings.set_project(root, {"direct_edit": "off"})
+            self.assertEqual(settings.get("direct_edit", self.repo), "off")
+            with self.assertRaises(settings.SettingsError):
+                settings.set_project(root, {"direct_edit": "maybe"})
+
+        with mock.patch.object(sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(sys.stdout, "isatty", return_value=True):
+            pfile = settings.set_project(root, {"direct_edit": "on"})
+        self.assertEqual(settings.get("direct_edit", self.repo), "on")
+
+        lines: list[str] = []
+        self.assertEqual(onboarding.main(["show", "--project", "-C", str(self.repo)], out=lines.append), 0)
+        self.assertIn(f'  direct_edit = "on"   ({pfile})', lines)
+
+        with mock.patch.object(sys.stdin, "isatty", return_value=False), \
+                mock.patch.object(sys.stdout, "isatty", return_value=False):
+            settings.unset("direct_edit", root)
+        self.assertEqual(settings.get("direct_edit", self.repo), "off")
+
+        settings.user_file().parent.mkdir(parents=True, exist_ok=True)
+        settings.user_file().write_text(json.dumps({"direct_edit": "on"}), encoding="utf-8")
+        self.assertEqual(settings.get("direct_edit", self.repo), "off")
+
 
 class UseTest(Base):
     def test_commits_are_authored_as_the_chosen_person(self):
