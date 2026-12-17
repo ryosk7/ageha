@@ -60,7 +60,8 @@ def main(argv: list[str]) -> int:
     if not 2 <= a.n <= 4:
         ap.error("-n must be between 2 and 4")
     from agentkit import fit, registry
-    models, roles = registry.load(), registry.roles()
+    repo = Path(a.dir)
+    models, roles = registry.load(repo), registry.roles(repo)
     n = fit.parallel_attempts(fit.implementer(models, roles), a.n)
     if n < 2:
         print(say("The implementer model handles only one request at a time, so competing gains nothing "

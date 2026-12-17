@@ -111,12 +111,16 @@ def _squash_message(t: Task, spec: Spec) -> str:
 RESTING = "out of service (resting or unavailable in this task)"
 
 
+def _task_repo(t: Task) -> Path | None:
+    return Path(t.repo) if isinstance(t.repo, (str, os.PathLike)) and t.repo else None
+
+
 def _unavailable_reasons(t: Task) -> list[str]:
     """A configured reviewer that could not review the final round: merged must mean all of them approved,
     except a resting one when a reviewer of another family than the implementer's reviewed (D-0061), or, while
     self-review is allowed (D-0063), when two independent sessions reviewed (D-0064 item 2)."""
     last = (t.rounds[-1].get("review") or {}) if t.rounds else {}
-    models = registry.load()
+    models = registry.load(_task_repo(t))
     impl = models.get(t.team.get("implementer", ""))
     other_family = impl is not None and any(
         n in models and models[n].family != impl.family for n in last.get("reviewers", []))
@@ -423,7 +427,8 @@ last_substitutions: list[str] = []
 _DROPPABLE = (("review",), ("architect",), ("review", "architect"))
 
 
-def _available_cast(exclude: set[str] = frozenset(), pins: dict[str, str] | None = None) -> fit.Team:
+def _available_cast(exclude: set[str] = frozenset(), pins: dict[str, str] | None = None,
+                    repo: Path | None = None) -> fit.Team:
     """The cast from the models in service: resting ones and `exclude` are left out, and so are role pins that
     name them (the role is then derived from traits among the rest). `pins` add to the configured ones.
     When the pins break independence (fit.NoModel), the review pin, then the architect pin, then both are set
@@ -432,8 +437,8 @@ def _available_cast(exclude: set[str] = frozenset(), pins: dict[str, str] | None
     global last_substitutions
     last_substitutions = []
     out = set(exclude) | set(resting())
-    models = {k: m for k, m in registry.load().items() if k not in out}
-    roles = {r: n for r, n in {**(registry.roles() or {}), **(pins or {})}.items() if n not in out}
+    models = {k: m for k, m in registry.load(repo).items() if k not in out}
+    roles = {r: n for r, n in {**(registry.roles(repo) or {}), **(pins or {})}.items() if n not in out}
     self_review = registry.self_review_allowed()
     fit._resolve_pins(models, roles)  # a pin to no such model is a mistake to stop on, never substituted
     try:
@@ -472,7 +477,7 @@ def _below_prior(cast: fit.Team) -> list[str]:
             and any(getattr(m, k) < v for k, v in fit.NEEDS[role].items())]
 
 
-def _queued_cast(entry: str) -> fit.Team:
+def _queued_cast(entry: str, repo: Path | None = None) -> fit.Team:
     """The cast a queued entry was admitted with (queue.fill), taken as pins. When it cannot be had any more (a
     reserved model went to rest), the entry fails with `cast_changed` before any task record is written."""
     try:
@@ -480,7 +485,7 @@ def _queued_cast(entry: str) -> fit.Team:
     except queue.QueueError as e:
         raise SystemExit(f"agent-task: queue entry {entry}: {e}") from None
     try:
-        cast = _available_cast(pins={PIN_KEY[f]: n for f, n in reserved.items() if n})
+        cast = _available_cast(pins={PIN_KEY[f]: n for f, n in reserved.items() if n}, repo=repo)
     except fit.NoModel:
         cast = None
     if cast is None or _cast_names(cast) != reserved:
@@ -488,10 +493,10 @@ def _queued_cast(entry: str) -> fit.Team:
         raise SystemExit(f"agent-task: queue entry {entry}: cast_changed (a model it was admitted with is out of "
                          "service)")
     # the reserved cast is passed as pins, so it substitutes nothing itself: what it set aside at admission
-    # (queue._reserve takes `_available_cast()`) is read against the configured pins
+    # (queue._reserve takes `_available_cast(repo=...)`) is read against the configured pins
     global last_substitutions
     out = resting()
-    configured = registry.roles() or {}
+    configured = registry.roles(repo) or {}
     last_substitutions = [f"{pin} pinned to {configured[pin]}: substituted by {_name(getattr(cast, f))} "
                           "(reserved in the queue)" for f, pin in PIN_KEY.items()
                           if pin in ("review", "architect") and configured.get(pin)
@@ -515,6 +520,7 @@ def _recast(t: Task, cast: fit.Team, role: str, err: "agents.AgentError") -> boo
     if failed.name not in out:
         out.append(failed.name)
     until = rest(failed.name, str(err)) if err.kind == "rate_limited" else None
+    repo = _task_repo(t)
     try:
         # An endpoint's room is read and the new team published in one holding of the queue lock (shared with
         # queue.fill's admission): models on endpoints other tasks hold to capacity are left out (D-0033).
@@ -524,11 +530,11 @@ def _recast(t: Task, cast: fit.Team, role: str, err: "agents.AgentError") -> boo
             # reviewer outside the implementer's family, the architect never the contract reviewer). A model that
             # has amended this task's spec never becomes the contract reviewer that judges the amendment, unless
             # self-review is allowed (registry.self_review_allowed, D-0064): then each call is a fresh context.
-            new = _available_cast(gone)
+            new = _available_cast(gone, repo=repo)
             authors = set(t.context.get("amended_by", []))
             if new.contract.name in authors and not registry.self_review_allowed():
-                judge = _available_cast(gone | authors).contract
-                new = _available_cast(gone, {"contract": judge.name})
+                judge = _available_cast(gone | authors, repo=repo).contract
+                new = _available_cast(gone, {"contract": judge.name}, repo=repo)
             if getattr(new, role) is None:
                 raise fit.NoModel(f"no model in service can take the {role} role")
             changed = {f: (getattr(new, f).name if getattr(new, f) else None) for f in ROLE_FIELDS
@@ -609,8 +615,8 @@ def run(repo_dir: Path, spec: Spec, base: str | None, mode: str | None, resume_f
     spent = check_budget(repo, spec, resume_from, over_budget)
     # a resume that keeps its task's spec continues that work: only a new spec is checked for its size
     size = check_size(spec, over_budget) if resume_from is None or not _same_spec(resume_from, spec) else []
-    models = registry.load()
-    cast = _queued_cast(entry) if entry else _available_cast()
+    models = registry.load(repo)
+    cast = _queued_cast(entry, repo=repo) if entry else _available_cast(repo=repo)
     substituted = list(last_substitutions)  # read now: any later cast (queue.busy_models) overwrites it
     base = base or (resume_from.base if resume_from else None) or gitutil.current_branch(repo)
     if not base:
@@ -1907,7 +1913,7 @@ def continue_task(t: Task) -> int:
     if graph.awaits_approval(t):
         _say(f"task {t.id} waits for a human approval (`ageha approve {t.id}`); nothing to continue")
         return EXIT[Status.NEEDS_HUMAN]
-    models = registry.load()
+    models = registry.load(_task_repo(t))
     cast = _cast_from_team(t.team, models)  # before the task is touched: a gone name stops here, naming it
     resume_from = store.load(t.resumed_from) if t.resumed_from else None
     t.status = Status.RUNNING
@@ -1949,10 +1955,11 @@ def _resume_new_task(old: Task, spec: Spec | None, over_budget: str) -> int:
     new task. `continue_task` falls back here when its checkpoint has nothing left to run."""
     from .spec import parse
     spec = spec or parse((old.dir / "spec.md").read_text())
-    check_budget(gitutil.toplevel(Path(old.repo)), spec, old, over_budget)  # before the old PR is closed
+    repo = gitutil.toplevel(Path(old.repo))
+    check_budget(repo, spec, old, over_budget)  # before the old PR is closed
     if not _same_spec(old, spec):
         check_size(spec, over_budget)
-    _available_cast()
+    _available_cast(repo=repo)
     if old.mode == "remote" and old.pr_url:
         _gh("pr", "close", old.pr_url, cwd=Path(old.repo), check=False)
     return run(Path(old.repo), spec, None, None, resume_from=old, over_budget=over_budget)

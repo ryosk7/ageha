@@ -23,7 +23,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from agentkit import settings
+from agentkit import registry, settings
 
 LANGUAGES = (("en", "English"), ("ja", "Japanese"), ("zh", "Chinese"), ("ko", "Korean"), ("es", "Spanish"),
              ("fr", "French"), ("de", "German"))
@@ -144,7 +144,7 @@ def _source(name: str, repo: Path | None) -> str:
     root = settings.project_root(repo) if repo else None
     if root and settings.KEYS[name].project and name in settings.project(root):
         return str(settings.project_file(root))
-    if name in settings.user():
+    if not settings.KEYS[name].project_only and name in settings.user():
         return str(settings.user_file())
     if name in settings.LEGACY and _legacy(name):
         return "models.local.json (older place)"
@@ -152,8 +152,24 @@ def _source(name: str, repo: Path | None) -> str:
 
 
 def _legacy(name: str) -> object:
-    from agentkit import registry
     return registry.overlay().get(settings.LEGACY[name])
+
+
+def _show_line(name: str, repo: Path, here: Path | None) -> str:
+    if name == "roles":
+        effective_roles = registry.roles(repo)
+        val = json.dumps(effective_roles, ensure_ascii=False, sort_keys=True)
+        if not effective_roles:
+            return f"  roles = {val}   (default)"
+        proj_roles = settings.project(here).get("roles") if here else None
+        proj_keys = set(proj_roles) if isinstance(proj_roles, dict) else set()
+        proj_path = str(settings.project_file(here)) if here else ""
+        src = "; ".join(f"{r}: {proj_path if r in proj_keys else 'models.local.json'}" for r in sorted(effective_roles))
+        return f"  roles = {val}   ({src})"
+    if name == "disabled_models":
+        val = json.dumps(settings.get(name, repo), ensure_ascii=False, sort_keys=True)
+        return f"  disabled_models = {val}   ({_source(name, repo)})"
+    return f"  {name} = {json.dumps(settings.get(name, repo), ensure_ascii=False)}   ({_source(name, repo)})"
 
 
 def main(argv: list[str], ask: Ask = input, out=print) -> int:
@@ -171,10 +187,10 @@ def main(argv: list[str], ask: Ask = input, out=print) -> int:
         return 2
     try:
         if a.action == "show":
-            here = settings.project_root(a.dir)
+            here = root or settings.project_root(a.dir)
             out(f"project: {here or '(not in a repository)'}")
             for name in settings.KEYS:
-                out(f"  {name} = {json.dumps(settings.get(name, a.dir), ensure_ascii=False)}   ({_source(name, a.dir)})")
+                out(_show_line(name, a.dir, here))
             return 0
         if a.action == "set":
             if not a.key or a.value is None:

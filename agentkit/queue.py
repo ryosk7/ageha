@@ -208,17 +208,21 @@ def _live_running(tasks) -> list:
 
 def _held(d: dict, tasks, models: dict, candidate, skip_task: str | None = None) -> collections.Counter:
     """How many tasks and entries hold each scope. A running live task holds its team's scopes (the candidate
-    cast's when its team is still empty: `candidate()`), a `starting` entry its recorded cast's."""
+    cast's when its team is still empty: `candidate(t)`), a `starting` entry its recorded cast's."""
     held: collections.Counter = collections.Counter()
     for t in _live_running(tasks):
         if t.id == skip_task:
             continue
-        names = [n for n in t.team.values() if n] or candidate()
+        names = [n for n in t.team.values() if n] or candidate(t)
         held.update(_scopes(names, models))
     for e in d["entries"]:
         if e["state"] == "starting":
             held.update(_scopes(e["cast"].values(), models))
     return held
+
+
+def _repo_path(value) -> Path | None:
+    return Path(value) if isinstance(value, (str, os.PathLike)) and value else None
 
 
 def busy_models(task_id: str) -> set[str]:
@@ -227,9 +231,9 @@ def busy_models(task_id: str) -> set[str]:
     from . import task as taskmod
     models = registry.load()
 
-    def candidate() -> list[str]:
+    def candidate(t) -> list[str]:
         try:
-            return list(_names(taskmod._available_cast()).values())
+            return list(_names(taskmod._available_cast(repo=_repo_path(t.repo))).values())
         except SystemExit:
             return []
 
@@ -291,14 +295,24 @@ def _reserve(now: float | None) -> Entry | None:
                          and all(_merged(a, d, by_id) for a in e["after"])), None)
             if cand is None:
                 return None
+            cand_repo = _repo_path(cand.get("repo"))
             try:
-                cast = taskmod._available_cast()
+                cast = taskmod._available_cast(repo=cand_repo)
             except SystemExit as e:  # fit.NoModel, or an unreadable role pin
                 print(f"ageha queue: nothing starts: {e}", file=sys.stderr)
                 return None
             names = _names(cast)
             models = registry.load()
-            held = _held(d, all_tasks, models, lambda: list(names.values()))
+
+            def candidate(t) -> list[str]:
+                if t.repo == cand["repo"]:
+                    return list(names.values())
+                try:
+                    return list(_names(taskmod._available_cast(repo=_repo_path(t.repo))).values())
+                except SystemExit:
+                    return []
+
+            held = _held(d, all_tasks, models, candidate)
             cap = _capacity(models)
             if any(held[s] >= cap.get(s, 0) for s in _scopes(names.values(), models)):
                 return None
