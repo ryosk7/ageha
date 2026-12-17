@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,7 +31,7 @@ class Key:
     project: bool          # may differ per project
     kind: str              # "text" | "choice" | "argv" | "count" | "map" | "names"
     choices: tuple[str, ...] = ()
-    project_only: bool = False  # set only with --project; machine-wide value lives in models.local.json
+    project_only: bool = False  # set only with --project; never stored in settings.json
 
 
 TUNABLE = object()  # the default is the tunable of the same name, read when the setting is (agentkit/tunables.py)
@@ -45,6 +46,7 @@ KEYS = {k.name: k for k in (
     Key("chief_context_messages", TUNABLE, False, "count"),
     Key("roles", {}, True, "map", project_only=True),
     Key("disabled_models", [], True, "names", project_only=True),
+    Key("direct_edit", "off", True, "choice", ("off", "on"), project_only=True),
 )}
 LEGACY = {"language": "language", "extra_trailer": "squash_trailer", "notify_command": "notify_command"}
 ONBOARDED = "onboarded"
@@ -235,6 +237,8 @@ def set_user(values: dict, onboarding_done: bool = False) -> None:
     d = user()
     for name, value in values.items():
         if name in KEYS and KEYS[name].project_only:
+            if name == "direct_edit":
+                raise SettingsError("direct_edit is per-repository; set it with --project")
             raise SettingsError(f"{name} is per-repository; set it with --project; "
                                 "the machine-wide value lives in models.local.json")
         d[name] = check(name, value)
@@ -249,7 +253,10 @@ def set_project(root: Path, values: dict) -> Path:
     for name, value in values.items():
         if not KEYS.get(name, Key(name, None, True, "text")).project:
             raise SettingsError(f"{name} is the same in every project; set it without --project")
-        d[name] = check(name, value)
+        checked = check(name, value)
+        if name == "direct_edit" and checked == "on" and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            raise SettingsError("only the person sets direct_edit, at an interactive terminal")
+        d[name] = checked
     d["path"] = str(root)  # which repository this file is for, for a person reading it
     _write(f, d)
     return f
