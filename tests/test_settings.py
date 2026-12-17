@@ -195,6 +195,25 @@ class LayersTest(Base):
         settings.user_file().write_text(json.dumps({"direct_edit": "on"}), encoding="utf-8")
         self.assertEqual(settings.get("direct_edit", self.repo), "off")
 
+    def test_content_language_is_per_repository_and_needs_no_terminal(self):
+        root = settings.project_root(self.repo)
+        self.assertEqual(settings.get("content_language", self.repo), "")
+        with self.assertRaises(settings.SettingsError) as ctx:
+            settings.set_user({"content_language": "en"})
+        self.assertIn("--project", str(ctx.exception))
+        self.assertNotIn("models.local.json", str(ctx.exception))
+        with mock.patch.object(sys.stdin, "isatty", return_value=False), \
+                mock.patch.object(sys.stdout, "isatty", return_value=False):
+            pfile = settings.set_project(root, {"content_language": "en"})
+            self.assertEqual(settings.get("content_language", self.repo), "en")
+            lines: list[str] = []
+            self.assertEqual(onboarding.main(["show", "--project", "-C", str(self.repo)], out=lines.append), 0)
+            self.assertIn(f'  content_language = "en"   ({pfile})', lines)
+            settings.set_project(root, {"content_language": ""})
+            self.assertEqual(settings.get("content_language", self.repo), "")
+            with self.assertRaises(settings.SettingsError):
+                settings.set_project(root, {"content_language": "ja"})
+
 
 class UseTest(Base):
     def test_commits_are_authored_as_the_chosen_person(self):

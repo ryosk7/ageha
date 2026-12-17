@@ -47,6 +47,7 @@ KEYS = {k.name: k for k in (
     Key("roles", {}, True, "map", project_only=True),
     Key("disabled_models", [], True, "names", project_only=True),
     Key("direct_edit", "off", True, "choice", ("off", "on"), project_only=True),
+    Key("content_language", "", True, "choice", ("", "en"), project_only=True),  # "en": hooks/english_gate.py
 )}
 LEGACY = {"language": "language", "extra_trailer": "squash_trailer", "notify_command": "notify_command"}
 ONBOARDED = "onboarded"
@@ -237,8 +238,8 @@ def set_user(values: dict, onboarding_done: bool = False) -> None:
     d = user()
     for name, value in values.items():
         if name in KEYS and KEYS[name].project_only:
-            if name == "direct_edit":
-                raise SettingsError("direct_edit is per-repository; set it with --project")
+            if name in ("direct_edit", "content_language"):
+                raise SettingsError(f"{name} is per-repository; set it with --project")
             raise SettingsError(f"{name} is per-repository; set it with --project; "
                                 "the machine-wide value lives in models.local.json")
         d[name] = check(name, value)
