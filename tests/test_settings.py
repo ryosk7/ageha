@@ -110,6 +110,47 @@ class LayersTest(Base):
             settings.set_user({"chief_context_messages": 7})
             self.assertEqual(settings.get("chief_context_messages"), 7)  # the person's setting wins
 
+    def test_roles_and_disabled_models_parsing_and_per_repository_only(self):
+        self.assertEqual(settings.get("roles", self.repo), {})
+        self.assertEqual(settings.get("disabled_models", self.repo), [])
+        self.assertEqual(settings.check("roles", "implement=claude,review=claude"),
+                         {"implement": "claude", "review": "claude"})
+        self.assertEqual(settings.check("roles", {"implement": "claude", "chief": "codex"}),
+                         {"implement": "claude", "chief": "codex"})
+        self.assertEqual(settings.check("roles", ""), {})
+        self.assertEqual(settings.check("disabled_models", "x, y"), ["x", "y"])
+        self.assertEqual(settings.check("disabled_models", ["x", "y", "x"]), ["x", "y"])
+        self.assertEqual(settings.check("disabled_models", ""), [])
+
+        for bad_roles in ("unknown=claude", {"unknown": "claude"}, "implement=", {"implement": ""},
+                          "implement=   ", "implement=a b", {"implement": "a b"}, {"implement": " claude"},
+                          "implement=,implement=claude", "implement=a b,implement=claude",
+                          "implement", "implement=claude,", ["implement=claude"], 123, {"implement": 1}):
+            with self.subTest(bad_roles=bad_roles), self.assertRaises(settings.SettingsError):
+                settings.check("roles", bad_roles)
+
+        for bad_disabled in ("x,,y", "x,", "a b", ["x", ""], ["a b"], [" x"], [123], {"x": 1}, 123):
+            with self.subTest(bad_disabled=bad_disabled), self.assertRaises(settings.SettingsError):
+                settings.check("disabled_models", bad_disabled)
+
+        for key, value in (("roles", "implement=claude"), ("disabled_models", "x")):
+            with self.subTest(user_key=key):
+                with self.assertRaises(settings.SettingsError) as ctx:
+                    settings.set_user({key: value})
+                self.assertIn("set it with --project; the machine-wide value lives in models.local.json",
+                              str(ctx.exception))
+                out = []
+                self.assertEqual(onboarding.main(["set", key, value], out=out.append), 2)
+                self.assertTrue(any("--project" in ln for ln in out), out)
+
+        root = settings.project_root(self.repo)
+        settings.set_project(root, {"roles": "implement=claude,review=codex", "disabled_models": "x,y"})
+        raw = json.loads(settings.project_file(root).read_text(encoding="utf-8"))
+        self.assertEqual(raw["roles"], {"implement": "claude", "review": "codex"})
+        self.assertEqual(raw["disabled_models"], ["x", "y"])
+        self.assertEqual(settings.get("roles", self.repo), {"implement": "claude", "review": "codex"})
+        self.assertEqual(settings.get("disabled_models", self.repo), ["x", "y"])
+
 
 class UseTest(Base):
     def test_commits_are_authored_as_the_chosen_person(self):

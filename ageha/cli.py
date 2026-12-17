@@ -181,7 +181,7 @@ def cmd_env(argv: list[str]) -> int:
     ap.add_argument("--verify", action="store_true", help="also run the verify command")
     args = ap.parse_args(argv)
     repo = gitutil.toplevel(Path.cwd())
-    implementer = task._available_cast().implementer
+    implementer = task._available_cast(repo=repo).implementer
     results = envcheck.check(repo, implementer, store.ROOT / "envcheck", with_verify=args.verify)
     for line in envcheck.lines(results):
         print(line)
