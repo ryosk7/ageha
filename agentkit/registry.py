@@ -94,37 +94,56 @@ def _model(name: str, d: dict) -> Model:
                  aliases=tuple(d.get("aliases", ())))
 
 
-def load() -> dict[str, Model]:
+def load(repo: Path | None = None) -> dict[str, Model]:
     base = json.loads(registry_path().read_text())["models"]
     local = overlay().get("models", {})
     names = [*base, *(n for n in local if n not in base)]
     merged = {n: {**base.get(n, {}), **local.get(n, {})} for n in names}
-    return {n: _model(n, d) for n, d in merged.items() if "runtime" in d and not d.get("disabled")}
+    disabled: set[str] = set()
+    if repo is not None:
+        from . import settings
+        raw = settings.get("disabled_models", Path(repo))
+        if not isinstance(raw, list) or not all(isinstance(n, str) for n in raw):
+            raise SystemExit("ageha: project 'disabled_models' must be a list of model names")
+        disabled = set(raw)
+    return {n: _model(n, d) for n, d in merged.items()
+            if "runtime" in d and not d.get("disabled") and n not in disabled}
 
 
-def get(name: str) -> Model:
-    models = load()
+def get(name: str, repo: Path | None = None) -> Model:
+    models = load(repo)
     if name not in models:
         raise SystemExit(f"ageha: unknown model {name!r}; known: {sorted(models)}")
     return models[name]
 
 
-def aliases() -> dict[str, str]:
+def aliases(repo: Path | None = None) -> dict[str, str]:
     """Interactive command name -> model name."""
-    return {alias: m.name for m in load().values() for alias in m.aliases}
+    return {alias: m.name for m in load(repo).values() for alias in m.aliases}
 
 
-def roles() -> dict[str, str]:
-    """Machine-local role pins from the overlay: role -> model name."""
+def roles(repo: Path | None = None) -> dict[str, str]:
+    """Role pins: machine overlay updated with the repository's `roles` setting (when `repo` is given)."""
     raw = overlay().get("roles")
     if raw is None:
-        return {}
-    if not isinstance(raw, dict):
-        raise SystemExit("ageha: overlay 'roles' must be an object mapping role names to model names")
-    bad = [k for k, v in raw.items() if not isinstance(k, str) or not isinstance(v, str)]
-    if bad:
-        raise SystemExit(f"ageha: overlay 'roles' must map role names to model names (bad: {', '.join(map(str, bad))})")
-    return dict(raw)
+        out: dict[str, str] = {}
+    else:
+        if not isinstance(raw, dict):
+            raise SystemExit("ageha: overlay 'roles' must be an object mapping role names to model names")
+        bad = [k for k, v in raw.items() if not isinstance(k, str) or not isinstance(v, str)]
+        if bad:
+            raise SystemExit(f"ageha: overlay 'roles' must map role names to model names (bad: {', '.join(map(str, bad))})")
+        out = dict(raw)
+    if repo is not None:
+        from . import settings
+        proj = settings.get("roles", Path(repo))
+        if not isinstance(proj, dict):
+            raise SystemExit("ageha: project 'roles' must be an object mapping role names to model names")
+        bad = [k for k, v in proj.items() if not isinstance(k, str) or not isinstance(v, str)]
+        if bad:
+            raise SystemExit(f"ageha: project 'roles' must map role names to model names (bad: {', '.join(map(str, bad))})")
+        out.update(proj)
+    return out
 
 
 def self_review_until() -> float:

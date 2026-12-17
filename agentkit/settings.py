@@ -27,9 +27,10 @@ from . import registry, tunables
 class Key:
     name: str
     default: object
-    project: bool   # may differ per project
-    kind: str       # "text" | "choice" | "argv" | "count"
+    project: bool          # may differ per project
+    kind: str              # "text" | "choice" | "argv" | "count" | "map" | "names"
     choices: tuple[str, ...] = ()
+    project_only: bool = False  # set only with --project; machine-wide value lives in models.local.json
 
 
 TUNABLE = object()  # the default is the tunable of the same name, read when the setting is (agentkit/tunables.py)
@@ -42,6 +43,8 @@ KEYS = {k.name: k for k in (
     Key("merge_mode", "auto", True, "choice", ("auto", "local", "remote")),
     Key("notify_command", [], True, "argv"),  # argv; {title} and {body} are filled in (agentkit/notify.py)
     Key("chief_context_messages", TUNABLE, False, "count"),
+    Key("roles", {}, True, "map", project_only=True),
+    Key("disabled_models", [], True, "names", project_only=True),
 )}
 LEGACY = {"language": "language", "extra_trailer": "squash_trailer", "notify_command": "notify_command"}
 ONBOARDED = "onboarded"
@@ -109,18 +112,29 @@ def onboarded() -> bool:
 def get(name: str, repo: Path | None = None):
     """The value of a setting for work in `repo` (any path inside it, or None for the person's own)."""
     key = KEYS[name]
-    if key.project and repo is not None:
+    if key.project and repo is not None and (base_dir() / "projects").is_dir():
         p = project(project_root(repo))
         if name in p:
             return p[name]
-    u = user()
-    if name in u:
-        return u[name]
+    if not key.project_only:
+        u = user()
+        if name in u:
+            return u[name]
     if name in LEGACY:
         legacy = registry.overlay().get(LEGACY[name])
         if legacy:
             return legacy
-    return tunables.value(name) if key.default is TUNABLE else key.default
+    if key.default is TUNABLE:
+        return tunables.value(name)
+    if isinstance(key.default, dict):
+        return dict(key.default)
+    if isinstance(key.default, list):
+        return list(key.default)
+    return key.default
+
+
+def _valid_model_name(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and not any(c.isspace() for c in value)
 
 
 def check(name: str, value: object) -> object:
@@ -128,6 +142,62 @@ def check(name: str, value: object) -> object:
     if name not in KEYS:
         raise SettingsError(f"unknown setting {name!r}; known: {', '.join(KEYS)}")
     key = KEYS[name]
+    if key.kind == "map":
+        from . import fit
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                pairs: list[tuple[object, object]] = []
+            elif raw.startswith("{"):
+                try:
+                    mapping = json.loads(raw)
+                except ValueError as e:
+                    raise SettingsError(f"{name} must be role=model pairs separated by commas, or a JSON object") from e
+                if not isinstance(mapping, dict):
+                    raise SettingsError(f"{name} is a mapping of role to model name")
+                pairs = list(mapping.items())
+            else:
+                pairs = []
+                for part in raw.split(","):
+                    if "=" not in part:
+                        raise SettingsError(f"{name} entries must have the form role=model (got {part!r})")
+                    role, model = (s.strip() for s in part.split("=", 1))
+                    pairs.append((role, model))
+        elif isinstance(value, dict):
+            pairs = list(value.items())
+        else:
+            raise SettingsError(f"{name} is a mapping of role to model name")
+        out_map: dict[str, str] = {}
+        for role, model in pairs:
+            if not isinstance(role, str) or role not in fit.PINNABLE_ROLES:
+                raise SettingsError(f"{name}: unknown role {role!r}; valid roles: {', '.join(fit.PINNABLE_ROLES)}")
+            if not _valid_model_name(model):
+                raise SettingsError(f"{name}: model name for {role!r} must be non-empty without whitespace")
+            out_map[role] = model
+        return out_map
+    if key.kind == "names":
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                items: object = []
+            elif raw.startswith("["):
+                try:
+                    items = json.loads(raw)
+                except ValueError as e:
+                    raise SettingsError(f"{name} must be comma-separated model names, or a JSON list") from e
+            else:
+                items = [part.strip() for part in raw.split(",")]
+        else:
+            items = value
+        if not isinstance(items, list):
+            raise SettingsError(f"{name} is a list of model names")
+        out_list: list[str] = []
+        for item in items:
+            if not _valid_model_name(item):
+                raise SettingsError(f"{name}: each model name must be non-empty without whitespace (got {item!r})")
+            if item not in out_list:
+                out_list.append(item)
+        return out_list
     if key.kind == "argv":
         if isinstance(value, str):
             try:
@@ -164,6 +234,9 @@ def check(name: str, value: object) -> object:
 def set_user(values: dict, onboarding_done: bool = False) -> None:
     d = user()
     for name, value in values.items():
+        if name in KEYS and KEYS[name].project_only:
+            raise SettingsError(f"{name} is per-repository; set it with --project; "
+                                "the machine-wide value lives in models.local.json")
         d[name] = check(name, value)
     if onboarding_done:
         d[ONBOARDED] = VERSION
